@@ -21,10 +21,18 @@ jobs:
         run: python bench/test_model_verification.py
       - name: Check request metrics with and without speculative decoding
         run: python bench/test_request_metrics.py
+      - name: Check Turing auto-TP uses CUDA-visible devices
+        run: python bench/test_turing_devices.py
       - name: Check doctor health and failed configuration diagnostics
         run: python bench/test_doctor.py
+      - name: Check dashboard log rotation
+        run: python bench/test_turing_log_rotation.py
+      - name: Check terminal and dashboard request identities
+        run: python bench/test_turing_request_ids.py
       - name: Check state detection crash resilience without a GPU
         run: python bench/test_prepare_state.py
+      - name: Check fast-shard link repair and interrupted publication without a GPU
+        run: python bench/test_fetch_fast_variant.py
       - name: Check explicit chat-template targets and side-effect-free help
         run: python bench/test_chat_hardening.py
       - name: Check the MQ-3D split-KV capacity property holds without a GPU
@@ -39,8 +47,12 @@ jobs:
         run: python bench/test_long_corpus.py
       - name: Check quality-battery arguments and actual GSM8K sample counts
         run: python bench/test_quality_battery.py
+      - name: Check greedy comparison baselines
+        run: python bench/test_greedy_repeatability.py
       - name: Check the bench harness (resolve_api_key.sh's key, the URL, streams and /metrics) without a GPU
         run: python bench/test_harness.py
+      - name: Check benchmark stream completion and monotonic timing
+        run: python bench/test_stream_probes.py
       - name: Check Vision smoke verification against HTTP stubs without a GPU
         run: python bench/test_vision_smoke.py
       - name: Check conc_ladder --salt repeats its prompts and reports a prefix-cache hit without a GPU

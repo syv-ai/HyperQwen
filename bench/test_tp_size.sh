@@ -67,4 +67,14 @@ sc=single-user/start_qwen.sh; D=(SPEC=dflash2 DRAFT="$T/draft")
 check pinned "$(kvmem_of $sc "${D[@]}")"                                     "KV pin with no TP flag"
 check none "$(kvmem_of $sc "${D[@]}" EXTRA_ARGS='-tp=2')"                   "KV pin with EXTRA_ARGS='-tp=2'"
 check none "$(kvmem_of $sc "${D[@]}" EXTRA_ARGS='--tensor_parallel_size 2')" "KV pin with EXTRA_ARGS='--tensor_parallel_size 2'"
+echo "== batch/start_qwen.sh: the TP>=4 GPU_UTIL default (#488)"
+sc=batch/start_qwen.sh
+util_of() { run "$@" | sed -n '/^--gpu-memory-utilization$/{n;p;}'; }
+if [ $NATIVE = 1 ]; then
+  check 0.93 "$(util_of $sc)"                                         "GPU_UTIL with no TP flag"
+  check 0.93 "$(util_of $sc EXTRA_ARGS='-tp 2')"                      "GPU_UTIL at TP=2"
+  check 0.90 "$(util_of $sc EXTRA_ARGS='--tensor_parallel_size 4')"   "GPU_UTIL at TP=4"
+  check 0.90 "$(util_of $sc EXTRA_ARGS='-tp=8')"                      "GPU_UTIL at TP=8"
+fi
+check 0.92 "$(util_of $sc EXTRA_ARGS='-tp 4' GPU_UTIL=0.92)"          "explicit GPU_UTIL wins at TP=4"
 echo; [ $FAILS = 0 ] && echo "all checks passed" || { echo "$FAILS checks FAILED"; exit 1; }

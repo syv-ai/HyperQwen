@@ -150,6 +150,13 @@ else
   # boot and serve with VISION=0 and 1, 0.972 does not. 0.95 keeps one 0.01 step
   # below the highest value that passed, boots cold to the same pool as warm
   # (219,587 tokens with the tower), and holds at least the pool 0.28 had at 0.972.
+  # At TP>=4 an unset GPU_UTIL means 0.90: 0.94 ran out of memory on the first batch (4x RTX 3090,
+  # 16 MiB free per card, #488) or in the JIT warmup (4x 3070M) on three TP=4 boxes, which all
+  # served at 0.88-0.90 (docs/reproductions/README.md). Not measured at TP=2, which serves at 0.94 on 0.31 (#164).
+  if [ -z "${GPU_UTIL:-}" ] && [ "$(qwen_tp_size)" -ge 4 ]; then
+    GPU_UTIL=0.90
+    echo "TP=$(qwen_tp_size): GPU_UTIL=0.90 (0.94 runs out of memory at TP=4; set it explicitly to override)"
+  fi
   GPU_UTIL=${GPU_UTIL:-0.93}
   KV_ARGS="--kv-cache-dtype fp8"
 fi
@@ -223,11 +230,10 @@ fi
 # vLLM 0.28 refuses every KV connector under expandable_segments:True unless the cumem allocator is on: the VMM
 # allocator can move KV pages out from under the connector's pinned copies. On WSL2 the default above already
 # avoids it; on native it is the default, so the tier could not boot with the launcher's defaults (#95).
-case " ${EXTRA_ARGS:-} " in
-  *"--kv-offloading-size"*|*"--kv-transfer-config"*)
-    [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ] && [ "$ALLOC_DEFAULT" = expandable_segments:True ] && echo "KV connector in EXTRA_ARGS: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False (vLLM rejects the connector under VMM; set it explicitly to override)"
-    ALLOC_DEFAULT=expandable_segments:False ;;
-esac
+if qwen_has_kv_connector; then
+  [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ] && [ "$ALLOC_DEFAULT" = expandable_segments:True ] && echo "KV connector in EXTRA_ARGS: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False (vLLM rejects the connector under VMM; set it explicitly to override)"
+  ALLOC_DEFAULT=expandable_segments:False
+fi
 # vLLM's custom all-reduce exports its graph buffers over CUDA IPC
 # (`cudaIpcGetMemHandle`, csrc/custom_all_reduce.cuh:164) and an expandable
 # (VMM) segment has no handle to export, so at TP>1 with CUDA graphs capture

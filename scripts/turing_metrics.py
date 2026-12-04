@@ -29,10 +29,6 @@ def _f(s: str) -> float:
     return float(s.replace(",", ""))
 
 
-def _rid(s: str) -> str:            # "chatcmpl-abc-def" and "chatcmpl-abc" are the same request
-    return "-".join(s.split("-")[:2])
-
-
 class Source:
     def __init__(self, url: str, key: str, log_path: str):
         self.url, self.key, self.log_path = url.rstrip("/"), key, log_path
@@ -45,6 +41,7 @@ class Source:
         self.disk_prev = None
         self.reqs: deque = deque(maxlen=30)
         self.cur: dict = {}                                 # request id -> its live facts
+        self.log_identity = None
         self.log_pos = None
         self.pending = ""
         self.first_log = True
@@ -80,12 +77,15 @@ class Source:
     # ----------------------------------------------------------------- log
     def read_log(self) -> None:
         try:
-            size = os.path.getsize(self.log_path)
             with open(self.log_path, "rb") as f:
+                info = os.fstat(f.fileno())
+                size = info.st_size
+                identity = (info.st_dev, info.st_ino)
                 if self.log_pos is None:
                     f.seek(max(0, size - 200_000))
-                    stamp = os.path.getmtime(self.log_path)
-                elif size < self.log_pos:
+                    stamp = info.st_mtime
+                elif identity != self.log_identity or size < self.log_pos:
+                    self.pending = ""
                     f.seek(0)
                     stamp = time.time()
                 else:
@@ -93,6 +93,7 @@ class Source:
                     stamp = time.time()
                 data = f.read()
                 self.log_pos = f.tell()
+                self.log_identity = identity
         except OSError:
             return
         text = self.pending + data.decode(errors="replace")
@@ -109,22 +110,22 @@ class Source:
         now = stamp if self.first_log else time.time()
         if m := RE_READ.search(line):
             read, total, secs, rid = m.groups()
-            c = self.cur.setdefault(_rid(rid), {"t0": now, "id": _rid(rid)})
+            c = self.cur.setdefault(rid, {"t0": now, "id": rid})
             c.update(state="reading", prompt_read=_f(read), prompt_total=_f(total), updated=now)
             c.setdefault("read0", _f(read))
         elif m := RE_PREFILL.search(line):
             new, secs, rate, cached, total, rid = m.groups()
-            c = self.cur.setdefault(_rid(rid), {"t0": now, "id": _rid(rid)})
+            c = self.cur.setdefault(rid, {"t0": now, "id": rid})
             c.update(prefill_tok_s=_f(rate), prompt_tokens=_f(total), reused=_f(cached), prompt_ms=_f(secs) * 1000,
                      state="answering", generated=0.0, updated=now)
         elif m := RE_ANSWER.search(line):
             gen, mx, rate, secs, rid = m.groups()
-            c = self.cur.setdefault(_rid(rid), {"t0": now, "id": _rid(rid)})
+            c = self.cur.setdefault(rid, {"t0": now, "id": rid})
             c.update(state="answering", generated=_f(gen), max_tokens=_f(mx), tok_s=_f(rate), elapsed_s=_f(secs),
                      updated=now)
         elif m := RE_DONE.search(line):
             toks, secs, rate, reason, cancel, rid = m.groups()
-            c = self.cur.pop(_rid(rid), {})
+            c = self.cur.pop(rid, {})
             total = c.get("prompt_tokens") or c.get("prompt_total") or 0
             reused = c.get("reused") or 0
             self.reqs.appendleft({
