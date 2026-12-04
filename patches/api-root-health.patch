@@ -18,10 +18,10 @@ Upstream: none yet
 Cut-against: 0.34.0
 Retires-when: upstream PR
 
---- exported from af67b9ee74 (api-root-health); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 951c597 (api-root-health); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/entrypoints/launchers/app.py b/entrypoints/launchers/app.py
-index 59c4fc37a0..d8f69da0bd 100644
+index 59c4fc3..d8f69da 100644
 --- a/entrypoints/launchers/app.py
 +++ b/entrypoints/launchers/app.py
 @@ -1,9 +1,12 @@
@@ -142,10 +142,10 @@ index 59c4fc37a0..d8f69da0bd 100644
  
      # Endpoint plugin hooks run after core routers so plugins can inspect them.
 diff --git a/entrypoints/serve/middleware/authenticate.py b/entrypoints/serve/middleware/authenticate.py
-index 7327529b6b..71150c999a 100644
+index c6a01c9..5f2779c 100644
 --- a/entrypoints/serve/middleware/authenticate.py
 +++ b/entrypoints/serve/middleware/authenticate.py
-@@ -10,12 +10,24 @@
+@@ -11,12 +11,24 @@
  from starlette.types import ASGIApp, Receive, Scope, Send
  
  # The paths that answer without the API key: the liveness and readiness

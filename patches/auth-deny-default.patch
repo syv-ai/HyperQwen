@@ -10,8 +10,11 @@ With --api-key set, every path now needs the bearer token, except
 /health, /ping, /load and /version. Liveness probes and load balancers
 need these four paths. A route that is added later is guarded by default.
 It does not stay open until somebody extends a prefix list. A Prometheus
-scraper that cannot send the key must use a separate listener. The
---api-key help text now describes the allowlist.
+scraper that cannot send the key can use a separate listener, or set
+VLLM_METRICS_UNGUARDED=1, which adds /metrics to the allowlist (off by
+default: the exposition carries request counts, token throughput and the
+served model name; #472). The --api-key help text now describes the
+allowlist.
 
 The allowlist is matched on the path without a trailing slash. This
 middleware runs before the router, so /health/ does not get to the
@@ -34,8 +37,8 @@ under the deny-by-default rule with no allowlist change.
 Kind: fix
 What: --api-key guards every path except /health, /ping, /load and /version (deny by default). The
   old prefix list left /tokenize, /detokenize, /metrics and the docs open without the key. /metrics
-  now needs the key: a scraper that cannot send it must use a separate listener, and the in-tree
-  scrapes send it (bench-probe-errors). The allowlist ignores a trailing slash, so a probe on
+  now needs the key: a scraper that cannot send it uses a separate listener or opts in with
+  VLLM_METRICS_UNGUARDED=1 (#472), and the in-tree scrapes send it (bench-probe-errors). The allowlist ignores a trailing slash, so a probe on
   /health/ does not get a 401. Only a real CORS preflight (OPTIONS with Origin and
   Access-Control-Request-Method) skips the token; a bare OPTIONS needs it, because /metrics answers
   any method. The --api-key help text describes the allowlist
@@ -43,10 +46,10 @@ Upstream: vllm #59892
 Cut-against: 0.34.0
 Retires-when: upstream PR
 
---- exported from 8f1edca787 (auth-deny-default); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 3b5f941 (auth-deny-default); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/entrypoints/common/cli_args.py b/entrypoints/common/cli_args.py
-index 08fe3f3658..ac516587fa 100644
+index 08fe3f3..ac51658 100644
 --- a/entrypoints/common/cli_args.py
 +++ b/entrypoints/common/cli_args.py
 @@ -337,13 +337,13 @@
@@ -70,10 +73,14 @@ index 08fe3f3658..ac516587fa 100644
      """The file path to the SSL key file."""
      ssl_certfile: str | None = None
 diff --git a/entrypoints/serve/middleware/authenticate.py b/entrypoints/serve/middleware/authenticate.py
-index 0a0c1daeec..7327529b6b 100644
+index 0a0c1da..c6a01c9 100644
 --- a/entrypoints/serve/middleware/authenticate.py
 +++ b/entrypoints/serve/middleware/authenticate.py
-@@ -4,11 +4,34 @@
+@@ -1,14 +1,38 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import hashlib
++import os
  import secrets
  from collections.abc import Awaitable
  
@@ -109,7 +116,7 @@ index 0a0c1daeec..7327529b6b 100644
  
  
  class AuthenticationMiddleware:
-@@ -18,8 +41,10 @@
+@@ -18,14 +42,22 @@
      Notes
      -----
      There are two cases in which authentication is skipped:
@@ -122,7 +129,19 @@ index 0a0c1daeec..7327529b6b 100644
  
      """
  
-@@ -45,18 +70,23 @@
+     def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
+         self.app = app
+         self.api_tokens = [hashlib.sha256(t.encode("utf-8")).digest() for t in tokens]
++        # VLLM_METRICS_UNGUARDED=1 opts /metrics out of the key, for a Prometheus
++        # scraper that cannot send it. Off by default: the exposition carries
++        # request counts, token throughput and the served model name.
++        self.unguarded_paths = UNGUARDED_PATHS
++        if os.environ.get("VLLM_METRICS_UNGUARDED", "0") == "1":
++            self.unguarded_paths = UNGUARDED_PATHS | {"/metrics"}
+ 
+     def verify_token(self, headers: Headers) -> bool:
+         authorization_header_value = headers.get("Authorization")
+@@ -45,18 +77,23 @@
          return token_match
  
      def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
@@ -149,7 +168,7 @@ index 0a0c1daeec..7327529b6b 100644
 +            return self.app(scope, receive, send)
          # Type narrow to satisfy mypy.
 -        if url_path.startswith(GUARDED_PREFIX) and not self.verify_token(headers):
-+        if probe_path not in UNGUARDED_PATHS and not self.verify_token(headers):
++        if probe_path not in self.unguarded_paths and not self.verify_token(headers):
              response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
              return response(scope, receive, send)
          return self.app(scope, receive, send)

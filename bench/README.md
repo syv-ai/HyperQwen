@@ -91,6 +91,7 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 | `../scripts/bench_turing.py` | bench | running server | 0 success; 1 failed stream; 2 invalid input | Prompt/decode rates from complete measured streams. |
 | `../opt-170hx/bench_stream_probe.py`, `bench_multi_probe.py` | bench | running server | 0 success; 1 failed stream; 2 invalid counts | Exact-token single/concurrent streams; partial failures return nonzero. |
 | `test_benchmark_probe_headers.py` | test | image, CPU/aiohttp | 0 or 1 | Real HTTP header precedence for tokenizer alignment and speculative/diffusion scrapes, including mixed casing, environment fallback and unchanged failure contracts. |
+| `test_metrics_unguarded.py` | test | image, CPU | 0 or 1 | `/metrics` needs the API key unless `VLLM_METRICS_UNGUARDED=1`, which opens it and nothing else (#472). |
 | `test_harness.py` | test | CPU, bash | 0 or 1 | `harness.py` against a stub server, including refusal of SSE streams closed before `[DONE]`. Its key chain is checked against `resolve_api_key.sh`. |
 | `test_int8_overrides.py` | test | CPU; vLLM for additional matcher checks | 0 or 1 | Check the int8 config override, refusal cases and Python regex search semantics, including inline flags. With vLLM installed, verify which layers receive the override through its compressed-tensors matcher. |
 | `test_int8_knob.sh` | test | CPU, bash, tar | 0 or 1 | Check the launchers' int8 override, W4A16 fallback and NVRTC library path against a stub server command. |
