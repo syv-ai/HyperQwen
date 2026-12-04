@@ -148,6 +148,13 @@ else
   # boot and serve with VISION=0 and 1, 0.972 does not. 0.95 keeps one 0.01 step
   # below the highest value that passed, boots cold to the same pool as warm
   # (219,587 tokens with the tower), and holds at least the pool 0.28 had at 0.972.
+  # At TP>=4 an unset GPU_UTIL means 0.90: 0.94 ran out of memory on the first batch (4x RTX 3090,
+  # 16 MiB free per card, #488) or in the JIT warmup (4x 3070M) on three TP=4 boxes, which all
+  # served at 0.88-0.90 (docs/reproductions/README.md). Not measured at TP=2, which serves at 0.94 (#164).
+  if [ -z "${GPU_UTIL:-}" ] && [ "$(qwen_tp_size)" -ge 4 ]; then
+    GPU_UTIL=0.90
+    echo "TP=$(qwen_tp_size): GPU_UTIL=0.90 (0.94 runs out of memory at TP=4; set it explicitly to override)"
+  fi
   GPU_UTIL=${GPU_UTIL:-0.94}
   KV_ARGS="--kv-cache-dtype fp8"
 fi
