@@ -45,7 +45,7 @@ done
 sc=single-user/alternative.sh
 retention_of() { run "$sc" "$@" | sed -n '/^--prefix-cache-retention-interval$/{n;p;}'; }
 check 0 "$(retention_of EXTRA_ARGS='--revision=example--kv-transfer-config')" "alternative: unrelated revision keeps boundaries-only retention"
-check None "$(retention_of EXTRA_ARGS='--kv_transfer_config.kv_connector=Example')" "alternative: dotted connector selects dense retention"
+check 0 "$(retention_of EXTRA_ARGS='--kv_transfer_config.kv_connector=Example')" "alternative: a dotted connector keeps boundaries-only retention (0.34, gotcha 60)"
 
 # Standalone resolution also receives raw EXTRA_ARGS, before launcher normalization.
 resolve_lsa() {
