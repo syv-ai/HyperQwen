@@ -15,6 +15,18 @@ DFlash2, a ~10k-token prompt, one file-writing call with `"maxLength": 200000` o
   `\n</parameter>` and vLLM's Qwen3 parser strips one newline on each side; #989 counts both toward the bound, so a
   framed value got `maxLength - 2` characters. The commit keeps those two newlines outside the bound.
 
+- `empty-xml-args.patch`, applied by `install.sh` on top of `PIN`: for a tool without arguments (`"properties": {}`),
+  or one called with none of its optional arguments, the root XML arguments object compiled to unbounded whitespace,
+  `"<function=name>\n" [ \n\r\t]* "\n</function>\n</tool_call>"`. The template's own form
+  `<function=name>\n</function>` is masked, so a model that keeps choosing newlines never finishes the call: about 1
+  request in 6 ran to `max_output_tokens` on an A10G under `TOOL_STRICT=parameter` (syv-ai/HyperQwen#480, diagnosis by
+  younghwan91). Without braces, the empty object now takes at most 4 whitespace characters (fewer if
+  `max_whitespace_cnt` is lower), so the call closes within a few tokens; vLLM's Qwen3 parser reads it as `{}`. A cap
+  rather than nothing, because DeepSeek V4.1's format frames an empty body with a blank line that only this whitespace
+  matches (xgrammar's `test_deepseek_v4_1_empty_arguments`). Braced (nested) empty objects keep their whitespace.
+  Upstream candidate: xgrammar's acceptance tests pass, and 20 grammar-text snapshots in
+  `test_structural_tag_converter.py` would need the new `empty_args_whitespace{0, 4}` rule.
+
 Measured with both (vLLM 0.31, the same request): 158.9 tok/s at `maxLength` 200000, GPU 99%, and tool-call
 arguments byte-identical to 0.2.7's. On this image (vLLM 0.32, an RTX 4090, the same request, one run per row):
 181.2, 180.9 and 138.2 tok/s at `maxLength` 200000, 20000 and 2000, against 5.9, 6.9 and 7.4 on xgrammar 0.2.8, and

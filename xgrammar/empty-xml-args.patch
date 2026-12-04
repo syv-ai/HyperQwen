@@ -1,0 +1,30 @@
+diff --git a/cpp/json_schema_converter.cc b/cpp/json_schema_converter.cc
+index 4070e48..dc84160 100644
+--- a/cpp/json_schema_converter.cc
++++ b/cpp/json_schema_converter.cc
+@@ -3491,7 +3491,24 @@ int32_t JSONSchemaConverter::GenerateObject(
+ 
+   int32_t result = need_braces ? Sequence({ByteString("{"), content, ByteString("}")}) : content;
+   if (could_be_empty) {
+-    int32_t empty_content = any_whitespace_ ? WhitespaceExpression() : Empty();
++    // Without braces (the root arguments object of an XML tool call) the empty object has no
++    // closing token of its own: unbounded whitespace there let a model keep emitting newlines
++    // before the structural tag's end and never finish the call. Keep a few characters, which
++    // formats that frame the empty body with a blank line need, and stop there.
++    int32_t empty_content = Empty();
++    if (any_whitespace_ && need_braces) {
++      empty_content = WhitespaceExpression();
++    } else if (any_whitespace_) {
++      std::vector<CharacterClassElement> elements = {
++          {' ', ' '}, {'\n', '\n'}, {'\r', '\r'}, {'\t', '\t'}
++      };
++      empty_content = Repeat(
++          "empty_args_whitespace",
++          builder_.AddCharacterClass(elements),
++          0,
++          std::min<int32_t>(4, max_whitespace_cnt_.value_or(4))
++      );
++    }
+     int32_t empty_result =
+         need_braces ? Sequence({ByteString("{"), empty_content, ByteString("}")}) : empty_content;
+     return has_content ? Choice({result, empty_result}) : empty_result;
