@@ -17,6 +17,11 @@ git -C "$W/src" fetch -q --tags https://github.com/mlc-ai/xgrammar
 git -C "$W/src" checkout -q "$COMMIT"
 [ "$(git -C "$W/src" rev-parse HEAD)" = "$COMMIT" ] || { echo "xgrammar: fetched $(git -C "$W/src" rev-parse HEAD), PIN says $COMMIT"; exit 1; }
 git -C "$W/src" submodule update -q --init --recursive --depth 1   # dlpack, picojson
+# Local fixes on top of PIN, applied in name order (xgrammar/README.md lists them).
+for p in "$HERE"/*.patch; do
+  [ -e "$p" ] || continue
+  git -C "$W/src" apply "$p" || { echo "xgrammar: $(basename "$p") does not apply to $COMMIT"; exit 1; }
+done
 # apache-tvm-ffi 0.1.16 (2026-11-11) exports cxx_std_20 from its CMake targets, so the bindings' tvm_ffi.cc compiles as
 # C++20 while xgrammar's own CMakeLists pins C++17 for the rest. libstdc++'s std::variant differs between the two, and
 # the -flto -Werror link fails on -Werror=odr. Hold the build environment (PIP_BUILD_CONSTRAINT on pip >= 25.3, which
