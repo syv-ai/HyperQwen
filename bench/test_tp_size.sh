@@ -71,8 +71,8 @@ echo "== batch/start_qwen.sh: the TP>=4 GPU_UTIL default (#488)"
 sc=batch/start_qwen.sh
 util_of() { run "$@" | sed -n '/^--gpu-memory-utilization$/{n;p;}'; }
 if [ $NATIVE = 1 ]; then
-  check 0.94 "$(util_of $sc)"                                         "GPU_UTIL with no TP flag"
-  check 0.94 "$(util_of $sc EXTRA_ARGS='-tp 2')"                      "GPU_UTIL at TP=2"
+  check 0.93 "$(util_of $sc)"                                         "GPU_UTIL with no TP flag"
+  check 0.93 "$(util_of $sc EXTRA_ARGS='-tp 2')"                      "GPU_UTIL at TP=2"
   check 0.90 "$(util_of $sc EXTRA_ARGS='--tensor_parallel_size 4')"   "GPU_UTIL at TP=4"
   check 0.90 "$(util_of $sc EXTRA_ARGS='-tp=8')"                      "GPU_UTIL at TP=8"
 fi

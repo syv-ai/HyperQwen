@@ -45,14 +45,14 @@ What: `vllm bench serve`'s /tokenize alignment probe sends the API key (Bearer f
   (`fetch_spec_decode_metrics`, `fetch_diffusion_metrics`) send the benchmark's headers too, so a
   keyed server no longer reports the spec-decode block as absent
 Upstream: vllm #59888
-Cut-against: 0.33.0: #59888 carries the 404, connection and generic hints; this keeps the 401 and timeout hints, the
+Cut-against: 0.34.0: #59888 carries the 404, connection and generic hints; this keeps the 401 and timeout hints, the
   probe's Authorization and the keyed /metrics scrapes
 Retires-when: upstream PR
 
---- exported from e3328c3 (bench-probe-errors); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 9bafcd9 (bench-probe-errors); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/benchmarks/serve.py b/benchmarks/serve.py
-index d0909ea..0586e55 100644
+index 9073a60..4fad24a 100644
 --- a/benchmarks/serve.py
 +++ b/benchmarks/serve.py
 @@ -78,11 +78,21 @@
