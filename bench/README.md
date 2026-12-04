@@ -43,6 +43,7 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 | `test_gdn_checkpoint_model.py` | test, run by hand | two GPUs, cached model/drafter | 0 or 1 | Fresh-process enabled/default-off comparison with configurable chunk/material/shared lengths (default 2048/2000/1200); `--require-off-miss` demands a real extra cache hit, identical outputs and actual exports. |
 | `test_dflash_context_capacity.py` | test | image, no GPU | 0 or 1 | DFlash constructor rejects oversized target contexts and reserves its fixed lookahead without rewriting draft configuration. |
 | `test_turing_log_rotation.py` | test | CPU | 0 or 1 | Dashboard log replacement/truncation discards stale partial lines and reads new request progress from the start. |
+| `test_turing_request_ids.py` | test | CPU | 0 or 1 | External request IDs, including hyphenated caller IDs, stay distinct and join all progress phases with randomization enabled or disabled. |
 | `test_doctor.py` | test | CPU, bash | 0 or 1 | Doctor health failures, configuration-pipeline failures and redacted output. |
 | `api_smoke.py` | smoke test, run by hand | server | 0 if all 12 features pass, 2 if no request reaches a server, else 1 | Request-level API features: logprobs, n, stop, seeds, structured output, penalties, streaming, thinking. |
 | `bugb_sweep.py` | reproducer | server, model | 0, or 1 if a length is broken | The prompt lengths you give, against the broken-length defect (gotcha 37). |
@@ -88,6 +89,7 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 | `test_stream_probes.py` | test | CPU | 0 or 1 | Completed SSE/usage/text requirements for Turing and CMP probes; reasoning TTFT, empty chunks, stream errors and clock steps. |
 | `../scripts/bench_turing.py` | bench | running server | 0 success; 1 failed stream; 2 invalid input | Prompt/decode rates from complete measured streams. |
 | `../opt-170hx/bench_stream_probe.py`, `bench_multi_probe.py` | bench | running server | 0 success; 1 failed stream; 2 invalid counts | Exact-token single/concurrent streams; partial failures return nonzero. |
+| `test_benchmark_probe_headers.py` | test | image, CPU/aiohttp | 0 or 1 | Real HTTP header precedence for tokenizer alignment and speculative/diffusion scrapes, including mixed casing, environment fallback and unchanged failure contracts. |
 | `test_harness.py` | test | CPU, bash | 0 or 1 | `harness.py` against a stub server, including refusal of SSE streams closed before `[DONE]`. Its key chain is checked against `resolve_api_key.sh`. |
 | `test_kv_cache_seat_budget.py` | test | image | 0 or 1 | The KV cache seat budget line (`kv-cache-seat-budget.patch`) against historical pool geometries and the launcher prediction, with the installed vLLM spec classes and current async/synchronous admission caps. |
 | `test_kvarn_recycled_pages.py` | test | image | 0 or 1 | KVarN's recycled-page drop (#208). |
