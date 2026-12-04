@@ -122,10 +122,13 @@ are runtime dependencies, not disposable build caches.
 
 ## Plugins and patches: keep the image's order
 
-xgrammar's pinned source enables LTO and treats warnings as errors. With
-Debian 13's GCC 14, linking fails on ODR violations that the image's GCC 13
-does not report. **`CXXFLAGS=-fno-lto`** disables cross-unit optimization for
-that build; it does not select a different xgrammar source revision.
+xgrammar's pinned source enables LTO and treats warnings as errors.
+`xgrammar/install.sh` holds pip's isolated build environment to an
+`apache-tvm-ffi` below 0.1.16 (#474): 0.1.16 compiles part of the bindings
+as C++20, and GCC 13 and 14 both reject the mix with `-Werror=odr`. The
+Debian 13 run above also built with **`CXXFLAGS=-fno-lto`**, which turns off
+cross-unit optimization for that build; it does not select a different
+xgrammar source revision.
 
 From `$RELEASE`, with the environment above, build the plugins and run the
 Dockerfile's CPU checks. Strict mode (`set -euo pipefail`) applies only inside
