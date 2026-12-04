@@ -107,6 +107,8 @@ will not have in production.
 | RTX 3090, setup B on vLLM 0.32, with and without gpu-unlock | 250 W (300 and 350 W ladders in the notes) | 136.2 tok/s locked, 138.3 unlocked | `SPEC=dflash2 PREFIX_CACHE=1`, greedy (129.4 / 124.7 at the default temperature), `tok/step` 3.36 in both arms, GSM8K 0.965 locked / 0.970 unlocked over 200, main at f382342, driver 615.71 / CUDA 13.1, Ubuntu 26.04, Docker. One box, one commit, one variable. Unlocked over locked, greedy, at 250 W: C1 +1.5%, C2 +4.5%, C4 +16.3%, C8 +21.1% (387.8 to 469.8), and C8 mean TTFT 2.4 s to 1.8 s. At 300 W: +1.3 / -0.7 / +28.5 / +20.3%. At 350 W: +1.2 / +8.0 / +27.4 / +35.4%. Locked C1 goes from 136.2 at 250 W to 145.3 at 350 W, the burst effect in the power note above. The shape #402 found: nothing at C1, the gain at concurrency. gpu-unlock is a third-party out-of-tree driver module and this repo neither ships nor tests it | [#428](https://github.com/syv-ai/HyperQwen/issues/428) (locked), [#427](https://github.com/syv-ai/HyperQwen/issues/427) (unlocked) |
 | RTX 5090 32 GB (sm120), setup B on vLLM 0.32 | 600 W (the default and maximum) | **261.1 tok/s** | `SPEC=dflash2 PREFIX_CACHE=1`, `CTX=fast`, `GPU_UTIL=0.92` (three idle services held ~1.9 GB, and the pinned `KV_MEM` keeps the pool the same), greedy (255.1 at the default temperature), `tok/step` 3.32 / 3.26, GSM8K 0.960 over 200, main at 6ab9bd0, native venv on Python 3.14, driver 595.99, Ubuntu 26.04. The 0.32 counterpart to #403 on the same card model: C1 greedy 260.4 to 261.1, C8 greedy 1,117 to 1,044 and default 991 to 1,075. The pool is 67,312 tokens against 68,605 from the same `KV_MEM`, because 0.32's async admission reserves 60 recurrent pages per request at k=7 where 0.31 reserved 54 (the launcher's seat note now says so, #443). On 24 identical T=0 prompts, 0.32 took 1,441 verify steps against 0.31's 1,443, at 13.13 against 13.04 ms per step | [#436](https://github.com/syv-ai/HyperQwen/issues/436) |
 | RTX 3090, setup B, 350 W, native Linux and WSL2 | 350 W | 141.0 tok/s | `SPEC=dflash2 PREFIX_CACHE=1`, greedy (129.7 at the default temperature), `tok/step` 3.35 / 3.12, main at f382342, Docker on native Ubuntu. C8 610.7 greedy, with C8 mean TTFT about 8 s: eight seats on a pool that holds about six short requests, so the rest queue. No quality check was posted. The same card on Windows 11 / WSL2 + Docker Desktop (`VLLM_WSL2_ENABLE_PIN_MEMORY=1`, `GPU_UTIL=0.93`) was faster at concurrency: C4/C8 e2e 325/330 against 265/274 natively, with C1 TTFT 169 against 159 ms. That is one run on each OS, so this is not a general claim that WSL2 is faster | [#441](https://github.com/syv-ai/HyperQwen/issues/441) |
+| 4x RTX 3090 (TP=4), two NVLink pairs (`NV4`) across four CPU sockets, PCIe 3.0 x16 | 225 W/card | **218.3 tok/s** | setup B (`SPEC=dflash2 PREFIX_CACHE=1`) plus `--tensor-parallel-size 4`, greedy (200.0 at the default temperature), `tok/step` 3.32 / 3.11, GSM8K 0.960 over 200, image at 3d6c954 (vLLM 0.33.0), driver 580.178, Ubuntu 26.04, Docker. C8 778.2 greedy / 708.0 default, C8 mean TTFT 576 ms. 867,064-token bf16 pool at 64k. vLLM picked PyNCCL by itself (P2P within each pair, SHM across them). Not stock: `gpu-unlock` was loaded on all four cards, which lifts concurrency and prefill rather than C1 (#427/#428). The batch row below is the same box | [#488](https://github.com/syv-ai/HyperQwen/issues/488) |
+| 2x RTX 4060 Ti 16 GB (sm89, TP=2), no P2P, PCIe 3.0 x8 + x4, GPU0 also driving a desktop | 165 W/card (stock) | 58.3 tok/s | setup D (`SPEC=mtp CTX=long`) adapted for TP=2: `--tensor-parallel-size 2 --disable-custom-all-reduce`, `NCCL_P2P_DISABLE=1`, int8 per-token-head KV on `TRITON_ATTN`, `MAX_SEQS=8`, `GPU_UTIL=0.75`, `VISION=0`. Greedy (57.0 at the default temperature), `tok/step` 2.62 / 2.55, GSM8K 0.955 over 200, image at 3d6c954 (vLLM 0.33.0), driver 620.70, CachyOS, Docker. C8 259.7 greedy. 233,910-token pool at 150k. Measured while the desktop ran a livestream, Discord and two browsers, which is the point of the report. Its ~32k ladder shows uneven prefill sharing at N=2 (4 and 45 tok/s per stream), reproduced twice | [#477](https://github.com/syv-ai/HyperQwen/issues/477) |
 
 Batch profile (setup A), `bench/run_benchmarks.sh batch`, 64 concurrent on
 128 in / 512 out, aggregate decode:
@@ -119,6 +121,7 @@ Batch profile (setup A), `bench/run_benchmarks.sh batch`, 64 concurrent on
 | 3x RTX 3090 + 1x RTX 3090 Ti (TP=4), mixed cards, two NUMA domains, PCIe 3.0, no NVLink | 250 W/card (matched cap for the Ti) | 942 tok/s (689 at 256 in / 256 out) | 64 conc, 128 in / 512 out, the second of two passes, median TPOT 68.0 ms; e2e 863.4 tok/s. No speculation. Not the untouched setup A: `GPU_UTIL=0.90` against 0.95, `MAX_LEN=150000`, FP8 KV, a pinned KV of 17,146,314,752 bytes (pool 2,022,680 tokens), vision off. Image digest `sha256:65f399a1...` (vLLM 0.30.0 in the worker log). Cohorts (default temperature, greedy not run): C1 84.7, C2 142.7, C4 253.5, C8 370.7 decode. **Slower than one 3090 on this profile** (942 against ~1,035 decode, 863 against 948 e2e), which fits the dual-4090 report below (TP=2 slower than one card without peer-to-peer); the follow-up gives a TP=2 pair from the same box (the same-NUMA 3090s at PCIe 3.0 x8 and x16, PHB, no NVLink, 250 W, custom all-reduce disabled for failed peer access, so PYNCCL): C64 128 in / 512 out **961.1 e2e / 1,036 decode** (789 decode at 256 in / 256 out), C1 real prompts 64.6 e2e / 65.1 decode, against 863 / 942 at TP=4. So two cards beat four here, and match a single 3090. The two arms differ in `GPU_UTIL`, KV pin and topology together, and the retained logs do not show whether NCCL used P2P or SHM, so this is not a causal scaling or P2P result; the reporter plans matched P2P off/on runs at TP2 and TP4 and will post them. Prefix caching was on and saw zero hits in 106,920 queries (random prompts, as intended). No quality check was run, so no quality claim | [#135](https://github.com/syv-ai/HyperQwen/issues/135) |
 | 2x RTX 3070M 16 GB (Dicasver, TP=2), no P2P, PCIe 3.0 x8 | 115 W (vBIOS) | 740 tok/s | 64 conc, 128 in / 512 out, second run, e2e 683.9, median TPOT 86.5 ms; KV pool 385,824, GSM8K 0.960 over 200. Not the untouched setup A: as shipped it runs out of memory in CUDA-graph capture on these cards at TP=2, so `GPU_UTIL=0.90` against the launcher's 0.94 (capture at 64 kept). Prefill 1,147 tok/s at 1k, 810 at 100k; 1x100k TTFT 122 s | [#388](https://github.com/syv-ai/HyperQwen/issues/388) |
 | 4x RTX 3070M 16 GB (Dicasver, TP=4), no P2P, PCIe 3.0 x8 | 115 W (vBIOS) | 833 tok/s | 64 conc, 128 in / 512 out, second run, e2e 771.0, median TPOT 76.8 ms; KV pool 1,200,000, GSM8K 0.955 over 200. Not the untouched setup A: as shipped it runs out of memory in the JIT kernel warmup after the KV allocation, so `GPU_UTIL=0.90` against the launcher's 0.94. 1.13x the same cards at TP=2. Prefill 1,312 tok/s at 1k, 1,078 at 100k; 1x100k TTFT 92 s, TPOT 16.2 ms | [#389](https://github.com/syv-ai/HyperQwen/issues/389) |
+| 4x RTX 3090 (TP=4), two NVLink pairs (`NV4`) across four CPU sockets, PCIe 3.0 x16 | 225 W/card | **1,688 tok/s** | 64 conc, 128 in / 512 out, second run, e2e 1,601.5, median TPOT 37.9 ms; 1,408 decode at 256 in / 256 out. KV pool 2,042,893 tokens at 150k, GSM8K 0.960 over 200. Not the untouched setup A: at the shipped `GPU_UTIL=0.94` every rank ran out of memory on the first batch (16 MiB free per card), so `GPU_UTIL=0.88`. That makes three TP=4 boxes that needed 0.88-0.90, so the batch launcher now defaults an unset `GPU_UTIL` to 0.90 at TP>=4. Prefill 3,917 tok/s at 1k C16, 2,834 tok/s (36.1 s) at 100k. `gpu-unlock` on, as in the single-user row | [#488](https://github.com/syv-ai/HyperQwen/issues/488) |
 
 Measured with their own clients rather than the harness — comparable to each
 other only loosely, and not rows for either table above:
@@ -342,6 +345,56 @@ other only loosely, and not rows for either table above:
   [results repository](https://github.com/piotrmasior/hyperqwen-results) has the
   method and per-request data
   ([#439](https://github.com/syv-ai/HyperQwen/issues/439)).
+- **4x RTX 3090 (TP=4, no NVLink, P2P through the root complex), `SPEC=dflash2
+  CTX=huge` at 262,136 tokens, 350 W**: decode with its own streaming client
+  against a 2x 3090 TP=2 box running the same image and profile was 83 tok/s
+  against ~68 on short chat, 126 against 39 on dense ~400-token prose and 276
+  against 75 on repetitive code. Prefill did not move (~1.6k tok/s at a 102k
+  prompt), so the whole TP=4 gain is decode. The pool was 3,536,222 tokens,
+  13.5 concurrent requests at full length, and a 102k needle near the front
+  was recalled exactly. The TP=2 baseline is a different machine, so read
+  these as decode-only and indicative. The image was vLLM 0.33.0 at feaffb6
+  ([#476](https://github.com/syv-ai/HyperQwen/issues/476)).
+- **2x RTX 3090 (TP=2, no NVLink), `SPEC=dflash2 CTX=long PTH_FA=1`, native
+  Debian 13**: the dense prefix retention that `CTX=long` uses evicts long
+  documents cycled in turn. Seven different ~88K-token documents, then the
+  first again: 0 cached tokens and 81.04 s TTFT with the default `None`,
+  against 88,128 cached and 0.44 s with `PREFIX_RETENTION=0` (220 W). An
+  immediate re-read hits in both. `single-user/start_qwen.sh` now prints a
+  hint for this case (#483), gotcha 60 has the numbers, and
+  [debian-13-native.md](../debian-13-native.md) is the install from the same
+  box. Throughput at 290 W was 180 tok/s for one request (MTP: 134) and 521
+  for eight ([#482](https://github.com/syv-ai/HyperQwen/issues/482)).
+- **RTX 3090 + RTX 3090 Ti (PCIe 4.0 x16 + x4, no NVLink), Qwen3.8-27B FP8
+  and a Q8_0 GGUF as a coding-agent backend**: not this repo's checkpoint or
+  launchers (vLLM 0.31.0 with a local GGUF overlay, on the ce9615c venv). FP8
+  at TP=2 with MTP=3 was the fastest on short answers (0.71 s median for four
+  short functions, ~111 tok/s after the first token). PP=2 without MTP was the
+  fastest on long input: 245,821 tokens in 176 s (FP8) and 180 s (Q8_0), with
+  a 303,741-token shared KV pool on the GGUF profile. Routing Q8_0 matmuls of
+  at least 64 rows through dequantize plus cuBLAS took a 4k lookup from 40.2 to
+  3.0 s. In a five-turn tool fixture the desktop configurations hit the turn
+  limit where a GX10 finished, so tool-workflow completion and short-answer
+  speed are separate questions
+  ([#471](https://github.com/syv-ai/HyperQwen/issues/471)).
+- **RTX 5090 32 GB (sm120, 600 W), a vLLM 0.34 port of its own (not #478) and
+  a LoRA finetune**: four findings, all as A/B on one card with its own client.
+  (1) Both launchers pass `--mamba-ssm-cache-dtype float16`, and vLLM's fused
+  CUDA GDN spec-decode kernel takes only bf16 or fp32 state, so every
+  DFlash2/MTP boot falls back to the Triton GDN path. bf16 state was -3 to -4%
+  per decode step on the 5090. cpuchip repeated it on a 4090 with the #478
+  series: -0.7 to -1.2% per step, and no quality cost in needles at
+  32k/64k/100k (9/9 both), GSM8K (0.960 against 0.954 over 500) or long-document
+  NLL at 90k. The launcher default is unchanged so far. (2) An opt-in sm_120
+  prefill launch for head-256 Triton attention, `(64, 32, 4, 2)`, is about 2x
+  faster per kernel and bit-identical; a 50k prompt on the fp8 pool went from
+  16.8 to 14.2 s. It belongs upstream (vllm-project/vllm#59466). (3) NVFP4 (W4A4)
+  through FlashInfer's sm_120 CUTLASS GEMM gave 3-4x prefill and +7% per decode
+  step, with quality held (GSM8K 0.944-0.970). vLLM's own CUTLASS FP4 kernel
+  was 54% slower per step. (4) FlashInfer's FP4 JIT module does not link
+  against the pip `nvidia/cu13` tree (flashinfer-ai/flashinfer#5064), and an
+  unbounded first-boot JIT exhausted 61 GB of RAM, so set `MAX_JOBS`
+  ([#487](https://github.com/syv-ai/HyperQwen/issues/487)).
 - **Dual-GPU reports**: the controlled 1-vs-2×3090 A/B in
   [#40](https://github.com/syv-ai/HyperQwen/issues/40) (+16–35%,
   161.6 C1 greedy at 275 W, PCIe x8 without NVLink; independently reproduced
