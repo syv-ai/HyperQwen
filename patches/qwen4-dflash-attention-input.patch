@@ -1,0 +1,145 @@
+Expose the gathered single-stream attention input at the requested Qwen4Exp layers. The community tap comparison by quant-mind identifies the next attention input as the best capture point. Use the existing Eagle model protocol and limit the verifier to the CUDA implementation with one pipeline stage.
+
+Evidence: https://huggingface.co/quant-mind/Qwen4-35B-A3B-DFlash2-W4A16
+
+Kind: feature
+What: expose Qwen4Exp CUDA attention inputs for DFlash2 at PP=1
+Upstream: none
+Cut-against: 0.34.0
+Retires-when: upstream Qwen4 exposes DFlash auxiliary states
+
+--- exported from 3a78f65 (qwen4-dflash-attention-input); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/models/config.py b/model_executor/models/config.py
+index c714bb9..1c79de6 100644
+--- a/model_executor/models/config.py
++++ b/model_executor/models/config.py
+@@ -1380,6 +1380,13 @@
+         if multimodal_config is not None and multimodal_config.language_model_only:
+             _strip_qwen4_exp_mrope(vllm_config.model_config)
+         spec_config = vllm_config.speculative_config
++        if spec_config is not None and spec_config.method == "dflash":
++            if (
++                not current_platform.is_cuda()
++                or parallel_config.pipeline_parallel_size != 1
++            ):
++                raise NotImplementedError("Qwen4Exp DFlash requires CUDA and PP=1")
++            return
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
+             "ngram",
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index be16f1f..ba98e2a 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -31,10 +31,12 @@
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -296,6 +298,7 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_outputs: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -329,6 +332,10 @@
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_outputs is not None:
++            # At this layer boundary the drafter reads one mixed stream per
++            # token, after gathering the TP token axis.
++            aux_outputs.append(block_input.clone())
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -412,7 +419,7 @@
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -494,6 +501,7 @@
+             self.hyper_connection_mixer = None
+ 
+         spec_config = vllm_config.speculative_config
++        self.aux_hidden_state_layers: tuple[int, ...] = ()
+         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
+         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
+         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
+@@ -540,7 +548,7 @@
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -567,6 +575,7 @@
+             hidden_states = intermediate_tensors["hidden_states"]
+ 
+         full_num_tokens = positions.shape[-1]
++        aux_outputs: list[torch.Tensor] = []
+         block_output = None
+         injection = None
+         last_layer = None
+@@ -596,6 +605,9 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_outputs=(
++                    aux_outputs if layer_idx in self.aux_hidden_state_layers else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -663,6 +675,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_outputs:
++            return sample_hidden_states, aux_outputs
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -712,6 +726,7 @@
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -789,7 +804,7 @@
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
+         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
+         return self.model(
+@@ -1116,7 +1131,7 @@
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if intermediate_tensors is not None:
+             inputs_embeds = None
+         if inputs_embeds is not None and get_pp_group().is_first_rank:

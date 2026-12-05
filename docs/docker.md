@@ -1,5 +1,32 @@
 # Docker, and WSL2
 
+## Qwen4 on two Ampere GPUs
+
+The optional `qwen4` service serves `qwen4-35b-a3b`. This vLLM 0.34.0
+profile uses the **Qwen4Exp** configuration in the
+[palmfuture GPTQ INT4 checkpoint](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4).
+The official checkpoint uses the newer `qwen4_moe` configuration. Put the
+weights on a local SSD. About 41 GB of the 66 GB checkpoint is the BF16
+n-gram embedding table, which vLLM reads from disk during inference.
+
+```bash
+hf download palmfuture/Qwen4-35B-A3B-GPTQ-Int4 \
+  --revision 47e73e1e30f5aaabe474689a6fe64eb87372781a \
+  --local-dir "${MODELS_DIR:-./models}/Qwen4-35B-A3B-GPTQ-Int4"
+GPU_COUNT=2 docker compose --profile qwen4 up -d qwen4
+```
+
+Give this service its own port if another server is running. Set `QWEN4_SPEC=off`
+for ordinary decoding, `QWEN4_SPEC=mtp` for the native draft head, or `QWEN4_SPEC=dflash2`
+for the [Qwen4 W4A16 drafter](https://huggingface.co/quant-mind/Qwen4-35B-A3B-DFlash2-W4A16).
+For DFlash2, download revision `87659fe708be0abc9ac83b164f6ffe4a5639025a`
+into `Qwen4-35B-A3B-DFlash2-W4A16` next to the target, as above. Review
+the drafter's license note before redistributing its weights.
+Place `QWEN4_SPEC`, `VISION`, `PORT` and `VLLM_API_KEY` in the Compose
+`.env` file. The default serves text at 4096 tokens. `VISION=1` accepts
+one image per request and defaults to 16384 tokens. Both modes use TP2
+and one concurrent request. `MAX_LEN` overrides the context budget.
+
 > **WSL2 + RTX 3090 checklist** — full path: [quickstart.md](quickstart.md).
 > 1. `cp .env.example .env` and `make keygen` (never commit `.env`).
 > 2. Keep `VLLM_WSL2_ENABLE_PIN_MEMORY=1` or the V2 runner aborts on UVA.

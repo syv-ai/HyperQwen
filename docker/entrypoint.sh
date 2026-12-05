@@ -15,6 +15,7 @@ set -e
 cd /app
 cmd=${1:-single}; shift || true
 case "$cmd" in
+  qwen4) exec bash single-user/start_qwen4.sh "$@" ;;
   single|batch|turing)
     echo "entrypoint: first-boot stages: [1/3] docker/prepare.sh [2/3] verify.sh --no-server [3/3] start_qwen.sh ($cmd)"
     echo "entrypoint: stage 1 is minutes on first boot (download + requantize), seconds once prepared"

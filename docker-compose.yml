@@ -106,6 +106,12 @@ x-serve: &serve
     start_period: 900s   # first start: torch.compile + CUDA graphs + FlashInfer JIT
 
 services:
+  qwen4:
+    <<: *serve
+    profiles: [qwen4]
+    command: qwen4
+    depends_on: {}
+
   prepare:
     <<: *qwen
     command: prepare
