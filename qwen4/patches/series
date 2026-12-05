@@ -1,0 +1,15 @@
+wheel-no-enable-pdl.patch
+embed-quant-host.patch
+mtp-share-target-heads.patch
+w8a16-triton.patch
+mtp-draft-vocab.patch
+small-linear.patch
+gemma-norms.patch
+hc-sm86.patch
+moe-align-small.patch
+moe-fp4-decode.patch
+gdn-spec-replay.patch
+gdn-state-index-batch.patch
+kv-grouping.patch
+sampler-topk.patch
+phase-timing.patch

@@ -1,0 +1,206 @@
+Diagnostics, all off by default. HQ_PHASE=N wraps the engine's step phases (schedule, execute_model, prepare_attn,
+sample, ...) in perf_counter timers and prints the mean ms per step every N steps. HQ_PHASE_GPU=1 adds CUDA-event
+timing of each full-graph replay, so the GPU step time can be A/B'd independently of host speed.
+HQ_KV_GROUP_LOG=1 logs the planned KV cache groups.
+
+Kind: local
+What: per-phase step timing and KV-group logging (`HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: stays
+
+--- exported from b4466b3b8 (phase-timing); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
+index 893bae81f..57c0e0db7 100644
+--- a/v1/core/kv_cache_planning.py
++++ b/v1/core/kv_cache_planning.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """KV cache planning: grouping, sizing, and memory-fit logic."""
+ 
++import os
+ import math
+ from collections import defaultdict
+ from collections.abc import Sequence
+@@ -1044,6 +1045,14 @@
+     """
+     groups = builder.get_kv_cache_groups(vllm_config, layer_configs)
+     _check_exact_partition(groups, layer_configs)
++    if os.environ.get("HQ_KV_GROUP_LOG"):
++        for i, g in enumerate(groups):
++            specs = list(g.kv_cache_specs.values())
++            sp = specs[0]
++            logger.info("HQ kv group %d: %d layers, %s, page %d B (real %s), block %s, e.g. %s",
++                        i, len(g.layer_names), type(sp).__name__, sp.page_size_bytes,
++                        getattr(sp, "real_page_size_bytes", "?"), getattr(sp, "block_size", "?"),
++                        g.layer_names[:2])
+     return groups
+ 
+ 
+diff --git a/v1/engine/core.py b/v1/engine/core.py
+index cfb98b641..a95bb538a 100644
+--- a/v1/engine/core.py
++++ b/v1/engine/core.py
+@@ -3257,3 +3257,9 @@
+             collect_stats,
+             engine_index=dp_rank,
+         )
++
++if os.environ.get("HQ_PHASE"):
++    # HyperQwen: per-phase wall (and HQ_PHASE_GPU=1 graph-replay) timing, see hq_phase.py
++    from vllm.v1.engine import hq_phase as _hq_phase
++
++    _hq_phase.install()
+diff --git a/v1/engine/hq_phase.py b/v1/engine/hq_phase.py
+new file mode 100644
+index 000000000..6ed435131
+--- /dev/null
++++ b/v1/engine/hq_phase.py
+@@ -0,0 +1,146 @@
++"""HQ_PHASE=<every>: wall-time per engine phase (perf_counter wrappers, no GIL sampling bias).
++Prints the mean ms per execute_model call of each wrapped function every <every> steps, to stdout (serve.log)."""
++import collections
++import importlib
++import os
++import time
++
++_T = collections.defaultdict(float)
++_N = collections.defaultdict(int)
++_STEPS = [0]
++_EVERY = int(os.environ.get("HQ_PHASE", "0") or 0)
++_DEPTH = [0]
++
++TARGETS = [
++    ("vllm.v1.engine.core", "EngineCore", "step_with_batch_queue"),
++    ("vllm.v1.core.sched.scheduler", "Scheduler", "schedule"),
++    ("vllm.v1.core.sched.scheduler", "Scheduler", "update_from_output"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "execute_model"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "sample_tokens"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "prepare_inputs"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "sample"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "postprocess_sampled"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "update_requests"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "finish_requests"),
++    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "add_requests"),
++    ("vllm.v1.worker.gpu.model_states.mamba_hybrid", "MambaHybridModelState", "prepare_attn"),
++    ("vllm.models.qwen4_exp.nvidia.model_state", None, None),  # resolved below: every class's prepare_inputs
++    ("vllm.v1.worker.gpu.cudagraph_utils", None, "run_fullgraph"),
++    ("vllm.v1.worker.gpu.sample.sampler", "Sampler", "__call__"),
++    ("vllm.v1.worker.gpu.attn_utils", None, "build_attn_metadata"),
++    ("vllm.v1.worker.gpu.block_table", "BlockTables", "gather_block_tables"),
++    ("vllm.v1.worker.gpu.block_table", "BlockTables", "apply_staged_writes"),
++    ("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator", None, "propose"),
++    ("vllm.v1.worker.gpu.spec_decode.rejection_sampler", None, "__call__"),
++]
++
++
++_GPU = os.environ.get("HQ_PHASE_GPU", "0") == "1"
++_EV = []          # (label, start event, end event) waiting to be read
++_GT = collections.defaultdict(float)
++_GN = collections.defaultdict(int)
++
++
++def _drain_events():
++    keep = []
++    for lab, a, b in _EV:
++        if b.query():
++            _GT[lab] += a.elapsed_time(b)
++            _GN[lab] += 1
++        else:
++            keep.append((lab, a, b))
++    _EV[:] = keep
++
++
++def _wrap(owner, name, label):
++    fn = getattr(owner, name)
++    if getattr(fn, "_hq_phase", False):
++        return
++    gpu = _GPU and name == "run_fullgraph"
++
++    def w(*a, **k):
++        t = time.perf_counter()
++        if gpu:
++            import torch
++            e0 = torch.cuda.Event(enable_timing=True); e1 = torch.cuda.Event(enable_timing=True)
++            e0.record()
++        try:
++            return fn(*a, **k)
++        finally:
++            if gpu:
++                e1.record()
++                _EV.append((label, e0, e1))
++                if len(_EV) > 64:
++                    _drain_events()
++            _T[label] += time.perf_counter() - t
++            _N[label] += 1
++            if label == "GPUModelRunner.execute_model":
++                _STEPS[0] += 1
++                if _STEPS[0] % _EVERY == 0:
++                    s = _STEPS[0]
++                    rows = sorted(_T.items(), key=lambda x: -x[1])
++                    print("HQPHASE steps=%d " % s + " | ".join(
++                        "%s %.3fms x%.2f" % (k, v / _EVERY * 1e3, _N[k] / _EVERY) for k, v in rows), flush=True)
++                    _T.clear(); _N.clear()
++                    if _GPU:
++                        _drain_events()
++                        print("HQGPU steps=%d " % s + " | ".join(
++                            "%s %.3fms/replay n=%d" % (k, _GT[k] / max(_GN[k], 1), _GN[k]) for k in sorted(_GT)), flush=True)
++                        _GT.clear(); _GN.clear()
++
++    w._hq_phase = True
++    w.__wrapped__ = fn
++    setattr(owner, name, w)
++
++
++_GC_T0 = [0.0]
++
++
++def _gc_cb(phase, info):
++    if phase == "start":
++        _GC_T0[0] = time.perf_counter()
++    else:
++        g = info.get("generation", -1)
++        _T["gc.gen%d" % g] += time.perf_counter() - _GC_T0[0]
++        _N["gc.gen%d" % g] += 1
++
++
++def install():
++    if not _EVERY:
++        return
++    import gc
++    gc.callbacks.append(_gc_cb)
++    for mod, cls, meth in TARGETS:
++        try:
++            m = importlib.import_module(mod)
++        except Exception as e:  # noqa: BLE001
++            print("HQPHASE skip", mod, e, flush=True)
++            continue
++        if cls is None and meth is None:
++            for k, v in list(vars(m).items()):
++                if isinstance(v, type) and v.__module__ == m.__name__ and "prepare_inputs" in vars(v):
++                    _wrap(v, "prepare_inputs", k + ".prepare_inputs")
++            continue
++        if cls is None:
++            # module function: also rebind in modules that imported it by name
++            if not hasattr(m, meth):
++                for k, v in list(vars(m).items()):
++                    if isinstance(v, type) and v.__module__ == m.__name__ and meth in vars(v):
++                        _wrap(v, meth, k + "." + meth)
++                continue
++            fn = getattr(m, meth)
++            _wrap(m, meth, meth)
++            import sys
++            for om in list(sys.modules.values()):
++                try:
++                    if om is not None and getattr(om, meth, None) is fn:
++                        setattr(om, meth, getattr(m, meth))
++                except Exception:  # noqa: BLE001
++                    pass
++            continue
++        c = getattr(m, cls, None)
++        if c is None:
++            print("HQPHASE no class", mod, cls, flush=True)
++            continue
++        _wrap(c, meth, cls + "." + meth)
++    print("HQPHASE installed", flush=True)

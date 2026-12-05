@@ -1,0 +1,384 @@
+With HQ_GDN_REPLAY=1, GDN speculative decode keeps one recurrent state block per request plus a small ring of the
+last K+1 tokens' raw k, v, a and b. It does not keep 1+K full states. The verify kernel replays the accepted prefix
+onto the state and computes the K+1 outputs. The output matches the stock kernel to rel. err. 1e-3, and acceptance
+is unchanged. Per request this saves about 40 MB of state per draft token. That makes MTP K=2 affordable on 24 GB, and it is the
+precondition for any drafter at concurrency. vLLM's ReplaySSM covers GDN standard decode only.
+
+Kind: feature
+What: GDN spec-decode state replay: one state block per request plus a raw-input ring (`HQ_GDN_REPLAY`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstream ReplaySSM covers GDN spec decode
+
+--- exported from af78f7d57 (gdn-spec-replay); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/abstract.py b/model_executor/layers/mamba/abstract.py
+index 6d2ccfd8a..7d9bbb8ed 100644
+--- a/model_executor/layers/mamba/abstract.py
++++ b/model_executor/layers/mamba/abstract.py
+@@ -122,6 +122,8 @@
+     # writes the baseline's per-draft-token state slots.
+     if vllm_config.cache_config.use_replayssm:
+         return 0
++    if __import__("os").environ.get("HQ_GDN_REPLAY", "0") == "1":
++        return 0
+     return vllm_config.num_speculative_tokens
+ 
+ 
+diff --git a/model_executor/layers/mamba/gdn/hq_gdn_replay.py b/model_executor/layers/mamba/gdn/hq_gdn_replay.py
+new file mode 100644
+index 000000000..a8a0a2caa
+--- /dev/null
++++ b/model_executor/layers/mamba/gdn/hq_gdn_replay.py
+@@ -0,0 +1,255 @@
++"""GDN speculative decoding with replay instead of per-draft-token state blocks.
++
++Baseline vLLM stores the recurrent state after every token of the verify window in its own state block
++(1 + K blocks per request, ~1 MB each per GDN layer). Here each request keeps ONE state block holding the
++state after token 0 of the last verify window (token 0 is always accepted), plus a small ring with the raw
++inputs (k, v, a, b) of tokens 1..K. The next step first replays the num_accepted - 1 accepted draft tokens
++from the ring, then runs the new window, committing again after its token 0.
++
++Each program (seq, v-head, v-tile) owns its ring slice (k is duplicated per v-tile), so replay reads and
++new writes never race across programs.
++
++Ring layouts per state slot (L = num_speculative_tokens, NV = V // BV):
++  rk  [HV, NV, L, K]  bf16   raw k of the v-head's k-head
++  rv  [HV, L, V]      bf16   raw v
++  rab [HV, NV, L, 2]  fp32   raw a, b
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++
++BV_DEFAULT = 32
++
++
++@triton.jit
++def _gate(a_raw, b_raw, A_log_v, dt_bias_v, beta, threshold, BETA_SCALE: tl.constexpr):
++    x = a_raw + dt_bias_v
++    softplus_x = tl.where(beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x)
++    g = -tl.exp(A_log_v) * softplus_x
++    bb = tl.sigmoid(b_raw)
++    if BETA_SCALE != 1.0:
++        bb *= BETA_SCALE
++    return g, bb
++
++
++@triton.jit(do_not_specialize=["T"])
++def _hq_gdn_spec_replay_kernel(
++    A_log, a, b, dt_bias, beta, threshold, q, k, v, o, h, rk, rv, rab,
++    cu_seqlens, state_idx_ptr, num_accepted, scale, T,
++    stride_idx, stride_h, stride_rk, stride_rv, stride_rab,
++    sq_t, sq_h, sk_t, sk_h, sv_t, sv_h, sa_t, sb_t,
++    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
++    BK: tl.constexpr, BV: tl.constexpr, NV: tl.constexpr, L: tl.constexpr,
++    BETA_SCALE: tl.constexpr,
++):
++    i_v, i_nh = tl.program_id(0), tl.program_id(1)
++    i_n, i_hv = i_nh // HV, i_nh % HV
++    i_h = i_hv // (HV // H)
++    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
++    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
++    T_n = eos - bos
++    if T_n == 0:
++        return
++    slot = tl.load(state_idx_ptr + i_n * stride_idx).to(tl.int64)
++    if slot <= 0:
++        return
++
++    o_k = tl.arange(0, BK)
++    o_v = i_v * BV + tl.arange(0, BV)
++    mask_k = o_k < K
++    mask_v = o_v < V
++    mask_h = mask_v[:, None] & mask_k[None, :]
++
++    A_log_v = tl.load(A_log + i_hv).to(tl.float32)
++    dt_bias_v = tl.load(dt_bias + i_hv).to(tl.float32)
++
++    p_h = h + slot * stride_h + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
++    b_h = tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
++
++    p_rk = rk + slot * stride_rk + ((i_hv * NV + i_v) * L) * K + o_k
++    p_rv = rv + slot * stride_rv + (i_hv * L) * V + o_v
++    p_rab = rab + slot * stride_rab + ((i_hv * NV + i_v) * L) * 2
++
++    # 1. replay the draft tokens the last step accepted (ring slots 0 .. n_rep-1)
++    n_rep = tl.load(num_accepted + i_n).to(tl.int32) - 1
++    for j in range(0, n_rep):
++        r_k = tl.load(p_rk + j * K, mask=mask_k, other=0).to(tl.float32)
++        r_v = tl.load(p_rv + j * V, mask=mask_v, other=0).to(tl.float32)
++        r_a = tl.load(p_rab + j * 2)
++        r_b = tl.load(p_rab + j * 2 + 1)
++        r_g, r_beta = _gate(r_a, r_b, A_log_v, dt_bias_v, beta, threshold, BETA_SCALE)
++        r_k = r_k * tl.rsqrt(tl.sum(r_k * r_k) + 1e-6)
++        b_h *= tl.exp(r_g)
++        r_v -= tl.sum(b_h * r_k[None, :], 1)
++        r_v *= r_beta
++        b_h += r_v[:, None] * r_k[None, :]
++
++    # 2. the new verify window
++    p_q = q + bos * sq_t + i_h * sq_h + o_k
++    p_k = k + bos * sk_t + i_h * sk_h + o_k
++    p_v = v + bos * sv_t + i_hv * sv_h + o_v
++    p_a = a + bos * sa_t + i_hv
++    p_b = b + bos * sb_t + i_hv
++    p_o = o + (bos * HV + i_hv) * V + o_v
++    for i_t in range(0, T_n):
++        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
++        raw_k = tl.load(p_k, mask=mask_k, other=0)
++        raw_v = tl.load(p_v, mask=mask_v, other=0)
++        raw_a = tl.load(p_a).to(tl.float32)
++        raw_b = tl.load(p_b).to(tl.float32)
++        b_g, b_beta = _gate(raw_a, raw_b, A_log_v, dt_bias_v, beta, threshold, BETA_SCALE)
++        b_k = raw_k.to(tl.float32)
++        b_v = raw_v.to(tl.float32)
++        b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6)
++        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
++        b_q = b_q * scale
++        b_h *= tl.exp(b_g)
++        b_v -= tl.sum(b_h * b_k[None, :], 1)
++        b_v *= b_beta
++        b_h += b_v[:, None] * b_k[None, :]
++        b_o = tl.sum(b_h * b_q[None, :], 1)
++        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
++        if i_t == 0:
++            # token 0 (the last sampled token) is always accepted: commit
++            tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=mask_h)
++        elif i_t <= L:
++            jw = i_t - 1
++            tl.store(p_rk + jw * K, raw_k.to(p_rk.dtype.element_ty), mask=mask_k)
++            tl.store(p_rv + jw * V, raw_v.to(p_rv.dtype.element_ty), mask=mask_v)
++            tl.store(p_rab + jw * 2, raw_a)
++            tl.store(p_rab + jw * 2 + 1, raw_b)
++        p_q += sq_t
++        p_k += sk_t
++        p_v += sv_t
++        p_o += HV * V
++        p_a += sa_t
++        p_b += sb_t
++
++
++def ring_shapes(num_v_heads: int, head_k_dim: int, head_v_dim: int, num_spec: int, bv: int = BV_DEFAULT):
++    nv = triton.cdiv(head_v_dim, bv)
++    return ((num_v_heads, nv, num_spec, head_k_dim), (num_v_heads, num_spec, head_v_dim),
++            (num_v_heads, nv, num_spec, 2))
++
++
++def hq_gdn_spec_replay(A_log, a, b, dt_bias, q, k, v, state, rk, rv, rab, cu_seqlens, state_indices,
++                       num_accepted, beta_scale: float = 1.0, scale: float | None = None,
++                       beta: float = 1.0, threshold: float = 20.0):
++    """q, k: [1, T, H, K]; v: [1, T, HV, V]; a, b: [T, HV]; state: [slots, HV, V, K];
++    state_indices: [N] or [N, *] (column 0 used); num_accepted: [N]. Returns o [1, T, HV, V]."""
++    _, T, H, K = k.shape
++    HV, V = v.shape[2], v.shape[3]
++    N = cu_seqlens.numel() - 1
++    BK = triton.next_power_of_2(K)
++    BV = BV_DEFAULT
++    NV = triton.cdiv(V, BV)
++    L = rk.shape[3]
++    assert rk.shape[1:] == (HV, NV, L, K) and rv.shape[1:] == (HV, L, V) and rab.shape[1:] == (HV, NV, L, 2)
++    if scale is None:
++        scale = K ** -0.5
++    stride_idx = state_indices.stride(0)
++    # q/k/v/a/b may be strided views of the fused projection output: pass strides, never copy
++    def last_contig(t):
++        return t if t.stride(-1) == 1 else t.contiguous()
++    q, k, v, a, b = (last_contig(t) for t in (q, k, v, a, b))
++    o = q.new_empty(v.shape)
++    _hq_gdn_spec_replay_kernel[(NV, N * HV)](
++        A_log, a, b, dt_bias, beta, threshold, q, k, v, o, state, rk, rv, rab, cu_seqlens, state_indices,
++        num_accepted, scale, T, stride_idx, state.stride(0), rk.stride(0), rv.stride(0), rab.stride(0),
++        q.stride(1), q.stride(2), k.stride(1), k.stride(2), v.stride(1), v.stride(2), a.stride(0), b.stride(0),
++        H=H, HV=HV, K=K, V=V, BK=BK, BV=BV, NV=NV, L=L, BETA_SCALE=beta_scale,
++        num_warps=4, num_stages=3)
++    return o
++
++
++if __name__ == "__main__":
++    # Equivalence test against the baseline kernel with 1+K state blocks per request.
++    from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
++        fused_sigmoid_gating_delta_rule_update)
++    torch.manual_seed(0)
++    dev = "cuda"
++    H, HV, K, V, L = 16, 32, 128, 128, 7
++    N = 6
++    nslots = 1 + N * (L + 1) + 1
++    A_log = torch.randn(HV, device=dev) * 0.5
++    dt_bias = torch.randn(HV, device=dev) * 0.5
++    h_init = (torch.randn(N, HV, V, K, device=dev) * 0.1).bfloat16()
++
++    # baseline state pool: request i uses blocks [1 + i*(L+1), ..., (i+1)*(L+1)]
++    base_pool = torch.zeros(nslots, HV, V, K, device=dev, dtype=torch.bfloat16)
++    base_idx = torch.stack([torch.arange(L + 1, device=dev) + 1 + i * (L + 1) for i in range(N)]).int()
++    base_pool[base_idx[:, 0].long()] = h_init
++    # replay pool: one slot per request (slot i+1)
++    rp = torch.zeros(N + 1, HV, V, K, device=dev, dtype=torch.bfloat16)
++    rp[1:] = h_init
++    rshapes = ring_shapes(HV, K, V, L)
++    rk = torch.zeros(N + 1, *rshapes[0], device=dev, dtype=torch.bfloat16)
++    rv = torch.zeros(N + 1, *rshapes[1], device=dev, dtype=torch.bfloat16)
++    rab = torch.zeros(N + 1, *rshapes[2], device=dev, dtype=torch.float32)
++    rep_idx = torch.arange(1, N + 1, device=dev).int()
++
++    acc = torch.ones(N, device=dev, dtype=torch.int32)
++    worst = 0.0
++    for step in range(12):
++        lens = torch.randint(1, L + 2, (N,)).tolist() if step % 3 else [L + 1] * N
++        cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), device=dev, dtype=torch.int32)
++        T = int(cu[-1])
++        q = torch.randn(1, T, H, K, device=dev).bfloat16()
++        k = torch.randn(1, T, H, K, device=dev).bfloat16()
++        v = torch.randn(1, T, HV, V, device=dev).bfloat16()
++        a = torch.randn(T, HV, device=dev).bfloat16()
++        b = torch.randn(T, HV, device=dev).bfloat16()
++        o_ref, _ = fused_sigmoid_gating_delta_rule_update(
++            A_log=A_log, a=a, b=b, dt_bias=dt_bias, q=q, k=k, v=v, initial_state=base_pool,
++            inplace_final_state=True, cu_seqlens=cu, ssm_state_indices=base_idx,
++            num_accepted_tokens=acc, use_qk_l2norm_in_kernel=True)
++        # feed strided views of one fused buffer, like the model does
++        fused = torch.cat([q.view(T, -1), k.view(T, -1), v.view(T, -1)], 1)
++        qs = fused[:, :H * K].view(1, T, H, K)
++        ks = fused[:, H * K:2 * H * K].view(1, T, H, K)
++        vs = fused[:, 2 * H * K:].view(1, T, HV, V)
++        ab = torch.cat([a, b], 1)
++        o = hq_gdn_spec_replay(A_log, ab[:, :HV], ab[:, HV:], dt_bias, qs, ks, vs, rp, rk, rv, rab, cu, rep_idx, acc)
++        err = ((o.float() - o_ref.float()).norm() / o_ref.float().norm()).item()
++        worst = max(worst, err)
++        print(f"step {step} lens {lens} acc {acc.tolist()} rel err {err:.5f}")
++        # next step: accept a random prefix of each window (1..len)
++        acc = torch.tensor([int(torch.randint(1, n + 1, (1,))) for n in lens], device=dev, dtype=torch.int32)
++    print("WORST", worst)
++
++    def bench(f, it=200):
++        for _ in range(5):
++            f()
++        torch.cuda.synchronize()
++        t = torch.cuda.Event(enable_timing=True)
++        e = torch.cuda.Event(enable_timing=True)
++        t.record()
++        for _ in range(it):
++            f()
++        e.record()
++        torch.cuda.synchronize()
++        return t.elapsed_time(e) / it * 1000
++
++    for N in (1, 16, 48):
++        lens = [L + 1] * N
++        cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), device=dev, dtype=torch.int32)
++        T = int(cu[-1])
++        q = torch.randn(1, T, H, K, device=dev).bfloat16()
++        k = torch.randn(1, T, H, K, device=dev).bfloat16()
++        v = torch.randn(1, T, HV, V, device=dev).bfloat16()
++        a = torch.randn(T, HV, device=dev).bfloat16()
++        b = torch.randn(T, HV, device=dev).bfloat16()
++        pool = torch.zeros(1 + N * (L + 1), HV, V, K, device=dev, dtype=torch.bfloat16)
++        bidx = torch.stack([torch.arange(L + 1, device=dev) + 1 + i * (L + 1) for i in range(N)]).int()
++        accN = torch.full((N,), 4, device=dev, dtype=torch.int32)
++        rp = torch.zeros(N + 1, HV, V, K, device=dev, dtype=torch.bfloat16)
++        rk = torch.zeros(N + 1, *rshapes[0], device=dev, dtype=torch.bfloat16)
++        rv = torch.zeros(N + 1, *rshapes[1], device=dev, dtype=torch.bfloat16)
++        rab = torch.zeros(N + 1, *rshapes[2], device=dev, dtype=torch.float32)
++        ridx = torch.arange(1, N + 1, device=dev).int()
++        tb = bench(lambda: fused_sigmoid_gating_delta_rule_update(
++            A_log=A_log, a=a, b=b, dt_bias=dt_bias, q=q, k=k, v=v, initial_state=pool,
++            inplace_final_state=True, cu_seqlens=cu, ssm_state_indices=bidx,
++            num_accepted_tokens=accN, use_qk_l2norm_in_kernel=True))
++        tr = bench(lambda: hq_gdn_spec_replay(A_log, a, b, dt_bias, q, k, v, rp, rk, rv, rab, cu, ridx, accN))
++        print(f"N={N}: baseline {tb:.1f} us  replay {tr:.1f} us")
+diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 8a69f8a88..6d4c9d4b3 100644
+--- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -820,6 +820,10 @@
+         return o, final_state
+ 
+ 
++import os as _hq_os
++_HQ_GDN_REPLAY = _hq_os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++
++
+ @PluggableLayer.register("qwen_gated_delta_net_attention")
+ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+     def get_state_shape(
+@@ -836,15 +840,25 @@
+             self.cache_config.replayssm_buffer_len
+             if self.cache_config.use_replayssm
+             else None,
+-        )
++        ) + self._hq_ring_shapes()
++
++    def _hq_replay_on(self) -> bool:
++        return _HQ_GDN_REPLAY and self.num_spec > 0 and not self.cache_config.use_replayssm
++
++    def _hq_ring_shapes(self) -> tuple:
++        if not self._hq_replay_on():
++            return ()
++        from .hq_gdn_replay import ring_shapes
++        return ring_shapes(self.num_v_heads // self.tp_size, self.head_k_dim, self.head_v_dim, self.num_spec)
+ 
+     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
++        extra = (torch.bfloat16, torch.bfloat16, torch.float32) if self._hq_replay_on() else ()
+         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+             self.model_config.dtype,
+             self.cache_config.mamba_cache_dtype,
+             self.cache_config.mamba_ssm_cache_dtype,
+             self.cache_config.use_replayssm,
+-        )
++        ) + extra
+ 
+     def __init__(
+         self,
+@@ -1062,6 +1076,7 @@
+ 
+         self.enable_fused_gdn_spec_decode = (
+             self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
++            and not _HQ_GDN_REPLAY
+         )
+         if self.speculative_config is not None:
+             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
+@@ -1456,6 +1471,15 @@
+ 
+         return mixed_qkv_out, z_out, b_out, a_out
+ 
++    def _hq_qkv_views(self, mixed_qkv):
++        q_dim = self.key_dim // self.tp_size
++        k_dim = self.key_dim // self.tp_size
++        v_dim = self.value_dim // self.tp_size
++        query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
++        return (query.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0),
++                key.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0),
++                value.unflatten(-1, (-1, self.head_v_dim)).unsqueeze(0))
++
+     def rearrange_mixed_qkv(self, mixed_qkv):
+         """Split packed qkv into contiguous (1, seq, heads, dim) tensors.
+ 
+@@ -2371,7 +2395,10 @@
+         else:
+             mixed_qkv_non_spec = None
+ 
+-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
++        if _HQ_GDN_REPLAY and mixed_qkv_spec is not None and len(self.kv_cache) >= 5:
++            query_spec, key_spec, value_spec = self._hq_qkv_views(mixed_qkv_spec)
++        else:
++            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+ 
+         # Split mixed non-spec-decode+prefill to process independently
+         split_non_spec = (
+@@ -2483,7 +2510,15 @@
+         # 2. Recurrent attention
+ 
+         # 2.1: Process the multi-query part
+-        if spec_sequence_masks is not None:
++        if spec_sequence_masks is not None and len(self_kv_cache) >= 5 and _HQ_GDN_REPLAY:
++            from .hq_gdn_replay import hq_gdn_spec_replay
++            core_attn_out_spec = hq_gdn_spec_replay(
++                self.A_log, a_spec, b_spec, self.dt_bias, query_spec, key_spec, value_spec,
++                ssm_state, self_kv_cache[-3], self_kv_cache[-2], self_kv_cache[-1],
++                spec_query_start_loc[: attn_metadata.num_spec_decodes + 1],  # type: ignore[index]
++                spec_state_indices_tensor, num_accepted_tokens, beta_scale=self.beta_scale)
++            last_recurrent_state = None
++        elif spec_sequence_masks is not None:
+             core_attn_out_spec, last_recurrent_state = (
+                 fused_sigmoid_gating_delta_rule_update(
+                     A_log=self.A_log,

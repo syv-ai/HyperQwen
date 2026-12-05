@@ -1,0 +1,55 @@
+Quantize the token embedding with the checkpoint's quant config, and with HQ_EMBED_HOST=1 keep the NVFP4 embedding
+(weight and block scales) in pinned host memory, read through a UVA device view.
+
+248320 x 2048 bf16 is 1.0 GB, and NVFP4 cuts that to 0.29 GB. A decode step gathers one row per token, so host
+residency costs about 3 us per step over PCIe and frees the 0.29 GB for KV cache on a 24 GB card.
+
+Kind: feature
+What: NVFP4 token embedding, optionally in pinned host memory (`HQ_EMBED_HOST=1`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from c03806253 (embed-quant-host); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 8f28c8272..99064c90e 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -1910,6 +1910,18 @@
+             device=layer.weight.device,
+         )
+         refill_derived(layer, "e2m1_lut", torch.cat((e2m1, -e2m1)))
++        import os as _os
++        if (_os.environ.get("HQ_EMBED_HOST", "0") == "1" and layer.weight.is_cuda
++                and not getattr(layer, "_hq_host", None)):
++            from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++            keep = []
++            for name in ("weight", "weight_scale"):
++                prm = getattr(layer, name)
++                host = prm.data.cpu().pin_memory()
++                keep.append(host)
++                prm.data = get_accelerator_view_from_cpu_tensor(host)
++            layer._hq_host = keep
++            torch.cuda.empty_cache()
+ 
+     def apply(self, layer, x, bias=None):
+         # Reached only when a model uses the embedding as its LM head.
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index 3e11c99d0..91743d0d8 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -526,8 +526,12 @@
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
++            # HyperQwen: quantizable embedding (W4A16_NVFP4 on 24 GB cards).
+             self.embed_tokens = VocabParallelEmbedding(
+-                self.vocab_size, config.hidden_size
++                self.vocab_size,
++                config.hidden_size,
++                quant_config=vllm_config.quant_config,
++                prefix="model.language_model.embed_tokens",
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()

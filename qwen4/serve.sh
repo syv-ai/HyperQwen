@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Serve Qwen4-35B-A3B on one 24 GB SM86 card with the measured recipe (qwen4/README.md).
+#
+#   MODE=conc   MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh   # throughput: 64 seqs x 2k context, no spec
+#   MODE=mtp    MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh   # single stream: MTP K=2, pruned draft head
+#
+# Knobs: PORT (8000), K (MTP draft tokens, 2), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it);
+# extra arguments go to `vllm serve`.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+MODE=${MODE:-conc}
+MODEL=${MODEL:?MODEL=<converted checkpoint dir>}
+[ -n "${VENV:-}" ] && source "$VENV/bin/activate"
+
+# KV layout and grouping (kv-grouping): GDN layers in pairs, packed 192-token attention blocks
+export VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2 HQ_ATTN_BLOCK=192
+# the QSA indexer's prefill workspace is not memory-profiled; the 512 MB default OOMs next to a full KV cache
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
+# int8 hyper-connection weights (hc-sm86) and the NVFP4 embedding in pinned host memory (embed-quant-host)
+export HQ_HC_INT8=1 HQ_EMBED_HOST=1
+export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+
+common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
+        --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
+        --max-num-batched-tokens 1024 --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling)
+case "$MODE" in
+  conc)
+    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-2048}" --max-num-seqs "${SEQS:-64}" \
+      --kv-cache-memory "${KVM:-2200000000}" "$@" ;;
+  mtp)
+    export HQ_GDN_REPLAY=1 HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
+    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \
+      --kv-cache-memory "${KVM:-700000000}" \
+      --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${K:-2}}" \
+      --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}' "$@" ;;
+  *) echo "MODE must be conc or mtp" >&2; exit 2 ;;
+esac

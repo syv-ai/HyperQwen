@@ -1,0 +1,94 @@
+The GDN metadata builders' state-index host-to-device copies (one per GDN KV group per step) are deferred and issued
+as one torch._foreach_copy_ at the end of build_attn_metadata. This trims host time per step. Single-stream decode on the 3090 is
+GPU-bound in fast host phases, and there was no measurable end-to-end change. `HQ_UBT_BATCH=0` restores the per-builder copies.
+
+Kind: feature
+What: batch the GDN builders' state-index copies into one foreach copy (`HQ_UBT_BATCH`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from b30f3d505 (gdn-state-index-batch); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/attention/backends/gdn_attn.py b/v1/attention/backends/gdn_attn.py
+index 30f54ab4f..cf795a277 100644
+--- a/v1/attention/backends/gdn_attn.py
++++ b/v1/attention/backends/gdn_attn.py
+@@ -93,6 +93,10 @@
+     )
+ 
+ 
++# HQ: deferred state-index copies, flushed by build_attn_metadata (None = copy now)
++_HQ_PENDING = None
++
++
+ @dataclass(slots=True)
+ class GDNFlashInferCheckpointPlan:
+     every_n_tokens: int
+@@ -922,18 +926,24 @@
+         ):
+             assert m.spec_state_indices_tensor is not None
+             batch_size = m.spec_state_indices_tensor.shape[0]
+-            self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
+-                spec_indices, non_blocking=True
+-            )
++            if _HQ_PENDING is not None:
++                _HQ_PENDING.append((self.spec_state_indices_tensor[: m.num_spec_decodes], spec_indices))
++            else:
++                self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
++                    spec_indices, non_blocking=True
++                )
+             spec_indices = self.spec_state_indices_tensor[:batch_size]
+             spec_indices[m.num_spec_decodes :].fill_(NULL_BLOCK_ID)
+ 
+         if self._stage_decode(m.num_prefills, m.num_decodes, m.num_spec_decodes):
+             assert m.non_spec_state_indices_tensor is not None
+             batch_size = m.non_spec_state_indices_tensor.shape[0]
+-            self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
+-                non_spec_indices, non_blocking=True
+-            )
++            if _HQ_PENDING is not None:
++                _HQ_PENDING.append((self.non_spec_state_indices_tensor[: m.num_decodes], non_spec_indices))
++            else:
++                self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
++                    non_spec_indices, non_blocking=True
++                )
+             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
+             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
+ 
+diff --git a/v1/worker/gpu/attn_utils.py b/v1/worker/gpu/attn_utils.py
+index fbf56707b..e1720a2ac 100644
+--- a/v1/worker/gpu/attn_utils.py
++++ b/v1/worker/gpu/attn_utils.py
+@@ -134,6 +134,12 @@
+         )
+ 
+ 
++import os as _hq_os_ubt
++
++import vllm.v1.attention.backends.gdn_attn as _hq_gdn
++
++_HQ_UBT_BATCH = _hq_os_ubt.environ.get("HQ_UBT_BATCH", "1") == "1"
++
+ def get_kv_cache_layer_configs(
+     vllm_config: VllmConfig,
+ ) -> dict[str, KVCacheLayerConfig]:
+@@ -487,6 +493,8 @@
+     fast_prefill: FastPrefillBatchMetadata | None = None,
+     req_idx: np.ndarray | None = None,
+ ) -> dict[str, Any]:
++    if _HQ_UBT_BATCH:
++        _hq_gdn._HQ_PENDING = []
+     seq_lens = seq_lens[:num_reqs]
+     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
+         # FULL graphs include inactive padded requests. Their prompt lengths
+@@ -592,4 +600,9 @@
+             for layer_name in attn_group.layer_names:
+                 attn_metadata[layer_name] = metadata
+         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
++    if _HQ_UBT_BATCH:
++        _pend = _hq_gdn._HQ_PENDING
++        _hq_gdn._HQ_PENDING = None
++        if _pend:
++            torch._foreach_copy_([d for d, _ in _pend], [s for _, s in _pend], non_blocking=True)
+     return attn_metadata

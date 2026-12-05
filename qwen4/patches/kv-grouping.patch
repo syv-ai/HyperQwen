@@ -1,0 +1,93 @@
+KV cache grouping for Qwen4 on 24 GB. With VLLM_KV_CACHE_LAYOUT=BLHNC, HQ_GDN_GROUP=n merges the 30 GDN layers
+into groups of n, and HQ_ATTN_BLOCK=b sets the packed attention block size (rounded to the layout's alignment).
+The default grouping padded every attention, indexer and PLE group to an 11 MB block per request, so a 3090 fit
+27 sequences. With HQ_GDN_GROUP=2 and HQ_ATTN_BLOCK=192 it fits 64, and the 1500 tok/s concurrent target came
+from this change.
+
+Kind: feature
+What: Qwen4 KV group sizing: paired GDN groups and a packed attention block (`HQ_GDN_GROUP`, `HQ_ATTN_BLOCK`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstream sizes hybrid groups without per-group padding
+
+--- exported from 23ca872f4 (kv-grouping); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index 91743d0d8..67f7afabc 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -10,6 +10,8 @@
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+ 
+ from vllm import envs
++from vllm.logger import init_logger
++logger = init_logger(__name__)
+ from vllm.config import VllmConfig
+ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+ from vllm.distributed import get_pp_group
+@@ -807,6 +809,47 @@
+         return loaded
+ 
+ 
++def _hq_packed_block_size(cls, vllm_config, attn_page_size_1_token, mamba_page_size, alignment):
++    import os
++    b = int(os.environ.get("HQ_ATTN_BLOCK", "0"))
++    if b <= 0 or os.environ.get("VLLM_KV_CACHE_LAYOUT") != "BLHNC":
++        return None
++    b = alignment * -(-b // alignment)
++    logger.info("HQ packed attention block size %d (alignment %d, attn %d B/token, mamba page %d)",
++                b, alignment, attn_page_size_1_token, mamba_page_size)
++    return b
++
++
++def _hq_kv_cache_groups(cls, vllm_config, layer_configs):
++    import dataclasses
++    import os
++    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
++    groups = get_kv_cache_groups(vllm_config, layer_configs)
++    n = int(os.environ.get("HQ_GDN_GROUP", "0"))
++    if n <= 0:
++        n = 10**6
++    out = []
++    gdn = [g for g in groups if all(name.endswith(".linear_attn") for name in g.layer_names)]
++    rest = [g for g in groups if not all(name.endswith(".linear_attn") for name in g.layer_names)]
++    specs = {}
++    for g in gdn:
++        specs.update(g.kv_cache_specs)
++    names = list(specs)
++    for i in range(0, len(names), n):
++        sub = {name: specs[name] for name in names[i:i + n]}
++        out.append(dataclasses.replace(gdn[0], kv_cache_specs=sub, unprojected_specs=()))
++    out += rest
++    logger.info("HQ KV grouping: GDN in groups of %d, %d groups total", n, len(out))
++    for i, g in enumerate(out):
++        try:
++            mb = g.max_allocated_blocks_per_request(vllm_config)
++        except Exception as e:
++            mb = repr(e)[:80]
++        logger.info("HQ grp %d: %s x%d block %d page %d maxblocks %s", i, g.manager_cls.__name__,
++                    len(g.layer_names), g.block_size, g.page_size_bytes, mb)
++    return out
++
++
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
+@@ -818,6 +861,8 @@
+     IsHybrid,
+     SupportsReplaySSM,
+ ):
++    get_kv_cache_groups = classmethod(_hq_kv_cache_groups)
++    get_packed_hybrid_block_size = classmethod(_hq_packed_block_size)
+     # The QSA indexer is not listed: quant configs read this mapping before the
+     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
+     # into `qkv_proj` only when it is quantized like q/k/v.
+@@ -1072,6 +1117,8 @@
+     SupportsReplaySSM,
+ ):
+     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
++    get_kv_cache_groups = classmethod(_hq_kv_cache_groups)
++    get_packed_hybrid_block_size = classmethod(_hq_packed_block_size)
+ 
+     requires_raw_input_tokens = True
+ 

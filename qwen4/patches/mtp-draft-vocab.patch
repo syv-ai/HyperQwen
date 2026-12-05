@@ -1,0 +1,66 @@
+With HQ_MTP_VOCAB=<ids.pt>, the MTP draft head computes logits only over a pruned vocabulary, using rows of the target's
+int8 LM head, and scatters them into a -inf full-vocab row. The full head costs 0.59 ms per draft step on a 3090, more than the rest of the
+draft step together (about 0.39 ms with the pruned head). The 64k-token head is built from wikitext and code token
+counts (99.6% token coverage, qwen4/data/mtp_vocab64k.pt), and acceptance is unchanged (prose AL 1.7, math 2.6,
+code 2.5 at K=2). Verification still uses the full target head, so output
+quality does not depend on the pruning.
+
+Kind: feature
+What: vocab-pruned int8 MTP draft head (`HQ_MTP_VOCAB`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 80f657752 (mtp-draft-vocab); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
+index 97586ef47..0d066c69e 100644
+--- a/models/qwen4_exp/nvidia/mtp.py
++++ b/models/qwen4_exp/nvidia/mtp.py
+@@ -496,9 +496,35 @@
+             spec_step_idx=spec_step_idx,
+         )
+ 
++    def _hq_build_vocab_head(self) -> None:
++        import json, os
++        from safetensors import safe_open
++        path = os.environ.get("HQ_MTP_VOCAB")
++        if not path:
++            return
++        from vllm.model_executor.layers.quantization import hq_w8a16_op  # noqa: F401
++        mdir = self.vllm_config.model_config.model
++        wmap = json.load(open(os.path.join(mdir, "model.safetensors.index.json")))["weight_map"]
++        ids = torch.load(path).long()
++        with safe_open(os.path.join(mdir, wmap["lm_head.weight"]), "pt") as f:
++            w = f.get_tensor("lm_head.weight")
++        with safe_open(os.path.join(mdir, wmap["lm_head.weight_scale"]), "pt") as f:
++            sc = f.get_tensor("lm_head.weight_scale")
++        assert w.dtype == torch.int8, "pruned MTP head needs the int8 lm_head checkpoint"
++        dev = torch.device("cuda", torch.cuda.current_device())
++        self._hq_vocab_q = w[ids].contiguous().to(dev)
++        self._hq_vocab_s = sc[ids].contiguous().to(dev)
++        self._hq_vocab_ids = ids.to(dev)
++        del w, sc
++
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
++        if getattr(self, "_hq_vocab_q", None) is not None:
++            small = torch.ops.vllm.hq_w8a16(hidden_states, self._hq_vocab_q, self._hq_vocab_s)
++            out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
++            out[:, self._hq_vocab_ids] = small
++            return out
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -515,7 +541,9 @@
+             self,
+             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
+         )
+-        return loader.load_weights(remap_weight_names(), mapper=mapper)
++        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
++        self._hq_build_vocab_head()
++        return loaded
+ 
+ 
+ __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
