@@ -385,7 +385,9 @@ other only loosely, and not rows for either table above:
   per decode step on the 5090. cpuchip repeated it on a 4090 with the #478
   series: -0.7 to -1.2% per step, and no quality cost in needles at
   32k/64k/100k (9/9 both), GSM8K (0.960 against 0.954 over 500) or long-document
-  NLL at 90k. The launcher default is unchanged so far. (2) An opt-in sm_120
+  NLL at 90k. A 3090 (sm86) gave -1.2 to -1.8% per step, and the single-user
+  launchers now default to bf16 state; batch mode runs no drafter and keeps
+  float16. (2) An opt-in sm_120
   prefill launch for head-256 Triton attention, `(64, 32, 4, 2)`, is about 2x
   faster per kernel and bit-identical; a 50k prompt on the fp8 pool went from
   16.8 to 14.2 s. It belongs upstream (vllm-project/vllm#59466). (3) NVFP4 (W4A4)
