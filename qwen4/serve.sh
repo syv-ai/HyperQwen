@@ -20,6 +20,8 @@ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
 export HQ_HC_INT8=1 HQ_EMBED_HOST=1
 # 4-bit screen + exact rescore LM head for top-k sampling at <= 16 tokens (lm-head-screen); costs 0.5 GB
 export HQ_LM_SCREEN=${HQ_LM_SCREEN:-1}
+# prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
+export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4

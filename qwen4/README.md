@@ -51,6 +51,7 @@ re-export and may be edited; the hunks may not.
 | kv-grouping | paired GDN KV groups, packed attention block size | `HQ_GDN_GROUP`, `HQ_ATTN_BLOCK` (off) |
 | sampler-topk | chunked top-k/top-p sampler when every top_k <= 64 | `HQ_SAMPLER` (1) |
 | lm-head-screen | 4-bit screen + exact rescore LM head when every request samples top_k <= 64 or greedily, <= 16 tokens | `HQ_LM_SCREEN` (0; serve.sh: 1) |
+| prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
 | phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
@@ -86,7 +87,9 @@ What the recipe sets, and why:
   the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from
   0.67 to 0.43 ms at one token and 0.71 to 0.52 ms at MTP verify. It needs top_k <= 64 (the checkpoint's default
   is 20) or greedy decoding, and no logprobs, penalties or grammar; other requests get the full head.
-- `--kv-cache-memory 2200000000`. 2.4 GB OOMs in the LM head's prompt-logprob GEMM.
+- `HQ_PROMPT_LOGPROBS_CHUNK=128`. Prompt logprobs computed 1024 rows of logits at once, 0.5 GB; next to the
+  screen that OOMed at 2.2 GB of KV cache and killed the engine.
+- `--kv-cache-memory 2200000000` (73k tokens). 2.4 GB does not start; 1.9 GB preempts at 48 streams (1600 tok/s).
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 

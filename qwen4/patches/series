@@ -14,3 +14,4 @@ kv-grouping.patch
 sampler-topk.patch
 lm-head-screen.patch
 phase-timing.patch
+prompt-logprobs-chunk.patch
