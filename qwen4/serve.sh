@@ -22,6 +22,11 @@ export HQ_HC_INT8=1 HQ_EMBED_HOST=1
 export HQ_LM_SCREEN=${HQ_LM_SCREEN:-1}
 # prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
 export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
+# int4 GDN in/out projections (w4-gdn), when the GPTQ sidecar exists (qwen4/scripts/gptq_w4.py); frees 0.6 GB for KV
+W4_SIDECAR=${HQ_W4_SIDECAR:-$MODEL/w4_gptq.safetensors}
+if [ -z "${HQ_W4+set}" ] && [ -f "$W4_SIDECAR" ]; then
+  export HQ_W4='linear_attn\.(in_proj|out_proj)' HQ_W4_SIDECAR=$W4_SIDECAR
+fi
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
@@ -30,7 +35,7 @@ common=(--served-model-name qwen4 --language-model-only --trust-remote-code --re
 case "$MODE" in
   conc)
     exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-2048}" --max-num-seqs "${SEQS:-64}" \
-      --kv-cache-memory "${KVM:-2200000000}" "$@" ;;
+      --kv-cache-memory "${KVM:-$([ -n "${HQ_W4:-}" ] && echo 2800000000 || echo 2200000000)}" "$@" ;;
   mtp)
     export HQ_GDN_REPLAY=1 HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
     exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \

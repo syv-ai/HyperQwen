@@ -15,3 +15,5 @@ sampler-topk.patch
 lm-head-screen.patch
 phase-timing.patch
 prompt-logprobs-chunk.patch
+hq-compile-hash.patch
+w4-gdn.patch
