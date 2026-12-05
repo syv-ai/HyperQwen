@@ -17,6 +17,7 @@ qwen_normalize_extra_args
 qwen_check_bool_knobs
 qwen_fa2_fp8kv_single_only alternative.sh
 qwen_kv_offload_args
+qwen_ssm_dtype
 qwen_prefix_cache
 
 if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
@@ -154,7 +155,7 @@ qwen_exec vllm serve "$MODEL" \
   --api-server-count 1 \
   "${VISION_ARGS[@]}" \
   ${ATTN_ARGS} \
-  --mamba-ssm-cache-dtype float16 \
+  --mamba-ssm-cache-dtype $SSM_DTYPE \
   "${ASYNC_ARGS[@]}" \
   --max-num-batched-tokens 2048 \
   "${SPEC_ARGS[@]}" \
