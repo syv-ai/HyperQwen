@@ -17,3 +17,5 @@ phase-timing.patch
 prompt-logprobs-chunk.patch
 hq-compile-hash.patch
 w4-gdn.patch
+hc-large-m.patch
+gdn-state-int8.patch

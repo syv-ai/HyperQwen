@@ -9,14 +9,15 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 
 | workload | result |
 |---|---|
-| 64 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2175 tok/s** sustained (48: 2024; 2245 at 64 with `KVM=2900000000`) |
-| single stream, no speculation (`MODE=conc`) | 181 tok/s (GPU step 5.03 ms + 0.43 ms sampling) |
-| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 216 tok/s, math 283, code 295 (AL 1.72 / 2.53 / 2.48), TTFT ~80 ms |
-| quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2600 tok/s** sustained (64: 2419, 48: 2145) |
+| single stream, no speculation (`MODE=conc`) | 182 tok/s (GPU step 5.03 ms + 0.43 ms sampling) |
+| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 213-216 tok/s, math 283-291, code 295-302 (AL 1.72 / 2.55 / 2.5), TTFT ~80 ms |
+| quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
 
-Without the int4 GDN projections (no GPTQ sidecar): 48 streams 1976 tok/s, single stream 166, MTP prose 205 / math
-289 / code 275. The mixed eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and
-Wikipedia in English, German, Danish and French.
+Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
+prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
+eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and Wikipedia in English, German,
+Danish and French; run-to-run noise on it is about 0.003.
 
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
 on a 3090.
@@ -59,6 +60,8 @@ re-export and may be edited; the hunks may not.
 | prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
 | hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |
 | w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT` |
+| hc-large-m | HC down/up launch configs above 64 tokens (the down took 70-105 us per call at M = 65..128, now 21) | - |
+| gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
 are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
@@ -90,13 +93,18 @@ in_proj and 4-10x on out_proj, whose inputs have strong outlier channels.
 
 ## Serving
 
-    MODE=conc MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh     # throughput: 64 seqs x 2k, KV 2.2 GB (73k tokens)
+    MODE=conc MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh     # throughput: 96 seqs x 2k, KV 2.6 GB (121k tokens)
     MODE=mtp  MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh     # single stream: MTP K=2, pruned draft head
 
 What the recipe sets, and why:
 
-- `VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2 HQ_ATTN_BLOCK=192`. Default grouping padded every attention, indexer
-  and PLE group to an 11 MB block per request: 27 sequences fit instead of 64.
+- conc: `HQ_GDN_STATE_INT8=1`. A sequence's 30 GDN states are 31 MB in bf16, most of its cache, and decode reads
+  and writes all of them every token. int8 with a scale per 64 values halves both; quality is unchanged on the mixed
+  set even with every token stepped through the decode kernel. MTP mode keeps bf16 (speculative decoding).
+- `VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2`, and `HQ_ATTN_BLOCK=112` with the int8 state (192 with bf16). Default
+  grouping padded every attention, indexer and PLE group to an 11 MB block per request: 27 sequences fit instead of
+  64. All groups share one page size, so the attention block is sized to the GDN pair's page: with the int8 state
+  and 192-token blocks the GDN pages were padded back to the bf16 size, and 2.4 GB still held only ~60 sequences.
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
@@ -108,9 +116,12 @@ What the recipe sets, and why:
   screen that OOMed at 2.2 GB of KV cache and killed the engine.
 - `HQ_W4='linear_attn\.(in_proj|out_proj)'` with `HQ_W4_SIDECAR`, when the sidecar exists. 0.5 ms off the
   single-token step, and 0.6 GB that goes to the KV cache.
-- `--kv-cache-memory 2800000000` with int4 GDN projections (93k tokens), else 2200000000 (73k). Concurrency is
-  KV-bound: at 2.2 GB, 64 streams preempt (1970 tok/s vs 2175 at 2.8 GB); 72 streams preempt even at 2.9 GB
-  (1713). Without int4, 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
+- conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (121k
+  tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
+  With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
+  preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
+- Throughput by streams, int8 state: 48 2145, 64 2419-2449, 80 2377, 96 2506-2600 tok/s. Before hc-large-m it
+  stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 
@@ -147,3 +158,6 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
 - Serving the full LM head from the screen's nibble planes, to drop Marlin's copy (0.5 GB): 1.27 ms at 48 tokens
   against Marlin's 0.75 ms.
 - Probabilistic MTP drafting (`draft_sample_method`): acceptance the same as greedy drafting at T=0.7.
+- One launch for HC down + up, with the up CTAs prefetching their weights and spinning on a ready counter:
+  12.3 us per site against 11.9 for the two kernels.
+- fp8 (e4m3) GDN state: Triton has no e4m3 conversion on SM86; int8 with per-64 scales is as good as bf16 anyway.
