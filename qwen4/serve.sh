@@ -18,6 +18,8 @@ export VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2 HQ_ATTN_BLOCK=192
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
 # int8 hyper-connection weights (hc-sm86) and the NVFP4 embedding in pinned host memory (embed-quant-host)
 export HQ_HC_INT8=1 HQ_EMBED_HOST=1
+# 4-bit screen + exact rescore LM head for top-k sampling at <= 16 tokens (lm-head-screen); costs 0.5 GB
+export HQ_LM_SCREEN=${HQ_LM_SCREEN:-1}
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4

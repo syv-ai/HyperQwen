@@ -12,4 +12,5 @@ gdn-spec-replay.patch
 gdn-state-index-batch.patch
 kv-grouping.patch
 sampler-topk.patch
+lm-head-screen.patch
 phase-timing.patch

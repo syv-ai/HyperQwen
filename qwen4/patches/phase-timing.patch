@@ -1,6 +1,7 @@
 Diagnostics, all off by default. HQ_PHASE=N wraps the engine's step phases (schedule, execute_model, prepare_attn,
 sample, ...) in perf_counter timers and prints the mean ms per step every N steps. HQ_PHASE_GPU=1 adds CUDA-event
-timing of each full-graph replay, so the GPU step time can be A/B'd independently of host speed.
+timing of each full-graph replay, so the GPU step time can be A/B'd independently of host speed;
+HQ_PHASE_GPU_FNS=run_fullgraph,sample also times the sampling step (LM head and sampler).
 HQ_KV_GROUP_LOG=1 logs the planned KV cache groups.
 
 Kind: local
@@ -9,7 +10,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: stays
 
---- exported from b4466b3b8 (phase-timing); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 4a831902d (phase-timing); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
 index 893bae81f..57c0e0db7 100644
@@ -54,10 +55,10 @@ index cfb98b641..a95bb538a 100644
 +    _hq_phase.install()
 diff --git a/v1/engine/hq_phase.py b/v1/engine/hq_phase.py
 new file mode 100644
-index 000000000..6ed435131
+index 000000000..edb7474fb
 --- /dev/null
 +++ b/v1/engine/hq_phase.py
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,148 @@
 +"""HQ_PHASE=<every>: wall-time per engine phase (perf_counter wrappers, no GIL sampling bias).
 +Prints the mean ms per execute_model call of each wrapped function every <every> steps, to stdout (serve.log)."""
 +import collections
@@ -96,6 +97,8 @@ index 000000000..6ed435131
 +
 +
 +_GPU = os.environ.get("HQ_PHASE_GPU", "0") == "1"
++# methods timed with CUDA events (GPU time between their first and last launch), comma-separated
++_GPU_FNS = set(os.environ.get("HQ_PHASE_GPU_FNS", "run_fullgraph").split(","))
 +_EV = []          # (label, start event, end event) waiting to be read
 +_GT = collections.defaultdict(float)
 +_GN = collections.defaultdict(int)
@@ -116,7 +119,7 @@ index 000000000..6ed435131
 +    fn = getattr(owner, name)
 +    if getattr(fn, "_hq_phase", False):
 +        return
-+    gpu = _GPU and name == "run_fullgraph"
++    gpu = _GPU and name in _GPU_FNS
 +
 +    def w(*a, **k):
 +        t = time.perf_counter()

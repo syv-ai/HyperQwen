@@ -10,7 +10,7 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 | workload | result |
 |---|---|
 | 48 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **1976 tok/s** sustained (56: 1918, 64: 1934) |
-| single stream, no speculation (`MODE=conc`) | 161 tok/s (GPU step 5.51 ms) |
+| single stream, no speculation (`MODE=conc`) | 166 tok/s (GPU step 5.51 ms + 0.43 ms sampling) |
 | single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 205 tok/s, math 289, code 275 (AL 1.71 / 2.56 / 2.51), TTFT ~80 ms |
 | quality, int8 dense + int8 HC + NVFP4 experts | arithmetic QA 65/65, NLL on fixed prose unchanged (2.097-2.101) |
 
@@ -50,7 +50,8 @@ re-export and may be edited; the hunks may not.
 | gdn-state-index-batch | one foreach copy for the GDN builders' state indices | `HQ_UBT_BATCH` (1) |
 | kv-grouping | paired GDN KV groups, packed attention block size | `HQ_GDN_GROUP`, `HQ_ATTN_BLOCK` (off) |
 | sampler-topk | chunked top-k/top-p sampler when every top_k <= 64 | `HQ_SAMPLER` (1) |
-| phase-timing | per-phase step timing, CUDA-event graph timing, KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
+| lm-head-screen | 4-bit screen + exact rescore LM head when every request samples top_k <= 64 or greedily, <= 16 tokens | `HQ_LM_SCREEN` (0; serve.sh: 1) |
+| phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
 are read through `os.environ`, not registered in `envs.py`. Changing one that alters traced code (`HQ_HC_INT8`,
@@ -81,6 +82,10 @@ What the recipe sets, and why:
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
+- `HQ_LM_SCREEN=1`. The LM head reads a 4-bit plane of itself first and rescores only the rows that can reach
+  the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from
+  0.67 to 0.43 ms at one token and 0.71 to 0.52 ms at MTP verify. It needs top_k <= 64 (the checkpoint's default
+  is 20) or greedy decoding, and no logprobs, penalties or grammar; other requests get the full head.
 - `--kv-cache-memory 2200000000`. 2.4 GB OOMs in the LM head's prompt-logprob GEMM.
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
