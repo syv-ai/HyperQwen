@@ -1,0 +1,286 @@
+Scheduler.schedule() calls KVCacheManager.allocate_slots() for every running request on every step, and
+allocate_slots walks every KV cache group three times (remove_skipped_blocks, get_num_blocks_to_allocate,
+allocate_new_blocks) and once more for cache_blocks. With kv-grouping Qwen4 has 18 groups (15 GDN pairs, the PLE
+state, the QSA ring and attention), so a 96-request decode step makes about 5,000 manager calls to learn that
+nothing is needed: during decode only the attention group takes a block, once per 112 tokens. The base manager's
+own shortcut for running requests is keyed on num_cached_block, which is filled only with prefix caching on, so
+every call took the full path, evictable-block scan included.
+
+allocate_slots now keeps, per request, the slot count up to which the walk is a no-op, and returns the shared empty
+KVCacheBlocks below it. The bound is recomputed whenever the stock path allocates:
+- full attention: len(blocks) * block_size
+- Mamba without prefix caching: the same minus the speculative blocks, and never above one block, so that
+  remove_skipped_blocks ((computed - 1) // block_size blocks) frees nothing
+- the ring: its block is claimed
+Any other manager type, prefix caching, a decode resume state, new computed or external tokens, encoder tokens, a
+delayed cache, a full-sequence check, reserved blocks, or a request that is not RUNNING takes the stock path.
+free(), pop_blocks_for_free() and remove_skipped_blocks() drop the bound. _make_cached_request_data no longer calls
+get_block_ids on the shared empty result (it returned None after walking the groups).
+
+HQ_KV_ALLOC_FAST=check runs the stock path wherever the shortcut would return and asserts the same result object,
+the same block ids in every group and the same free-block count. On the 3090: 300,000 shortcuts checked with no
+mismatch under bursts of 1-96 streams, long prompts, tool calls, the QA and prompt-logprob runs, 60 s of 96 closed-
+loop streams, and 96 streams run to the context limit (37 preemptions). vLLM's tests/v1/core scheduler and
+KV-manager tests (14 files, 987 tests, not counting test_priority_scheduler_random) give the same 4 failures
+and 1 error on the unpatched tree, with HQ_KV_ALLOC_FAST=0, with check and with 1. The randomized scheduler stress
+in test_priority_scheduler_random (its six cases without prefix caching, 20,000 steps each, preemption-heavy) passes
+with the shortcut on and in check mode, where it compared 3,455,909 shortcuts with the stock path.
+
+Measured at 96 closed-loop streams on the 3090, alternating boots in one session (HQ_PHASE rows of 300 steps):
+- Scheduler.schedule per step: 9.2-9.4 ms -> 0.73-0.86 ms in the host's fast phases, 14-22 ms -> 1.3-2.9 ms in
+  its slow ones.
+- A step stays at 32-35 ms (30.5 ms of graph replay plus sampling) with the host up to 3x slower; with the stock
+  path it was 39-41 ms at 1.5x and 52-69 ms beyond.
+- Sustained, 90 s runs that crossed slow phases: 2706 and 2733 tok/s against 2533 and 2286 with the stock path;
+  median time to first token 1.13 and 1.06 s against 1.16 and 2.04 s.
+
+HQ_KV_ALLOC_FAST=0 keeps the stock path.
+
+Kind: feature
+What: `allocate_slots` returns at once for a running request whose step fits the blocks it holds (no prefix caching); the scheduler took 9 ms of host time per step at 96 requests over 18 KV groups
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from a976e94a2 (kv-alloc-fastpath); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/core/kv_cache_manager.py b/v1/core/kv_cache_manager.py
+index f353aea0c..9aba008ab 100644
+--- a/v1/core/kv_cache_manager.py
++++ b/v1/core/kv_cache_manager.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import itertools
++import os
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ from typing import Literal, overload
+@@ -16,6 +17,7 @@
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+ from vllm.v1.core.single_type_kv_cache_manager import (
++    CircularBufferManager,
+     CrossAttentionManager,
+     FullAttentionManager,
+     MambaManager,
+@@ -31,6 +33,10 @@
+ 
+ logger = init_logger(__name__)
+ 
++# HyperQwen (kv-alloc-fastpath): "1" (default) skips the per-group walk of allocate_slots for a running request whose
++# step fits the blocks it holds, "0" keeps the stock path, "check" runs both and asserts that they agree.
++_HQ_KV_ALLOC_FAST = os.environ.get("HQ_KV_ALLOC_FAST", "1")
++
+ 
+ @dataclass
+ class KVCacheBlocks:
+@@ -234,6 +240,112 @@
+             tuple(() for _ in range(self.num_kv_cache_groups))
+         )
+ 
++        # HyperQwen (kv-alloc-fastpath): request id -> the largest slot count (computed + new + lookahead tokens)
++        # up to which allocate_slots does nothing for that request. See _hq_fast_plan.
++        self._hq_noop_limit: dict[str, int] = {}
++        self._hq_checking = False
++        self._hq_num_checked = 0
++        self._hq_plan = self._hq_fast_plan() if _HQ_KV_ALLOC_FAST != "0" else None
++        if self._hq_plan is not None:
++            logger.info(
++                "HQ kv-alloc-fastpath: on for %d KV cache groups%s",
++                self.num_kv_cache_groups,
++                " (check mode)" if _HQ_KV_ALLOC_FAST == "check" else "",
++            )
++
++    def _hq_fast_plan(
++        self,
++    ) -> tuple[list[tuple[dict, int, int]], list[dict], int] | None:
++        """How each group's blocks change while a request runs, or None when a group is not modeled.
++
++        allocate_slots walks every group three times per request and step (remove_skipped_blocks,
++        get_num_blocks_to_allocate, allocate_new_blocks). With many groups that is most of the scheduler's
++        time (Qwen4 with paired GDN groups: 18 groups, 9 ms per step at 96 requests), although a decode step
++        almost never needs a block. Without prefix caching the walk has no effect when
++        - a full-attention group already holds cdiv(slots, block_size) blocks,
++        - a Mamba group does too (plus its speculative blocks) and slots <= block_size, so that
++          remove_skipped_blocks, which skips (computed - 1) // block_size blocks, frees nothing,
++        - a ring group holds its block.
++        Returns (growing groups as (req_to_blocks, block_size, reserved tokens), ring groups' req_to_blocks,
++        upper bound on slots from the Mamba groups).
++        """
++        if self.enable_caching:
++            return None
++        grow: list[tuple[dict, int, int]] = []
++        fixed: list[dict] = []
++        bound = self.max_model_len
++        for m in self.coordinator.single_type_managers:
++            if m.enable_caching:
++                return None
++            # exact types: subclasses (R-SWA, sink, HiSparse) free or allocate on their own schedule
++            if type(m) is FullAttentionManager:
++                grow.append((m.req_to_blocks, m.block_size, 0))
++            elif type(m) is MambaManager:
++                if m.prefix_caching or m.keep_decode_resume_state:
++                    return None
++                reserve = max(m.block_size, m.group_block_size) * m.num_speculative_blocks
++                grow.append((m.req_to_blocks, m.block_size, reserve))
++                bound = min(bound, m.block_size)
++            elif type(m) is CircularBufferManager:
++                fixed.append(m.req_to_blocks)
++            else:
++                return None
++        return grow, fixed, bound
++
++    def _hq_set_noop_limit(self, request_id: str) -> None:
++        plan = self._hq_plan
++        if plan is None:
++            return
++        grow, fixed, limit = plan
++        for req_to_blocks, block_size, reserve in grow:
++            limit = min(limit, len(req_to_blocks.get(request_id, ())) * block_size - reserve)
++        for req_to_blocks in fixed:
++            if not req_to_blocks.get(request_id):
++                limit = 0
++        self._hq_noop_limit[request_id] = max(limit, 0)
++
++    def _hq_fingerprint(self, request_id: str) -> tuple:
++        return (
++            self.block_pool.get_num_free_blocks(),
++            tuple(
++                tuple(b.block_id for b in m.req_to_blocks.get(request_id, ()))
++                for m in self.coordinator.single_type_managers
++            ),
++        )
++
++    def _hq_checked_allocate(
++        self,
++        request: Request,
++        num_new_tokens: int,
++        num_lookahead_tokens: int,
++        has_scheduled_reqs: bool,
++    ) -> KVCacheBlocks | None:
++        """Check mode: run the stock path where the shortcut would have returned, and compare."""
++        request_id = request.request_id
++        before = self._hq_fingerprint(request_id)
++        self._hq_checking = True
++        try:
++            # the class's function, not self.allocate_slots: a wrapper installed on the instance (a test's
++            # failure injection, a tracer) must see one call, and the comparison is with the stock path
++            result = KVCacheManager.allocate_slots(
++                self,
++                request,
++                num_new_tokens,
++                num_lookahead_tokens=num_lookahead_tokens,
++                has_scheduled_reqs=has_scheduled_reqs,
++            )
++        finally:
++            self._hq_checking = False
++        assert result is self.empty_kv_cache_blocks, (request_id, result)
++        assert before == self._hq_fingerprint(request_id), request_id
++        self._hq_num_checked += 1
++        if self._hq_num_checked % 100000 == 0:
++            logger.info(
++                "HQ kv-alloc-fastpath: %d shortcuts checked against the stock path",
++                self._hq_num_checked,
++            )
++        return result
++
+     @property
+     def usage(self) -> float:
+         """Get the KV cache usage.
+@@ -525,6 +637,35 @@
+             A list of new allocated blocks.
+ 
+         """
++        # HyperQwen (kv-alloc-fastpath): a running request whose step stays inside the blocks it holds. Nothing
++        # is allocated, freed or cached for it below, and the result is the shared empty KVCacheBlocks.
++        hq_limit = self._hq_noop_limit.get(request.request_id)
++        if (
++            hq_limit
++            and num_new_tokens > 0
++            and new_computed_blocks is None
++            and not (
++                num_new_computed_tokens
++                or num_external_computed_tokens
++                or num_encoder_tokens
++                or delay_cache_blocks
++                or full_sequence_must_fit
++                or reserved_blocks
++            )
++            and request.status == RequestStatus.RUNNING
++            and min(
++                request.num_computed_tokens + num_new_tokens + num_lookahead_tokens,
++                self.max_model_len,
++            )
++            <= hq_limit
++        ):
++            if _HQ_KV_ALLOC_FAST != "check":
++                return self.empty_kv_cache_blocks
++            if not self._hq_checking:
++                return self._hq_checked_allocate(
++                    request, num_new_tokens, num_lookahead_tokens, has_scheduled_reqs
++                )
++
+         # A step may need no slots of its own while still adopting computed
+         # tokens: an async KV load, or a chunk that ends inside the replayed
+         # range of a hit (SWA bounded replay).
+@@ -672,6 +813,8 @@
+             num_encoder_tokens,
+         )
+ 
++        self._hq_set_noop_limit(request.request_id)
++
+         # P/D: delay caching blocks if we have to recv from
+         # remote. Update state for locally cached blocks.
+         if delay_cache_blocks:
+@@ -699,6 +842,7 @@
+             request: The request to free the blocks.
+ 
+         """
++        self._hq_noop_limit.pop(request.request_id, None)
+         self.coordinator.free(request)
+ 
+     def remove_skipped_blocks(
+@@ -717,6 +861,7 @@
+             num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
+ 
+         """
++        self._hq_noop_limit.pop(request_id, None)
+         self.coordinator.remove_skipped_blocks(
+             request_id, processed_computed_tokens, num_prompt_tokens
+         )
+@@ -733,6 +878,7 @@
+             The request's blocks in allocation order.
+ 
+         """
++        self._hq_noop_limit.pop(request.request_id, None)
+         return self.coordinator.pop_blocks_for_free(request)
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+diff --git a/v1/core/sched/scheduler.py b/v1/core/sched/scheduler.py
+index 8a0f13358..3c3dd916d 100644
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -2040,6 +2040,9 @@
+         new_block_ids: list[tuple[list[int], ...] | None] = []
+         num_computed_tokens: list[int] = []
+         num_output_tokens: list[int] = []
++        # HyperQwen (kv-alloc-fastpath): the shared empty allocation has no ids; get_block_ids would walk every
++        # KV cache group of every running request to find that out
++        no_new_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+ 
+         for req in running_reqs:
+             req_id = req.request_id
+@@ -2061,8 +2064,11 @@
+                     req.num_computed_tokens : req.num_computed_tokens + num_tokens
+                 ]
+                 new_token_ids.append(token_ids)
++            new_blocks = req_to_new_blocks[req_id]
+             new_block_ids.append(
+-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
++                None
++                if new_blocks is no_new_blocks
++                else new_blocks.get_block_ids(allow_none=True)
+             )
+             num_computed_tokens.append(req.num_computed_tokens)
+             num_output_tokens.append(
