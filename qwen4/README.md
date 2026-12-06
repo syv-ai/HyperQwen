@@ -192,3 +192,11 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   reduction): 10.75 us at best against 2.1 + 6.6 for the two kernels at one token.
 - A Triton int4 GEMV next to Marlin for the GDN projections: 21.8 vs 23.3 us (in_proj) at one token, slower from
   two tokens, and it needs a second copy of the weights.
+- An int8 tensor-core (IMMA) LM-head screen for large batches, from the 4-bit h-plane with int8 activations (per-128
+  scales, the rounding error added to the 6-sigma bound): 1657 us at 96 rows against 1671 for Marlin's whole int8
+  head, before compaction and rescoring; 887 vs ~1030 at 64. Not worth the top-k gate.
+- Host-side trimming: MTP single stream is GPU-bound (an extra 0.5 ms of host work per step changes nothing, 1 ms
+  costs 4%), and at 96 streams the host has several ms of slack per step. At 96 rows the MoE (w13 175 us, w2 99 us
+  per layer) runs at the HBM floor of the experts it touches, `dec8` at the int8-state floor, and the LM head
+  (int8 Marlin, 1.69 ms, outside the graph) at ~58 TFLOPS. The router and gate GEMVs that look slow in traces run
+  on the shared-expert stream; alone they take 2.7-3.8 us, already faster than cuBLAS.
