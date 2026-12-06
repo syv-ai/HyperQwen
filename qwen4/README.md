@@ -200,3 +200,7 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   per layer) runs at the HBM floor of the experts it touches, `dec8` at the int8-state floor, and the LM head
   (int8 Marlin, 1.69 ms, outside the graph) at ~58 TFLOPS. The router and gate GEMVs that look slow in traces run
   on the shared-expert stream; alone they take 2.7-3.8 us, already faster than cuBLAS.
+- A higher-precision MTP layer. The source keeps it in bf16; serving it so (+1.1 GB) or with int8 experts (+0.35 GB)
+  gave prose AL 1.73-1.77 and code 2.50-2.57, against 1.68-1.75 and 2.41-2.52 for NVFP4 experts with int8 dense in
+  the same sessions: within the run-to-run spread of `al_eval.py`. The int8 draft is also slower (no NVFP4 decode
+  kernel), the bf16 one no faster.
