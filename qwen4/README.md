@@ -22,6 +22,11 @@ Danish and French; run-to-run noise on it is about 0.003.
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
 on a 3090.
 
+Field report, RTX 4090 (SM89, 450 W) at `ea0b869`, where only `moe-fp4-decode` of the custom kernels is active:
+48 streams 2651-2659 tok/s, single stream 173, MTP prose 204-213 / math 291-298 / code 297-303 (AL 1.66-1.75 /
+2.53-2.57 / 2.50-2.55), QA 65/65 (PR #499 review). An independent full-context NLL on the default docs at 8192
+context (TP2 A4000, bf16 state) was 1.639-1.643.
+
 ## Stack
 
 1. vLLM nightly wheel `0.35.0rc1.dev241+g3a3294feb` (vLLM main `3a3294feb`, torch 2.14.0+cu130), transformers 5.25.1.
@@ -68,7 +73,9 @@ re-export and may be edited; the hunks may not.
 | gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
 | sampler-raw | the fast top-k sampler reads the raw bf16 logits and applies the temperature to the selected top-k only (no fp32 copy, no temperature pass); exact | `HQ_SAMPLER_RAW` (1) |
 
-The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
+The kernels were tuned on SM86, and most gate on it (`get_device_capability() == (8, 6)`), so other GPUs keep
+vLLM's paths. The exception is `moe-fp4-decode` (`HQ_MOE_FP4`): it checks dtype, layout and row count, not the
+GPU, and also runs on SM89 (RTX 4090: QA 65/65 with it on). `HQ_MOE_FP4=0` turns it off. The knobs
 are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
 torch.compile cache key, so changing one recompiles instead of loading a graph traced under another setting.
 
@@ -141,7 +148,9 @@ What the recipe sets, and why:
 - `sustain2.py 48 75`: closed-loop concurrency, 48 streams, 75 s.
 - `al_eval.py 0`: MTP acceptance length and tok/s per category (prose, math, code), from `/metrics`.
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
-- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant.
+- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant. `eval_nll.py` scores each file in windows of the server's context
+  (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
+- `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
 ~200 to ~80 tok/s with no code change. It looks like host memory reclaim. Warm the server first (3 consecutive good

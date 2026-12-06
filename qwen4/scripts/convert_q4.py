@@ -48,11 +48,8 @@ def q_int8_plain(w):
     q = torch.round(g / s[..., None]).clamp(-127, 127).to(torch.int8).view(o, i)
     return q, s.to(torch.bfloat16)
 E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
-def q_nvfp4(w):
-    """ModelOpt NVFP4: per-16 e4m3 block scale times global fp32 scale_2; two e2m1 per byte, even col low nibble."""
+def _nvfp4_rows(w, s2):
     w = w.float(); o, i = w.shape
-    amax = w.abs().max().clamp(min=1e-8)
-    s2 = amax / (6.0 * 448.0)
     g = w.view(o, i // 16, 16)
     bs = (g.abs().amax(-1) / 6.0 / s2).clamp(max=448.0).to(torch.float8_e4m3fn)
     scale = bs.float() * s2
@@ -60,7 +57,18 @@ def q_nvfp4(w):
     mag = x.abs().clamp(max=6.0)
     idx = (mag[..., None] - E2M1).abs().argmin(-1)
     code = (idx | ((x < 0).to(torch.long) << 3)).to(torch.uint8).view(o, i)
-    packed = code[:, 0::2] | (code[:, 1::2] << 4)
+    return code[:, 0::2] | (code[:, 1::2] << 4), bs
+def q_nvfp4(w):
+    """ModelOpt NVFP4: per-16 e4m3 block scale times global fp32 scale_2; two e2m1 per byte, even col low nibble.
+    Rows go in chunks of ~1M elements: the nearest-level search makes float32 temporaries 8x the weight, which for
+    the 248k x 2048 embedding was ~38 GB (OOM in a 34 GB container, #499 review). Same bytes as one pass."""
+    o, i = w.shape
+    s2 = w.abs().max().float().clamp(min=1e-8) / (6.0 * 448.0)
+    step = max(1, (1 << 20) // i)
+    packed = torch.empty(o, i // 2, dtype=torch.uint8)
+    bs = torch.empty(o, i // 16, dtype=torch.float8_e4m3fn)
+    for r in range(0, o, step):
+        packed[r:r + step], bs[r:r + step] = _nvfp4_rows(w[r:r + step], s2)
     return packed, bs, s2.reshape(()).float(), torch.tensor(1.0)  # input_scale unused by W4A16
 os.makedirs(a.dst, exist_ok=True)
 KEEP = None
