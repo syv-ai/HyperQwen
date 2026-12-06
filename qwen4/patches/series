@@ -19,3 +19,5 @@ hq-compile-hash.patch
 w4-gdn.patch
 hc-large-m.patch
 gdn-state-int8.patch
+mtp-draft-screen.patch
+qsa-prepare-sm86.patch

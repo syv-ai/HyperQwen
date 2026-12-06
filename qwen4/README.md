@@ -5,13 +5,13 @@ directory carries its own base, patch series, converter, launcher and benchmarks
 
 ## Results
 
-Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05:
+Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05/06:
 
 | workload | result |
 |---|---|
 | 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2600 tok/s** sustained (64: 2419, 48: 2145) |
-| single stream, no speculation (`MODE=conc`) | 182 tok/s (GPU step 5.03 ms + 0.43 ms sampling) |
-| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 213-216 tok/s, math 283-291, code 295-302 (AL 1.72 / 2.55 / 2.5), TTFT ~80 ms |
+| single stream, no speculation (`MODE=conc`) | 184-190 tok/s |
+| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-222 tok/s, math 301-305, code 309-320 (AL 1.69 / 2.57 / 2.52), TTFT ~80 ms |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
 
 Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
@@ -62,6 +62,8 @@ re-export and may be edited; the hunks may not.
 | w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT` |
 | hc-large-m | HC down/up launch configs above 64 tokens (the down took 70-105 us per call at M = 65..128, now 21) | - |
 | gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
+| mtp-draft-screen | the pruned draft head's argmax through the LM-head screen (4-bit bound + exact int8 rescore of the survivors) | `HQ_MTP_SCREEN` (1) |
+| qsa-prepare-sm86 | vLLM's one-launch QSA prepare (norms, RoPE, compression, cache write) on sm_86, with a software e4m3 encode | `HQ_QSA_FUSED_PREPARE` (1) |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
 are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
@@ -161,3 +163,10 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
 - One launch for HC down + up, with the up CTAs prefetching their weights and spinning on a ready counter:
   12.3 us per site against 11.9 for the two kernels.
 - fp8 (e4m3) GDN state: Triton has no e4m3 conversion on SM86; int8 with per-64 scales is as good as bf16 anyway.
+- int4 hyper-connection weights (group 32, round-to-nearest): +0.076 NLL on the mixed set for both projections,
+  +0.05 for the up projection alone, +0.02 for the down alone, to save ~3 us of the ~13.6 us per HC site.
+- Router GEMV and top-8 selection in one kernel: 0.9 us saved per layer at one token, slower at the 3 tokens of an
+  MTP verify; not worth a second router path.
+- A 32k-token draft vocabulary in place of 64k: within run-to-run noise on English prose, and the vocabulary was
+  picked from English-heavy text, so acceptance on other languages would drop.
+- A row-parallel HC down projection in place of the split-K one: slower at one token.

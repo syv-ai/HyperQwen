@@ -1,0 +1,47 @@
+The pruned MTP draft head (mtp-draft-vocab: int8 rows of 64k tokens) is a full int8 GEMV per draft token, 160 us
+of a ~7.6 ms K=2 step twice over. The draft only needs the argmax, so it now goes through the LM-head screen
+(lm-head-screen) with K = 1: the high nibble plane, half the bytes, gives a bound for every row, and only rows that
+can still be the maximum are rescored exactly from both planes. The argmax is the int8 head's, so acceptance is
+unchanged; the two planes replace the int8 copy, so memory is the same.
+
+Single stream on a 3090, MTP K=2, 4 runs each: prose 211 -> 218 tok/s, math 280 -> 288, code 299 -> 303, AL unchanged
+(1.7 / 2.5 / 2.5).
+
+Kind: feature
+What: screened (4-bit bound + exact rescore) argmax for the pruned MTP draft head (`HQ_MTP_SCREEN`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 7c6e9eabb (mtp-draft-screen); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
+index 0d066c69e..082a14fb1 100644
+--- a/models/qwen4_exp/nvidia/mtp.py
++++ b/models/qwen4_exp/nvidia/mtp.py
+@@ -516,10 +516,25 @@
+         self._hq_vocab_s = sc[ids].contiguous().to(dev)
+         self._hq_vocab_ids = ids.to(dev)
+         del w, sc
++        if os.environ.get("HQ_MTP_SCREEN", "1") == "1":
++            # The draft only needs the argmax: screen the high nibble plane (half the bytes of the int8 head) and
++            # rescore the rows that can still win exactly (mtp-draft-screen). The planes replace the int8 copy.
++            from vllm.model_executor.layers.quantization.hq_lm_screen import LMScreen
++            self._hq_vocab_screen = LMScreen(self._hq_vocab_q, self._hq_vocab_s)
++            self._hq_vocab_q = self._hq_vocab_s = None
++            torch.cuda.empty_cache()
+ 
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
++        scr = getattr(self, "_hq_vocab_screen", None)
++        if scr is not None:
++            from vllm.model_executor.layers.quantization.hq_lm_screen import MAXM
++            hs = hidden_states.contiguous()
++            small = torch.cat([scr(hs[i:i + MAXM], 1, hs.dtype) for i in range(0, hs.shape[0], MAXM)])
++            out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
++            out[:, self._hq_vocab_ids] = small
++            return out
+         if getattr(self, "_hq_vocab_q", None) is not None:
+             small = torch.ops.vllm.hq_w8a16(hidden_states, self._hq_vocab_q, self._hq_vocab_s)
+             out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
