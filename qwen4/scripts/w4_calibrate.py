@@ -79,14 +79,18 @@ def calibrate(hdir, corpus):
     if count == 0:
         raise SystemExit("empty calibration corpus")
     print("calibration prompt tokens:", count, "from", files_used, "files")
-    save.write_text("1")
-    prefill(block[:MIN_ROWS])
-    for _ in range(300):
-        if saved.exists():
-            print("wrote", saved.read_text(), "Hessians to", hdir)
-            return
-        time.sleep(1)
-    raise SystemExit("the collector did not save; is the server running with HQ_HCOLLECT and --enforce-eager?")
+    with save.open("x") as marker:
+        marker.write("1")
+    try:
+        prefill(block[:MIN_ROWS])
+        for _ in range(300):
+            if saved.exists():
+                print("wrote", saved.read_text(), "Hessians to", hdir)
+                return
+            time.sleep(1)
+        raise SystemExit("the collector did not save; is the server running with HQ_HCOLLECT and --enforce-eager?")
+    finally:
+        save.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

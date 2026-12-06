@@ -107,6 +107,15 @@ class CalibrationTest(unittest.TestCase):
         self.assertFalse((self.root / "save").exists())
         self.assertEqual(self.inputs, [])
 
+    def test_rejected_trigger_does_not_leave_a_pending_save(self):
+        (self.corpus / "a.txt").write_text("a" * 800)
+        self.fail_at = 1
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("prefill rejected", result.stderr)
+        self.assertFalse((self.root / "save").exists())
+        self.assertEqual(self.saved_with, [])
+
     def test_server_context_reserves_one_output_token(self):
         self.context = 129
         (self.corpus / "a.txt").write_text("a" * 257)
