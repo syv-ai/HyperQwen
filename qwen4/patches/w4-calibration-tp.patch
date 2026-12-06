@@ -1,0 +1,160 @@
+Freeze the collector before the save-trigger prefill. Accumulate row-parallel inputs at full width and validate every rank before acknowledging the save. Partition the offline GPTQ tensors using the runtime layer dimensions.
+
+Kind: own
+What: corpus-only W4 calibration and TP sidecar partitions
+Upstream: none
+Cut-against: Qwen4 nightly track after w4-gdn and gemm-mid-m
+Retires-when: folded into the track's W4 implementation
+
+--- exported from ed91e81 (w4-calibration-tp); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w4_marlin.py b/model_executor/layers/quantization/hq_w4_marlin.py
+index 07d3d75..25ccd18 100644
+--- a/model_executor/layers/quantization/hq_w4_marlin.py
++++ b/model_executor/layers/quantization/hq_w4_marlin.py
+@@ -71,6 +71,23 @@
+     return mq, ms
+ 
+ 
++def _tp_sidecar(layer, q, scales, local_shape):
++    n, k = local_shape
++    rank, world = layer.tp_rank, layer.tp_size
++    if q.ndim != 2 or scales.shape != (q.size(0), q.size(1) // GS):
++        raise ValueError(f"{layer.prefix}: inconsistent GPTQ weight and scale shapes")
++    if layer.prefix.endswith(".out_proj") and q.shape == (n, k * world):
++        return q.narrow(1, rank * k, k), scales.narrow(1, rank * (k // GS), k // GS)
++    if layer.prefix.endswith(".in_proj_qkvz") and q.shape == (n * world, k):
++        sizes = layer.output_sizes
++        if sum(sizes) == q.size(0) and all(size % world == 0 for size in sizes):
++            def local_rows(tensor):
++                blocks = tensor.split(sizes, dim=0)
++                return torch.cat([block.chunk(world, dim=0)[rank] for block in blocks], dim=0)
++            return local_rows(q), local_rows(scales)
++    raise ValueError(f"{layer.prefix}: unsupported TP partition for {tuple(q.shape)} -> {local_shape}")
++
++
+ def setup(layer: torch.nn.Module, q8: torch.Tensor, s8: torch.Tensor) -> str:
+     """Build the Marlin int4 weight of an int8 layer (q8 [N, K] int8, s8 [N, K / G8]); returns its source."""
+     N, K = q8.shape
+@@ -79,17 +96,30 @@
+     prefix = getattr(layer, "prefix", "")
+     sc = _sidecar()
+     src = "rtn"
+-    if sc and prefix + ".q" in sc.keys():
+-        q = sc.get_tensor(prefix + ".q").to(q8.device)
+-        s = sc.get_tensor(prefix + ".s").to(q8.device).float()
+-        wq = (q.float().view(N, K // GS, GS) * s[..., None]).view(N, K)
+-        cos = torch.nn.functional.cosine_similarity(wq.flatten(), w8.flatten(), dim=0).item()
+-        if q.shape == (N, K) and cos > 0.98:
+-            src = f"gptq (cos {cos:.4f})"
++    q = None
++    world = getattr(layer, "tp_size", 1)
++    if sc and prefix + ".q" in sc.keys() and prefix + ".s" in sc.keys():
++        q = sc.get_tensor(prefix + ".q")
++        s = sc.get_tensor(prefix + ".s")
++        if world > 1:
++            q, s = _tp_sidecar(layer, q, s, (N, K))
++        if q.shape == (N, K) and s.shape == (N, K // GS):
++            q = q.to(q8.device).contiguous()
++            s = s.to(q8.device).float().contiguous()
++            wq = (q.float().view(N, K // GS, GS) * s[..., None]).view(N, K)
++            cos = torch.nn.functional.cosine_similarity(wq.flatten(), w8.flatten(), dim=0).item()
++            if cos > 0.98:
++                src = f"gptq (cos {cos:.4f})"
++                if world > 1:
++                    logger.info("W4 verified rank=%s layer=%s cosine=%.6f", layer.tp_rank, prefix, cos)
++            elif world > 1:
++                raise ValueError(f"{prefix}: TP rank {layer.tp_rank} GPTQ/INT8 cosine {cos:.6f} is below the gate")
++            else:
++                q = None
+         else:
+             q = None
+-    else:
+-        q = None
++    if sc and world > 1 and q is None:
++        raise ValueError(f"{prefix}: missing or mismatched TP GPTQ sidecar")
+     if q is None:
+         if sc:
+             logger.warning("HQ_W4: %s is not in HQ_W4_SIDECAR (or does not match); using round-to-nearest int4", prefix)
+diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
+index 9349232..6b9f67e 100644
+--- a/model_executor/layers/quantization/hq_w8a16_op.py
++++ b/model_executor/layers/quantization/hq_w8a16_op.py
+@@ -207,22 +207,65 @@
+ _HACC: dict = {}
+ 
+ 
++_HCOUNTS = {}
++_HFLUSHED = False
++
+ def _hcollect(x: torch.Tensor, wq: torch.Tensor) -> None:
++    import json
++    from pathlib import Path
++    from vllm.distributed import get_tp_group
++
++    global _HFLUSHED
+     name = _NAMES.get(wq.data_ptr())
+-    if name is None or x.shape[0] < 64:
++    if _HFLUSHED or name is None or x.shape[0] < 64:
++        return
++    root = Path(_HC_DIR)
++    if not (root / "active").is_file():
+         return
+-    xf = x.float()
+-    h = (xf.t() @ xf).cpu()
+-    if name in _HACC:
+-        _HACC[name][0].add_(h)
+-        _HACC[name][1] += x.shape[0]
++    tp = get_tp_group()
++    rank = tp.rank_in_group
++    world = tp.world_size
++    if (root / "save").is_file():
++        expected = int((root / "save").read_text())
++        if set(_HCOUNTS) != set(_NAMES.values()) or set(_HCOUNTS.values()) != {expected}:
++            raise RuntimeError(f"incomplete calibration rank={rank}, expected {expected}: {_HCOUNTS}")
++        if rank == 0:
++            for layer, gram in _HACC.items():
++                tmp = root / (layer + ".pt.part")
++                torch.save({"H": gram, "n": expected}, tmp)
++                tmp.replace(root / (layer + ".pt"))
++        ack = root / f"rank-{rank}.json"
++        tmp = ack.with_suffix(".tmp")
++        tmp.write_text(json.dumps({"rank": rank, "world": world, "counts": _HCOUNTS}))
++        tmp.replace(ack)
++        if world > 1:
++            torch.distributed.barrier(group=tp.cpu_group)
++        if rank == 0:
++            for peer in range(world):
++                a = json.loads((root / f"rank-{peer}.json").read_bytes())
++                if (a["rank"], a["world"], a["counts"]) != (peer, world, _HCOUNTS):
++                    raise RuntimeError("TP ranks disagree on calibration")
++            tmp = root / "saved.tmp"
++            tmp.write_text(str(len(_HACC)))
++            tmp.replace(root / "saved")
++        _HFLUSHED = True
++        _HACC.clear()
++        return
++    _HCOUNTS[name] = _HCOUNTS.get(name, 0) + x.shape[0]
++    if world > 1 and name.endswith(".out_proj"):
++        xf = tp.all_gather(x.contiguous(), dim=-1)
++    elif world > 1 and not name.endswith(".in_proj_qkvz"):
++        raise ValueError(f"{name}: unknown TP calibration partition")
+     else:
+-        _HACC[name] = [h, x.shape[0]]
+-    if os.path.exists(os.path.join(_HC_DIR, "save")):
+-        os.remove(os.path.join(_HC_DIR, "save"))
+-        for k, (hh, n) in _HACC.items():
+-            torch.save({"H": hh, "n": n}, os.path.join(_HC_DIR, k + ".pt"))
+-        open(os.path.join(_HC_DIR, "saved"), "w").write(str(len(_HACC)))
++        xf = x
++    if rank == 0:
++        xf = xf.float()
++        gram = (xf.T @ xf).cpu()
++        if name in _HACC:
++            _HACC[name].add_(gram)
++        else:
++            _HACC[name] = gram
++
+ 
+ 
+ def _impl(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

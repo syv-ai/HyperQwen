@@ -48,8 +48,18 @@ def windows(tokens, limit):
 def calibrate(hdir, corpus):
     base = "http://127.0.0.1:" + os.environ.get("PORT", "8000")
     save, saved = hdir / "save", hdir / "saved"
-    if save.exists() or saved.exists():
-        raise SystemExit("collector directory already contains a save marker; start a fresh run")
+    active = hdir / "active"
+
+    def has_previous_run():
+        markers = ("aborted", "save", "saved", "freeze.tmp")
+        return (
+            any((hdir / name).exists() for name in markers)
+            or any(hdir.glob("*.pt"))
+            or any(hdir.glob("rank-*.json"))
+        )
+
+    if active.exists() or has_previous_run():
+        raise SystemExit("collector directory is already in use or contains a previous run")
     models = request(base, "/v1/models")["data"]
     limit = min(next(m["max_model_len"] for m in models if m["id"] == "qwen4") - 1, PREFILL_LIMIT)
     if limit < MIN_ROWS:
@@ -73,24 +83,37 @@ def calibrate(hdir, corpus):
             raise SystemExit("server prompt-token count differs from the submitted token IDs")
 
     count = 0
-    for block in windows(corpus_tokens(), limit):
-        prefill(block)
-        count += len(block)
-    if count == 0:
-        raise SystemExit("empty calibration corpus")
-    print("calibration prompt tokens:", count, "from", files_used, "files")
-    with save.open("x") as marker:
-        marker.write("1")
+    armed = False
     try:
+        for block in windows(corpus_tokens(), limit):
+            if not armed:
+                active.touch(exist_ok=False)
+                if has_previous_run():
+                    active.unlink()
+                    raise SystemExit("another calibration finished while the corpus was being tokenized")
+                armed = True
+            prefill(block)
+            count += len(block)
+        if count == 0:
+            raise SystemExit("empty calibration corpus")
+        print("calibration prompt tokens:", count, "from", files_used, "files")
+        tmp = hdir / "freeze.tmp"
+        tmp.write_text(str(count))
+        tmp.replace(save)
         prefill(block[:MIN_ROWS])
         for _ in range(300):
             if saved.exists():
                 print("wrote", saved.read_text(), "Hessians to", hdir)
                 return
             time.sleep(1)
-        raise SystemExit("the collector did not save; is the server running with HQ_HCOLLECT and --enforce-eager?")
+        raise SystemExit("collector did not acknowledge the save")
     finally:
-        save.unlink(missing_ok=True)
+        if armed:
+            if saved.exists():
+                active.unlink()
+            else:
+                active.replace(hdir / "aborted")
+            save.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
