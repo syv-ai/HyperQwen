@@ -209,3 +209,7 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   10.9, but 26.7 / 12.5 at the three rows of an MTP verify (Marlin 23.1 / 10.8). Tensor-core (bf16 dequant, 8 K=16
   dots per group): 28.2 / 14.7 at three rows. The verify graph has no idle time (5.77 ms span, 5.70 busy, 989
   kernels): what is left is per-kernel overhead and kernels short of bandwidth.
+- `moe-fp4-decode` at the 24 routes of an MTP K=2 verify (`HQ_MOE_FP4_MAXR=24`): verify graph 6.37 / 6.62 ms against
+  6.04 / 6.40 with Marlin, alternating boots. Duplicate experts across the three tokens share weights through L2
+  (their CTAs launch side by side), so an explicit dedup would save little; at one token it reads ~50% of HBM peak
+  against Marlin's ~78% at three tokens.
