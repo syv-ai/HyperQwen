@@ -1,0 +1,99 @@
+"""Warm a freshly booted qwen4 server, so the first real request does not wait for kernel compiles.
+
+vLLM compiles the kernels inside its CUDA graphs while it starts. The ones outside the graphs (prefill, the sampler,
+the LM-head screen, the MTP draft and rejection sampler) are Triton kernels that compile on first use, several per
+batch-size range: without this the first request, and the first one at each new concurrency, waits for them.
+serve.sh starts this script in the background (WARMUP=0 turns that off). It waits for /health, sends a few short
+requests at each batch-size range the kernels specialize on, prints one line and exits.
+
+    python qwen4/scripts/warmup.py [SEQS [PID]]     # SEQS: the server's --max-num-seqs (default 1)
+
+PID is the server's process id: if that process exits before the server is healthy (a failed boot), this script
+exits too. Environment: PORT (8000), VLLM_API_KEY (sent as a bearer token if set), WARMUP_TIMEOUT (seconds to wait
+for the server, 1800). Standard library only.
+"""
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:" + os.environ.get("PORT", "8000")
+HEADERS = {"Content-Type": "application/json"}
+if os.environ.get("VLLM_API_KEY"):
+    HEADERS["Authorization"] = "Bearer " + os.environ["VLLM_API_KEY"]
+# longer than serve.sh's 1024-token prefill chunk, so the chunked prefill (a second chunk with an initial state) runs
+LONG = " ".join(f"Item {i}: the quick brown fox jumps over the lazy dog near the riverbank." for i in range(90))
+
+
+def call(path, body=None, timeout=600):
+    data = None if body is None else json.dumps(body).encode()
+    with urllib.request.urlopen(urllib.request.Request(BASE + path, data, HEADERS), timeout=timeout) as r:
+        return r.read()
+
+
+def alive(pid):
+    if not pid:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def wait_ready(deadline, pid):
+    while time.time() < deadline and alive(pid):
+        try:
+            call("/health", timeout=5)
+            return True
+        except (urllib.error.URLError, OSError):
+            time.sleep(2)
+    return False
+
+
+def chat(model, prompt, greedy, errors, tokens=12):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": tokens,
+            "temperature": 0.0 if greedy else 0.7, "chat_template_kwargs": {"enable_thinking": False}}
+    if not greedy:
+        body.update(top_p=0.8, top_k=20)
+    try:
+        call("/v1/chat/completions", body)
+    except Exception as e:  # a warm-up request that fails must not take the launcher down
+        errors.append(str(e)[:120])
+
+
+def burst(model, n, greedy, errors, prompt="Write two sentences about the sea."):
+    threads = [threading.Thread(target=chat, args=(model, f"{prompt} ({i})" if n > 1 else prompt, greedy, errors))
+               for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+def main():
+    seqs = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    pid = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    if not wait_ready(time.time() + float(os.environ.get("WARMUP_TIMEOUT", "1800")), pid):
+        print("[qwen4 warm-up] the server did not come up; nothing warmed", file=sys.stderr)
+        return
+    model = json.loads(call("/v1/models"))["data"][0]["id"]
+    errors, t0 = [], time.time()
+    burst(model, 1, False, errors)                  # sampled: fast top-k sampler, LM-head screen
+    first = time.time() - t0
+    burst(model, 1, True, errors)                   # greedy
+    burst(model, 1, False, errors, prompt=LONG + " Summarize in one sentence.")
+    # one burst per batch-size range the out-of-graph kernels specialize on (screen <= 16 rows, mid 17-128, large)
+    for n in sorted({n for n in (2, 4, 16, 32, 64, 96, 128, seqs) if n <= seqs}):
+        burst(model, n, False, errors)
+    note = f"; {len(errors)} request(s) failed, first: {errors[0]}" if errors else ""
+    print(f"[qwen4 warm-up] done in {time.time() - t0:.1f} s (first request {first:.1f} s){note}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

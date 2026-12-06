@@ -9,7 +9,7 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 
 | workload | result |
 |---|---|
-| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2750-2770 tok/s** sustained (64: 2580, 48: 2145) |
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2710-2770 tok/s** sustained (80: 2550, 64: 2560-2580, 48: 2230-2250, 24: 1550-1575) |
 | single stream, no speculation (`MODE=conc`) | 184-190 tok/s |
 | single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-222 tok/s, math 301-305, code 309-320 (AL 1.69 / 2.57 / 2.52), TTFT ~80 ms |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
@@ -17,15 +17,25 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
 prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
 eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and Wikipedia in English, German,
-Danish and French; run-to-run noise on it is about 0.003.
+Danish and French. The score repeats from run to run (1.5632 twice in a row); before `moe-align-order` and
+`w8-splitk-order` it moved by about 0.003.
 
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
 on a 3090.
 
-Field report, RTX 4090 (SM89, 450 W) at `ea0b869`, where only `moe-fp4-decode` of the custom kernels is active:
-48 streams 2651-2659 tok/s, single stream 173, MTP prose 204-213 / math 291-298 / code 297-303 (AL 1.66-1.75 /
-2.53-2.57 / 2.50-2.55), QA 65/65 (PR #499 review). An independent full-context NLL on the default docs at 8192
-context (TP2 A4000, bf16 state) was 1.639-1.643.
+Field reports from the PR #499 review, each with this track's recipe at `serve.sh` defaults (QA 65/65 on all):
+
+| card | 48 / 96 streams | single stream | MTP K=2 prose / math / code | notes |
+|---|---|---|---|---|
+| RTX 4090 (SM89, 450 W), `ea0b869` | 48: 2651-2659 tok/s | 173 | 204-213 / 291-298 / 297-303 | of the custom kernels only `moe-fp4-decode` is active |
+| RTX 5090 (SM120, 600 W), `8154f26` | 48: 4269-4328 tok/s | 263 | 292-297 / 410-412 / 415-417 | needed `--moe-backend marlin` (now the default here); found the int8-state prefill bug fixed by `gdn-state-int8-prefill` |
+| RTX 3090 Ti (SM86, 350 W, Ryzen 5950X), `b58a21e` | 96: 3521 tok/s, no preemption | 213 (207 at 55k context) | 266 / 387 / 376 | the reporter's host runs gpu-unlock, a third-party kernel module that lifts the GeForce tensor-core rate cap (not part of this track, not tested here); prefill 8.5k tok/s at 1k, 7.9k at 55k; llama.cpp (UD-IQ4_XS) on the same card: 127 single, 142 / 209 / 204 with MTP |
+| RTX 3090 (SM86, 350 W, WSL2 on Windows 11, the card also drives the desktop), `ebe6be3` | - | - | 193-206 / 277-281 / 291-297 (AL 1.73 / 2.53-2.56 / 2.51-2.52) | 5-10% under this page's MTP numbers despite the higher power limit; the reporter suspects WSL2 and the display, not isolated. Startup 610 s with the shards on NTFS through `/mnt`. Found FlashInfer's first-boot build using an older system `nvcc` (see the notes below) |
+| 2x RTX A4000 (TP2, eager), `b58a21e` and `7e23fbb` | - | - | - | NLL on the default docs at 8192 context 1.639-1.643; int8 vs bf16 GDN state 1.6387 vs 1.6399 (ranges overlap). int4 vs int8 GDN projections (int8 state, 8 slots, no MTP): 18.1 vs 19.0 tok/s at 1 client and 127 vs 131 at 8, NLL 1.650 vs 1.639, 410 MiB less per GPU. On that setup the int4 projections buy memory, not speed |
+
+The 3090 Ti numbers are above this page's 3090 numbers for three reasons that are not the software: 350 W against
+this box's 270 W cap, faster memory, and the host-side tensor-core unlock, which this track has not been measured
+with on a plain 3090.
 
 ## Stack
 
@@ -71,10 +81,13 @@ re-export and may be edited; the hunks may not.
 | mtp-draft-screen | the pruned draft head's argmax through the LM-head screen (4-bit bound + exact int8 rescore of the survivors) | `HQ_MTP_SCREEN` (1) |
 | qsa-prepare-sm86 | vLLM's one-launch QSA prepare (norms, RoPE, compression, cache write) on sm_86, with a software e4m3 encode | `HQ_QSA_FUSED_PREPARE` (1) |
 | hc-mid-m | pipelined HC down (last-CTA reduce) and up kernels for 17-128 tokens: ~10 us less per HC site at 96 | `HQ_HC_MID` (1) |
-| gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
+| gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones. The int8 GEMM's split-K and table are now `w8-splitk-order`'s | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
 | sampler-raw | the fast top-k sampler reads the raw bf16 logits and applies the temperature to the selected top-k only (no fp32 copy, no temperature pass); exact | `HQ_SAMPLER_RAW` (1) |
 | screen-launch | LM-screen launch configs re-swept L2-cold: one-token screen 302 vs 381 us (248k head), 86 vs 100 us (64k draft head); 3-row screen 355 vs 428 us | none |
 | gdn-state-int8-prefill | fix: with the int8 GDN state on cards where vLLM picks FlashInfer's GDN prefill (SM90, SM10x, SM12x), `auto` now resolves to the Triton prefill; the FlashInfer prefill read the int8 state as bf16, so a prompt's second and later prefill chunks started from garbage (RTX 5090: NLL 3.20 at two chunks, 1.85 with Triton). An explicit `flashinfer` dequantizes first; that path is not measured on hardware | `--additional-config '{"gdn_prefill_backend": ...}'` |
+| kv-alloc-fastpath | the scheduler's `allocate_slots` returns at once for a running request whose step fits the blocks it holds. It walked all 18 KV groups three times per request and step to learn that: `Scheduler.schedule` 9.3 -> 0.8 ms per step at 96 streams, and the step time no longer follows the host's slow phases | `HQ_KV_ALLOC_FAST` (1; `check` also runs the stock path and asserts both agree) |
+| w8-splitk-order | fix: int8 GEMM split-K without atomics above 16 rows: fp32 partials, then a second kernel adds them in split order. The atomics added them in arrival order, which now and then flipped one bf16 rounding on the narrow weights (shared-expert gate_up, QSA o_proj) at 17-64 rows and made greedy decoding differ from run to run. The 17-256 row configs are re-swept with the card at its power cap: at 96 rows the calls are 9-17% faster (the expert down projection unchanged) | `HQ_W8_MID` (1) |
+| moe-align-order | fix for stock vLLM: MoE token sort with a fixed row order above 32 routed rows. vLLM's counting sort leaves each expert's rows in the order its CUDA blocks win an atomic (above 256 routed rows, 33 tokens at top-8: a different order on every call), and Marlin's MoE result follows that order in its last bits. Same layout, two launches: 3.9-4.8 us against vLLM's 4.9-5.5 at 5-128 tokens, 0.1-0.4 us more at 192-256 | `HQ_MOE_ALIGN` (1; `small`: vLLM's sort above 32 routed rows; 0: vLLM's sort) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -105,13 +118,21 @@ once to `_shared/` next to the outputs and hard-linked into each. NVFP4 for the 
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
     HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &
-    python qwen4/scripts/w4_calibrate.py /tmp/hess CORPUS_DIR       # *.txt; we used ~170k tokens of the same mix as the eval set, different texts
+    python qwen4/scripts/w4_calibrate.py /tmp/hess CORPUS_DIR       # **/*.txt, see below
     python qwen4/scripts/gptq_w4.py /tmp/hess SRC /models/q4-sm86-v2/w4_gptq.safetensors
     ln /models/q4-sm86-v2/w4_gptq.safetensors /models/q4-sm86-v2m/   # same layer names in the MTP checkpoint
 
 Start each calibration with a fresh collector and output directory. The client tokenizes each nonempty UTF-8
 file, packs the corpus into prefills that fit the server, and reports the number of corpus tokens submitted.
-The separate 64-token request that triggers the write is excluded from that count.
+The separate 64-token request that triggers the write is excluded from that count. To calibrate again when a
+sidecar is already in the checkpoint directory, add `HQ_W4=` to the server's environment: the collector hooks the
+int8 projections, and with the sidecar found they would already be int4.
+
+Our corpus is 182 text files, 311,366 tokens, of the same mix as the eval set but different texts: chunks of 14
+Project Gutenberg books, random Wikipedia articles in eight languages, Python sources and Markdown docs. The mix
+is not critical: a sidecar calibrated on agentic and Italian text measured no better than a generic one on a
+3090 Ti (PR #499). Neither the sidecar nor the two text sets are published yet, so the int4 and NLL numbers on
+this page reproduce in kind, not to the digit: compare variants on your own files, with the same `WIN`.
 
 The sidecar is 1 GB (int8 holding -7..7, plus scales). GPTQ uses act-order and static per-32 scales chosen by an
 MSE-optimal clip, from the bf16 weights; it cuts the activation-weighted output error of round-to-nearest 2-4x on
@@ -142,12 +163,25 @@ What the recipe sets, and why:
   screen that OOMed at 2.2 GB of KV cache and killed the engine.
 - `HQ_W4='linear_attn\.(in_proj|out_proj)'` with `HQ_W4_SIDECAR`, when the sidecar exists. 0.5 ms off the
   single-token step, and 0.6 GB that goes to the KV cache.
+- `TOOLS=1`. Tool calling: `--enable-auto-tool-choice --tool-call-parser qwen4` (`TOOL_PARSER` overrides, `TOOLS=0`
+  turns it off). Requests without tools are not affected.
+- `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
+  here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
+  on the first boot (RTX 5090 report).
+- `WARMUP=1`. The kernels outside the CUDA graphs compile on first use. `scripts/warmup.py` waits for `/health` in
+  the background and sends a few short requests: one sampled, one greedy, one prompt longer than a prefill chunk,
+  then bursts at 2, 4, 16, 32, 64 and `SEQS` streams. With an empty Triton cache (a first boot) the first sampled
+  request waited 18 s, the first greedy one 3.4 s, the first at 2 streams 9 s and the first at 16 streams 2.6 s;
+  after the warm-up none of them waits (first token in 80 ms at one stream, also for a tool call, top_k 50 and
+  full-vocabulary sampling). On later boots the kernels load from the cache and the warm-up takes 6 s.
+  Requests that arrive meanwhile are served, only slower. `WARMUP=0` skips it; it is skipped with `HQ_HCOLLECT`.
 - conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (121k
   tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
   With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
-- Throughput by streams, int8 state: 48 2145, 64 2580, 80 2377, 96 2750-2770 tok/s (64 and 96 after hc-mid-m,
-  gemm-mid-m and sampler-raw; 96 was 2506-2600 before them). Before hc-large-m it
+- Throughput by streams, int8 state, on the full series: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
+  96 2710-2770 tok/s. 48 was 2145 before kv-alloc-fastpath and the hot-swept int8 table, 96 was 2506-2600 before
+  hc-mid-m, gemm-mid-m and sampler-raw. Before hc-large-m it
   stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
 - MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
   1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
@@ -157,22 +191,73 @@ What the recipe sets, and why:
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 
+On other cards and shared cards (from the PR #499 field reports):
+
+- If other processes hold memory on the card, vLLM's startup check can fail at the default
+  `--gpu-memory-utilization` (an RTX 5090 with 1.9 GB in use: 28.84 of the required 28.85 GiB free). Pass a lower
+  value; with `--kv-cache-memory` set it only matters for that check.
+- At 96 streams about 470 MiB of a 24 GB card stay free. A desktop session or a second process on the card needs a
+  lower `SEQS` and `KVM`.
+- The first boot builds FlashInfer's sampling module (about 60 s, 3.2 GB of host memory at peak). In a container
+  capped at 36 GB a first boot died there once without a traceback; with the module built and a 42 GB cap it was
+  clean (RTX 4090 report).
+- FlashInfer compiles that module with the `nvcc` of `CUDA_HOME` or `CUDA_PATH`, else the first one on `PATH`, and
+  passes `--compress-mode=size`. An `nvcc` that predates the option (Ubuntu's `nvidia-cuda-toolkit`, CUDA 12.4, in
+  the WSL2 report; 12.8 has it) stops the first boot with `nvcc fatal : Unknown option '--compress-mode=size'`.
+  When neither variable is set and the `nvcc` on `PATH` lacks the option, `serve.sh` compiles with the CUDA 13
+  `nvcc` the torch wheel ships (`site-packages/nvidia/cu13`); the system toolkit still supplies `libcudart` for the
+  link. The wheel's directory is not a whole toolkit: pointing `CUDA_HOME` at it on a machine without one fails at
+  the link (`cannot find -lcudart`). After a failed build, remove `~/.cache/flashinfer/*/*/cached_ops/sampling`.
+- WSL2: loading the checkpoint from a Windows drive (`/mnt/<drive>`) fills the WSL page cache and starved a 32 GB
+  host; `autoMemoryReclaim=dropCache` in `.wslconfig` helped (same report).
+- SM90, SM10x and SM12x: with the int8 GDN state the GDN prefill runs on the Triton kernel, not FlashInfer's
+  (gdn-state-int8-prefill). `HQ_GDN_STATE_INT8=0` gives FlashInfer's prefill back, at the bf16 state's capacity.
+
 ## Benchmarks
 
 `bench/`, against a running server on port 8000:
 
 - `bench_q4.py --n 1 --out 1024`: single-stream steady decode tok/s (T=0.7 unless `TEMP=0`).
-- `sustain2.py 48 75`: closed-loop concurrency, 48 streams, 75 s.
+- `sustain2.py 48 75`: closed-loop concurrency, 48 streams, 75 s; also prints the TTFT median and p90. All streams
+  ask for 512 tokens, so they finish and re-arrive together; `SPREAD=1` draws each length from 256-768.
 - `al_eval.py 0`: MTP acceptance length and tok/s per category (prose, math, code), from `/metrics`.
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
-- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant. `eval_nll.py` scores each file in windows of the server's context
+- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses). `eval_nll.py` scores each file in windows of the server's context
   (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
+- `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, each sent alone 12 times at temperature
+  0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first. `OTHER=3` puts an
+  unrelated request before every third run.
 - `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
 ~200 to ~80 tok/s with no code change. It looks like host memory reclaim. Warm the server first (3 consecutive good
 runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s: `HQ_PHASE=400 HQ_PHASE_GPU=1` logs
 `HQGPU ... ms/replay`, which ignores the host.
+
+At 96 streams the slow phases no longer set the number. Per step the engine's Python (update, schedule, the host
+part of execute, the sampling launches) has to fit inside the 30.5 ms graph replay; `Scheduler.schedule` alone was
+9.3 ms of it and 14-22 ms in a slow phase, which stretched the step to 40-69 ms. With `kv-alloc-fastpath` it is
+0.8 ms (1.3-2.9 ms slow) and the step stays at 32-35 ms. Alternating boots in one session, 90 s runs that crossed
+slow phases: 2706 and 2733 tok/s with the shortcut, 2533 and 2286 without; median TTFT 1.1 s against 1.2-2.0 s.
+Single stream has no such slack (4.7 ms of host work per 5.3 ms step), so it still follows the host.
+
+Greedy decoding repeats: a request sent while nothing else runs returns the same tokens and the same logprobs
+every time, in both modes (`repeat_check.py`: every check passes, also with other requests between the runs).
+Before `w8-splitk-order` and `moe-align-order` it did not. In 40 identical runs the first token's top-5 logprobs
+took 20 to 40 distinct values, one `qa_eval.py` question was answered 350 in 34 runs and 310 in 6 (the 64/65 that
+showed up now and then), and 200-token continuations differed in every run. Both causes were atomics that leave an
+order to arrival time: this track's int8 split-K at 17-64 rows, and vLLM's own MoE token sort above 256 routed
+rows (so the output also varied with every kernel of this track switched off). One changed rounding is enough,
+because the router's top-8 and the sparse attention's key selection turn it into a different expert or key a few
+layers later. Found by tracing per-module checksums of identical requests. Not covered: requests that run at the
+same time. The kernels pick their tiling by row count and the MoE places a row by what else is in the batch, so a
+request's last bits depend on what it is batched with.
+
+Kernel configs have to be timed with the card at its power cap, as it is in serving: replay the config's CUDA
+graph for 0.35 s and time the last 0.2 s. A few milliseconds per config on a cold card rank them differently. Hot,
+the wide int8 GEMMs want two pipeline stages and 128-wide tiles; with the three stages the cold sweep had picked,
+the same calls are 14-20% slower at 96 rows. The skinny-linear, HC and LM-screen tables were swept cold and have
+not been redone.
 
 ## Tried and rejected
 
@@ -221,6 +306,9 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   gave prose AL 1.73-1.77 and code 2.50-2.57, against 1.68-1.75 and 2.41-2.52 for NVFP4 experts with int8 dense in
   the same sessions: within the run-to-run spread of `al_eval.py`. The int8 draft is also slower (no NVFP4 decode
   kernel), the bf16 one no faster.
+- For the int8 split-K above 16 rows, the in-launch reduce by the last CTA of a tile (a semaphore counts the
+  splits): repeatable like the two-launch version, but slower on a hot card at 48-64 rows (gate_up 12.0-12.6
+  against 10.7-11.3 us, o_proj 32.6-33.8 against 27.7-29.2).
 - Re-sweeping the int8 small-M GEMM table (`_SMALL`) over warps 1-8, BLOCK_N, split and stages, L2-cold, at 1 and 3
   rows: every shape is within 0-3% of its best config at 3 rows (the MTP verify), at most 5% at 1 row on the 2048x4096
   down projection (14.2 vs 13.4 us). Under 0.1 ms per step in total; left as is.
