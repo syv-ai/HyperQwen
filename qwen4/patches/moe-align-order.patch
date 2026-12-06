@@ -1,0 +1,215 @@
+The second cause of non-repeatable greedy decoding (see w8-splitk-order), and this one is in stock vLLM.
+moe_align_block_size sorts the routed rows by expert with a counting sort whose second kernel takes each row's
+slot from an atomicAdd on the expert's cursor, one CUDA block per 256 routed rows. Above 256 routed rows (33
+tokens at top-8) the blocks race and the rows of an expert come out in a different order on every call: of 50
+calls, 0 repeat the first order at 48, 96 and 512 tokens (50 at 16 and 32, 49 at 33). The Marlin MoE GEMM is
+bit-repeatable for a given order, but its result for a row depends slightly on where the row is placed. Measured
+on the real weights with the layers' own inputs (56- and 45-token prompts, 160 MoE calls): the same order twice
+gives identical outputs in all 160; the stock order against ascending order differs in 124, in 1-592 (median 14)
+of the 0.7-0.9 M expert outputs, by at most 7.8e-3; and none of 4 more stock sorts per call repeated the first
+order. So the MoE output, and with it the logits, changed from run to run for any prompt of more than 32 tokens
+and any decode batch of more than 32 streams.
+
+hq_moe_align_large computes the same layout with a fixed order (ascending row index within an expert), in two
+launches like the stock op and with work linear in the routed rows:
+- _hist_kernel: CTA k counts its 32-128 routed rows per expert into its own row of a histogram (the atomics stay
+  inside one CTA, and an integer count does not depend on their order) and fills its share of sorted_ids with the
+  padding value.
+- _place_kernel: CTA k adds up the histogram rows (all of them: the expert totals; those before k: the rows of
+  each expert in earlier chunks), pads the totals to the block size, takes the exclusive cumsum as the expert
+  offsets and puts each of its rows at offset + rows in earlier chunks + earlier rows of the same expert in its
+  own chunk. CTA 0 writes expert_ids and the padded total.
+Nothing is kept between calls.
+
+moe_align_block_size uses it above 32 routed rows under the conditions of the small-batch kernel (no expert_map,
+no scatter index, CUDA) and at most 1024 experts. HQ_MOE_ALIGN=small keeps vLLM's op above 32 routed rows, 0
+everywhere.
+
+Checked against ops.moe_align_block_size for 5..2048 tokens, block sizes 8-64, 60-384 experts, rows of -1,
+out-of-range ids and crowded experts: same total, same expert for every used block, the same rows in every
+expert's range, the stock op's padding and tail values; rows ascending within an expert; identical on repeat.
+In a CUDA graph on the 3090, us per call against the stock op: 3.9-4.2 vs 5.2-5.4 at 5-32 tokens, 4.4-4.7 vs
+5.5 at 48-96, 4.8 vs 4.9 at 128, 5.2-5.7 vs 5.0-5.3 at 192-256, 7.4 and 9.7 vs 6.2 and 6.9 at 512 and 1024 (those
+steps run eager and take 50-110 ms).
+
+End to end, with w8-splitk-order: on a default boot (CUDA graphs, async scheduling, the side streams) 40 of 40
+identical requests return the same top-5 logprobs for 24-, 45- and 56-token prompts (20 to 40 distinct results
+before), also with other requests in between; the qa_eval.py question that was answered 310 in 6 of 40 runs is
+answered 350 in 40 of 40; 500-token continuations of two prompts are identical in 8 of 8 runs (200-token ones
+differed in every run before); over 12 runs the logprob spread is 0 at the prefill and at every decode position
+(24-, 56- and 528-token prompts). QA 65/65 three times in a row, NLL on the default docs 1.8465 (1.8487 before,
+within the old run-to-run noise). 96 closed-loop streams 2740 tok/s, 48 streams 2244 tok/s.
+
+Kind: fix
+What: MoE token sort with a fixed row order for more than 32 routed rows. vLLM's counting sort orders an expert's rows by an atomic race above 256 routed rows and the Marlin MoE result depends on that order, so greedy decoding differed from run to run
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM's moe_align_block_size orders rows deterministically
+
+--- exported from 9a01e7099 (moe-align-order); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/hq_moe_align.py b/model_executor/layers/fused_moe/hq_moe_align.py
+index 89521d7da..8335a9af3 100644
+--- a/model_executor/layers/fused_moe/hq_moe_align.py
++++ b/model_executor/layers/fused_moe/hq_moe_align.py
+@@ -1,5 +1,14 @@
+-"""Single-CTA moe_align_block_size for small decode batches (topk_ids.numel() <= 128), one Triton launch
+-instead of vLLM's align + count_and_sort pair.
++"""moe_align_block_size in Triton.
++
++hq_moe_align: one CTA for small decode batches (topk_ids.numel() <= 64), one launch instead of vLLM's align +
++count_and_sort pair.
++
++hq_moe_align_large: any size, two launches, the work linear in the routed rows. vLLM's count_and_sort gives each
++routed row its slot with an atomicAdd on the expert's cursor, from as many CUDA blocks as there are 256 rows: above
++256 routed rows the order of an expert's rows is whatever order the blocks reached the atomic in, different on
++every call. The Marlin MoE GEMM is bit-repeatable for a given order but not across orders (a row's rounding depends
++on the block it lands in), so the same prompt gave different logits from run to run. Here a row's slot is the
++expert's offset plus the number of earlier rows routed to that expert: ascending order, fixed.
+ 
+ Layout matches ops.moe_align_block_size: experts in increasing order, each padded to a multiple of
+ block_size; padding slots hold numel; expert_ids gives the expert of each block; blocks past
+@@ -51,16 +60,101 @@
+     tl.store(npost_ptr, total)
+ 
+ 
+-def hq_moe_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
+-    numel = topk_ids.numel()
+-    assert numel <= MAX_NUMEL
++@triton.jit
++def _hist_kernel(ids_ptr, hist_ptr, sorted_ptr, numel, max_slots, num_experts,
++                 EP: tl.constexpr, CH: tl.constexpr):
++    """CTA k counts the routed rows [k * CH, (k + 1) * CH) per expert into its own row of hist (the atomics stay
++    inside the CTA: an integer count does not depend on their order). The CTAs also share filling sorted_ids with
++    the padding value."""
++    k = tl.program_id(0)
++    a = tl.arange(0, EP)
++    tl.store(hist_ptr + k * EP + a, tl.zeros([EP], tl.int32))
++    tl.debug_barrier()
++    i = k * CH + tl.arange(0, CH)
++    e = tl.load(ids_ptr + i, mask=i < numel, other=-1).to(tl.int32)
++    v = (i < numel) & (e >= 0) & (e < num_experts)
++    tl.atomic_add(hist_ptr + k * EP + e, tl.zeros([CH], tl.int32) + 1, mask=v)
++    share = tl.cdiv(max_slots, tl.num_programs(0))
++    for f0 in range(0, share, EP):
++        p = k * share + f0 + a
++        tl.store(sorted_ptr + p, tl.zeros([EP], tl.int32) + numel, mask=(f0 + a < share) & (p < max_slots))
++
++
++@triton.jit
++def _place_kernel(ids_ptr, hist_ptr, base_ptr, sorted_ptr, eids_ptr, npost_ptr, numel, max_blocks, num_experts,
++                  B: tl.constexpr, EP: tl.constexpr, CH: tl.constexpr):
++    """Slot of a routed row = offset of its expert + rows of that expert in earlier chunks + earlier rows of that
++    expert in its own chunk. CTA 0 also writes the expert of every block and the padded total."""
++    k = tl.program_id(0)
++    a = tl.arange(0, EP)
++    pre = tl.zeros([EP], tl.int32)
++    for kk in range(0, k):
++        pre += tl.load(hist_ptr + kk * EP + a)
++    tot = pre
++    for kk in range(k, tl.num_programs(0)):
++        tot += tl.load(hist_ptr + kk * EP + a)
++    padded = ((tot + (B - 1)) // B) * B
++    off = tl.cumsum(padded, 0) - padded
++    # a row of base per CTA, so that the offsets can be gathered by expert id below
++    tl.store(base_ptr + k * EP + a, off + pre)
++    tl.debug_barrier()
++    j = tl.arange(0, CH)
++    i = k * CH + j
++    e = tl.load(ids_ptr + i, mask=i < numel, other=-1).to(tl.int32)
++    v = (i < numel) & (e >= 0) & (e < num_experts)
++    ek = tl.where(v, e, -1 - j)
++    rank = tl.sum(((ek[:, None] == ek[None, :]) & (j[None, :] < j[:, None])).to(tl.int32), 1)
++    slot = tl.load(base_ptr + k * EP + e, mask=v, other=0) + rank
++    tl.store(sorted_ptr + slot, i, mask=v)
++    if k == 0:
++        total = tl.sum(padded, 0)
++        tl.store(npost_ptr, total)
++        nblk = padded // B
++        b0 = off // B
++        for b in range(0, tl.max(nblk, 0)):
++            tl.store(eids_ptr + b0 + b, a, mask=b < nblk)
++        for t0 in range(total // B, max_blocks, EP):
++            tl.store(eids_ptr + t0 + a, tl.zeros([EP], tl.int32) - 1, mask=t0 + a < max_blocks)
++
++
++def _sizes(numel: int, block_size: int, num_experts: int, pad_sorted_ids: bool):
+     # buffer sizes exactly as vllm's moe_align_block_size
+     max_slots = numel + num_experts * (block_size - 1)
+     if pad_sorted_ids:
+         max_slots = triton.cdiv(max_slots, block_size) * block_size
+     if numel < num_experts:
+         max_slots = min(numel * block_size, max_slots)
+-    max_blocks = triton.cdiv(max_slots, block_size)
++    return max_slots, triton.cdiv(max_slots, block_size)
++
++
++# ((max routed rows, (routed rows per CTA, num_warps)), ...), tuned on RTX 3090 at 256 experts and top-8: 3.6-4.5 us
++# up to 96 tokens and 4.8-5.7 us at 128-256 (vLLM's op: 4.7-5.4 us), 8.6 and 11.2 us at 512 and 1024 (7.2 and 8.0)
++LARGE_CFG = ((768, (32, 4)), (2048, (64, 8)), (1 << 62, (128, 2)))
++
++
++def hq_moe_align_large(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False,
++                       cfg=None):
++    numel = topk_ids.numel()
++    max_slots, max_blocks = _sizes(numel, block_size, num_experts, pad_sorted_ids)
++    dev = topk_ids.device
++    sorted_ids = torch.empty(max_slots, dtype=torch.int32, device=dev)
++    expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=dev)
++    npost = torch.empty(1, dtype=torch.int32, device=dev)
++    ch, nw = cfg or next(c for n, c in LARGE_CFG if numel <= n)
++    ep = max(16, triton.next_power_of_2(num_experts))
++    nc = triton.cdiv(numel, ch)
++    work = torch.empty(2 * nc * ep, dtype=torch.int32, device=dev)
++    ids = topk_ids.reshape(-1)
++    _hist_kernel[(nc,)](ids, work, sorted_ids, numel, max_slots, num_experts, EP=ep, CH=ch, num_warps=nw)
++    _place_kernel[(nc,)](ids, work, work[nc * ep:], sorted_ids, expert_ids, npost, numel, max_blocks, num_experts,
++                         B=block_size, EP=ep, CH=ch, num_warps=nw)
++    return sorted_ids, expert_ids, npost
++
++
++def hq_moe_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
++    numel = topk_ids.numel()
++    assert numel <= MAX_NUMEL
++    max_slots, max_blocks = _sizes(numel, block_size, num_experts, pad_sorted_ids)
+     dev = topk_ids.device
+     sorted_ids = torch.empty(max_slots, dtype=torch.int32, device=dev)
+     expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=dev)
+diff --git a/model_executor/layers/fused_moe/moe_align_block_size.py b/model_executor/layers/fused_moe/moe_align_block_size.py
+index 2315890a6..058082626 100644
+--- a/model_executor/layers/fused_moe/moe_align_block_size.py
++++ b/model_executor/layers/fused_moe/moe_align_block_size.py
+@@ -12,7 +12,10 @@
+ 
+ import os as _hq_os_al
+ 
+-_HQ_MOE_ALIGN = _hq_os_al.environ.get("HQ_MOE_ALIGN", "1") == "1"
++# HyperQwen: 1 = Triton align for every size (moe-align-small up to 32 routed rows, moe-align-order above),
++# small = only up to 32 routed rows (vLLM's op above), 0 = vLLM's op
++_HQ_MOE_ALIGN_MODE = _hq_os_al.environ.get("HQ_MOE_ALIGN", "1")
++_HQ_MOE_ALIGN = _HQ_MOE_ALIGN_MODE in ("1", "small")
+ 
+ @overload
+ def moe_align_block_size(
+@@ -142,6 +145,21 @@
+         from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_moe_align
+ 
+         return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++    if (
++        _HQ_MOE_ALIGN_MODE == "1"
++        and expert_map is None
++        and not return_scatter_idx
++        and topk_ids.numel() > 32
++        and num_experts <= 1024
++        and topk_ids.is_cuda
++    ):
++        # HyperQwen (moe-align-order): the rows of an expert in ascending order. vLLM's counting sort leaves
++        # them in a different order on every call, and the Marlin MoE GEMM is repeatable only for a given order.
++        from vllm.model_executor.layers.fused_moe.hq_moe_align import (
++            hq_moe_align_large,
++        )
++
++        return hq_moe_align_large(topk_ids, block_size, num_experts, pad_sorted_ids)
+     scatter_idx = None
+     if return_scatter_idx:
+         scatter_idx = torch.empty(

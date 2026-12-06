@@ -1,0 +1,58 @@
+"""Greedy repeatability: the same request, sent alone N times at temperature 0, must return the same tokens and the
+same top-5 logprobs at every position. Exit 1 if the runs of any prompt differ.
+
+    python3 qwen4/bench/repeat_check.py [runs (12)] [max_tokens (48)]
+
+Each prompt runs N times with logprobs (full LM head) and N times without (the greedy LM-head screen). The prompts
+are 20 to 1300 tokens long: the MoE token sort changes kernel at 33 tokens, the int8 GEMMs at 17 and 65 rows, and a
+prompt above 1024 tokens is prefilled in two chunks. OTHER=k sends an unrelated request before every k-th run. PORT
+as for serve.sh. Requests that run at the same time are not covered: what a request is batched with changes the
+last bits of its logits.
+"""
+import json, os, sys, urllib.request
+N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+T = int(sys.argv[2]) if len(sys.argv) > 2 else 48
+OTHER = int(os.environ.get("OTHER", "0"))
+URL = f"http://127.0.0.1:{os.environ.get('PORT', '8000')}/v1/chat/completions"
+DOC = [f"Section {i}: the {w} subsystem keeps {i * 7 % 13 + 2} queues and reports status code {i * 31 % 97}."
+       for i, w in enumerate(("ingest", "routing", "billing", "audit", "cache", "scheduler", "telemetry") * 8)]
+ASK = "\n\nUsing only the text above, how many queues does the billing subsystem keep in Section 2? Answer in one sentence."
+P = {"short": "Hi",
+     "mid": "List three facts about the river Rhine, one sentence each, and then name the country where it rises.",
+     "qa": "A train leaves at 15:05 and arrives at 20:55. How many minutes is the trip? Answer with just the number.",
+     "story": "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+     "long": "\n".join(DOC[:21]) + ASK,
+     "two-chunk": "\n".join(DOC) + ASK}
+def ask(prompt, max_tokens, logprobs):
+    b = {"model": "qwen4", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, "temperature": 0,
+         "chat_template_kwargs": {"enable_thinking": False}}
+    if logprobs:
+        b.update(logprobs=True, top_logprobs=5)
+    r = json.load(urllib.request.urlopen(urllib.request.Request(URL, json.dumps(b).encode(),
+        {"Content-Type": "application/json"}), timeout=600))
+    c = r["choices"][0]
+    if not logprobs:
+        return (c["message"]["content"],), r["usage"]
+    return tuple((e["token"], tuple((t["token"], t["logprob"]) for t in e["top_logprobs"]))
+                 for e in c["logprobs"]["content"]), r["usage"]
+bad = 0
+for name, prompt in P.items():
+    for logprobs in (True, False):
+        runs = []
+        for i in range(N):
+            if OTHER and i % OTHER == OTHER - 1:
+                ask(f"Write one sentence about run number {i} of a noise test, mentioning the weather.", 12, False)
+            out, usage = ask(prompt, T, logprobs)
+            runs.append(out)
+        same = len(set(runs)) == 1
+        bad += not same
+        line = (f"{'OK  ' if same else 'DIFF'} {name:9s} {usage['prompt_tokens']:4d} prompt tokens, "
+                f"{usage['completion_tokens']:3d} generated, {'top-5 logprobs' if logprobs else 'text only     '}: "
+                f"{len(set(runs))} distinct of {N} runs")
+        if not same and logprobs:
+            other = next(r for r in runs if r != runs[0])
+            pos = next((p for p, (x, y) in enumerate(zip(runs[0], other)) if x != y), min(len(runs[0]), len(other)))
+            line += f"; first difference at position {pos}, {len({tuple(t for t, _ in r) for r in runs})} distinct texts"
+        print(line, flush=True)
+print("PASS: every run of every prompt is identical" if not bad else f"FAIL: {bad} of {2 * len(P)} checks differ")
+sys.exit(1 if bad else 0)

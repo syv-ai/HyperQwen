@@ -28,3 +28,5 @@ screen-launch.patch
 gdn-state-int8-prefill.patch
 w4-calibration-tp.patch
 kv-alloc-fastpath.patch
+w8-splitk-order.patch
+moe-align-order.patch
