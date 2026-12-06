@@ -1,0 +1,174 @@
+For <= 32 routed rows and no expert map, moe_align_block_size runs as a single-CTA Triton kernel: 1.8 us against
+5.3 us for the two CUDA kernels (count/sort plus align), on every MoE layer of a decode step.
+
+Kind: feature
+What: one-CTA MoE align for small decode batches (`HQ_MOE_ALIGN`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 3c66ea300 (moe-align-small); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/hq_moe_align.py b/model_executor/layers/fused_moe/hq_moe_align.py
+new file mode 100644
+index 000000000..89521d7da
+--- /dev/null
++++ b/model_executor/layers/fused_moe/hq_moe_align.py
+@@ -0,0 +1,124 @@
++"""Single-CTA moe_align_block_size for small decode batches (topk_ids.numel() <= 128), one Triton launch
++instead of vLLM's align + count_and_sort pair.
++
++Layout matches ops.moe_align_block_size: experts in increasing order, each padded to a multiple of
++block_size; padding slots hold numel; expert_ids gives the expert of each block; blocks past
++num_tokens_post_pad are never read by the Marlin MoE GEMM (they get -1 here).
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++
++MAX_NUMEL = 64
++
++
++@triton.jit
++def _align_kernel(ids_ptr, sorted_ptr, eids_ptr, npost_ptr, numel, max_slots, max_blocks, num_experts,
++                  B: tl.constexpr, TP: tl.constexpr, SP: tl.constexpr, BP: tl.constexpr):
++    i = tl.arange(0, TP)
++    j = tl.arange(0, TP)
++    # ids outside [0, num_experts) (padded rows: -1) get no slot, as in vLLM's op
++    e_i = tl.load(ids_ptr + i, mask=i < numel, other=-1).to(tl.int32)
++    vi = (i < numel) & (e_i >= 0) & (e_i < num_experts)
++    e_i = tl.where(vi, e_i, (1 << 30) + i)
++    e_j = tl.load(ids_ptr + j, mask=j < numel, other=-1).to(tl.int32)
++    vj = (j < numel) & (e_j >= 0) & (e_j < num_experts)
++    e_j = tl.where(vj, e_j, (1 << 30) + j)
++    same = e_i[:, None] == e_j[None, :]
++    before = j[None, :] < i[:, None]
++    rank_in = tl.sum((same & before).to(tl.int32), 1)                  # rank within its expert
++    cnt = tl.sum(same.to(tl.int32), 1)                                  # tokens of its expert
++    first = (rank_in == 0) & vi                                         # first occurrence marks an expert
++    padded = ((cnt + B - 1) // B) * B
++    # offset of an expert = sum of padded sizes of the distinct experts below it
++    lower = (e_j[None, :] < e_i[:, None]) & tl.reshape(first, (1, TP))  # first[j]
++    pad_j = tl.reshape(padded, (1, TP))
++    off = tl.sum(tl.where(lower, pad_j, 0), 1)
++    pos = off + rank_in
++    total = tl.sum(tl.where(first, padded, 0), 0)
++    # sorted_ids: padding everywhere, then each entry at its slot (the barrier orders the two writes in this CTA)
++    p = tl.arange(0, SP)
++    tl.store(sorted_ptr + p, tl.zeros([SP], tl.int32) + numel, mask=p < max_slots)
++    tl.debug_barrier()
++    tl.store(sorted_ptr + pos, i, mask=vi)
++    # expert_ids: block b -> expert whose range [off, off+padded) contains b*B
++    b = tl.arange(0, BP)
++    start = b * B
++    inr = (start[:, None] >= off[None, :]) & (start[:, None] < (off + padded)[None, :]) & first[None, :]
++    ex = tl.sum(tl.where(inr, e_i[None, :], 0), 1)
++    has = tl.sum(inr.to(tl.int32), 1) > 0
++    tl.store(eids_ptr + b, tl.where(has, ex, -1), mask=b < max_blocks)
++    tl.store(npost_ptr, total)
++
++
++def hq_moe_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
++    numel = topk_ids.numel()
++    assert numel <= MAX_NUMEL
++    # buffer sizes exactly as vllm's moe_align_block_size
++    max_slots = numel + num_experts * (block_size - 1)
++    if pad_sorted_ids:
++        max_slots = triton.cdiv(max_slots, block_size) * block_size
++    if numel < num_experts:
++        max_slots = min(numel * block_size, max_slots)
++    max_blocks = triton.cdiv(max_slots, block_size)
++    dev = topk_ids.device
++    sorted_ids = torch.empty(max_slots, dtype=torch.int32, device=dev)
++    expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=dev)
++    npost = torch.empty(1, dtype=torch.int32, device=dev)
++    _align_kernel[(1,)](topk_ids.reshape(-1), sorted_ids, expert_ids, npost, numel, max_slots, max_blocks, num_experts,
++                        B=block_size, TP=max(16, triton.next_power_of_2(numel)),
++                        SP=max(16, triton.next_power_of_2(max_slots)),
++                        BP=max(16, triton.next_power_of_2(max_blocks)), num_warps=4)
++    return sorted_ids, expert_ids, npost
++
++
++if __name__ == "__main__":
++    from vllm import _custom_ops as ops
++    torch.manual_seed(0)
++    bad = 0
++    for M in (1, 2, 3, 4, 5, 8):
++        for B in (8, 16, 32, 64):
++            for trial in range(30):
++                ids = torch.stack([torch.randperm(256)[:8] for _ in range(M)]).cuda().int()
++                if trial % 3 == 0:
++                    ids[:] = ids[0]
++                if trial % 4 == 1:
++                    ids[-1] = -1
++                if trial % 5 == 2:
++                    ids[0, :3] = 256
++                s_, e_, n_ = hq_moe_align(ids, B, 256)
++                ref_s = torch.empty_like(s_); ref_e = torch.empty_like(e_); ref_n = torch.empty_like(n_)
++                ops.moe_align_block_size(ids, 256, B, ref_s, ref_e, ref_n, None, None)
++                N = int(ref_n.item())
++                ok = int(n_.item()) == N and torch.equal(e_[: N // B], ref_e[: N // B])
++                if ok:
++                    for ex in ref_e[: N // B].unique().tolist():
++                        bl = (ref_e[: N // B] == ex).nonzero().flatten().tolist()
++                        a = sorted(sum((s_[b * B:(b + 1) * B].tolist() for b in bl), []))
++                        r = sorted(sum((ref_s[b * B:(b + 1) * B].tolist() for b in bl), []))
++                        ok &= a == r
++                if not ok:
++                    bad += 1
++                    if bad < 3:
++                        print("MISMATCH", M, B, N, int(n_.item()))
++    print("mismatches", bad)
++    for M, B in ((1, 8), (3, 8), (3, 16), (4, 16), (8, 16), (8, 64)):
++        ids = torch.stack([torch.randperm(256)[:8] for _ in range(M)]).cuda().int()
++        s_, e_, n_ = hq_moe_align(ids, B, 256)
++        rs, re, rn = torch.empty_like(s_), torch.empty_like(e_), torch.empty_like(n_)
++        g1 = torch.cuda.CUDAGraph(); g2 = torch.cuda.CUDAGraph()
++        for _ in range(3):
++            hq_moe_align(ids, B, 256); ops.moe_align_block_size(ids, 256, B, rs, re, rn, None, None)
++        with torch.cuda.graph(g1):
++            for _ in range(20): hq_moe_align(ids, B, 256)
++        with torch.cuda.graph(g2):
++            for _ in range(20): ops.moe_align_block_size(ids, 256, B, rs, re, rn, None, None)
++        res = []
++        for g in (g1, g2):
++            g.replay(); torch.cuda.synchronize()
++            a = torch.cuda.Event(enable_timing=True); b = torch.cuda.Event(enable_timing=True)
++            a.record()
++            for _ in range(50): g.replay()
++            b.record(); torch.cuda.synchronize()
++            res.append(a.elapsed_time(b) / 1000 * 1000)
++        print("M=%d B=%d  hq %.2f us  vllm %.2f us" % (M, B, res[0], res[1]))
+diff --git a/model_executor/layers/fused_moe/moe_align_block_size.py b/model_executor/layers/fused_moe/moe_align_block_size.py
+index 663475306..2315890a6 100644
+--- a/model_executor/layers/fused_moe/moe_align_block_size.py
++++ b/model_executor/layers/fused_moe/moe_align_block_size.py
+@@ -10,6 +10,10 @@
+ from vllm.utils.math_utils import round_up
+ 
+ 
++import os as _hq_os_al
++
++_HQ_MOE_ALIGN = _hq_os_al.environ.get("HQ_MOE_ALIGN", "1") == "1"
++
+ @overload
+ def moe_align_block_size(
+     topk_ids: torch.Tensor,
+@@ -127,6 +131,17 @@
+     """
+     if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
+         raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
++    if (
++        _HQ_MOE_ALIGN
++        and expert_map is None
++        and not return_scatter_idx
++        and topk_ids.numel() <= 32
++        and topk_ids.numel() < num_experts
++        and topk_ids.is_cuda
++    ):
++        from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_moe_align
++
++        return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
+     scatter_idx = None
+     if return_scatter_idx:
+         scatter_idx = torch.empty(

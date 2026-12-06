@@ -1,0 +1,400 @@
+SM86 kernels for the Qwen4 hyper-connection down and up projections. The PR's fused paths are CuTe DSL/tcgen05 for
+SM90 and SM100 only, so SM86 fell back to cuBLAS plus separate silu, gate and mix kernels. This adds:
+
+- down: split-K, with silu(y/HC) and the injection logits fused into the reduction. At M <= 16 the last CTA of each
+  N tile reduces.
+- up: up GEMV, sigmoid gate and gated mean over the HC streams in one kernel.
+- HQ_HC_INT8=1: both projections become int8 with fp32 scales (down per row and 128-column group, up per row),
+  quantized at load time. That halves the weight read per HC site from 2 x 4.2 MB to 2 x 2.1 MB, and a
+  step has 80 sites.
+
+At 48 concurrent streams on a 3090, sustained throughput went from 1566 to 1916 tok/s with the fused kernels.
+Quality was unchanged with int8 weights as well: NLL 2.097-2.101 on fixed prose, arithmetic QA 65/65.
+
+Kind: feature
+What: fused SM86 hyper-connection down/up kernels, optional int8 weights (`HQ_HC_FUSED`, `HQ_HC_INT8`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 5e6273121 (hc-sm86); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/hyperconnection.py b/models/qwen4_exp/nvidia/hyperconnection.py
+index f34e61801..694cba78c 100644
+--- a/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -38,6 +38,39 @@
+     HyperConnectionConfig,
+ )
+ from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
++import os as _hq_os
++from .ops import hq_hc_sm86 as _hq_hc_sm86  # noqa: F401  registers torch.ops.vllm.hq_hc_*
++_HQ_HC_FUSED = _hq_os.environ.get("HQ_HC_FUSED", "1") == "1" and current_platform.is_device_capability(86)
++_HQ_HC_MAX_M = int(_hq_os.environ.get("HQ_HC_MAX_M", "128"))
++_HQ_HC_INT8 = _HQ_HC_FUSED and _hq_os.environ.get("HQ_HC_INT8", "0") == "1"
++
++
++def _hq_quantize_linear(layer, kind):
++    if hasattr(layer, "_hq_q"):
++        return
++    w = layer.weight.data
++    q, sc = (_hq_hc_sm86.quantize_down(w) if kind == "down" else _hq_hc_sm86.quantize_rows(w))
++    layer._hq_q = q
++    layer._hq_s = sc
++    layer.weight = torch.nn.Parameter(w.new_empty(0), requires_grad=False)
++    del w
++    torch.cuda.empty_cache()
++
++
++def _hq_wrap_int8(mod):
++    pairs = [(getattr(mod, "input_mix_weight_down_block_inject", None), "down"),
++             (getattr(mod, "input_mix_weight_down", None), "down"),
++             (mod.input_mix_weight_up, "up")]
++    for lin, kind in pairs:
++        if lin is None or not hasattr(lin, "quant_method"):
++            continue
++        qm = lin.quant_method
++        orig = qm.process_weights_after_loading
++
++        def pw(layer, orig=orig, kind=kind):
++            orig(layer)
++            _hq_quantize_linear(layer, kind)
++        qm.process_weights_after_loading = pw
+ from .ops.hc import (
+     SM100_DOWN_MIN_M,
+     BlockOutput,
+@@ -179,14 +212,33 @@
+                 torch.accelerator.current_device_index(),
+             )
+ 
++        if _HQ_HC_INT8:
++            _hq_wrap_int8(self)
++
+     def _down_and_inject(
+         self, xn: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Down projection + SiLU; also returns injection logits if combined."""
+         if not self.use_combine:
++            _lin = self.input_mix_weight_down
++            if hasattr(_lin, "_hq_q"):
++                act, _ = torch.ops.vllm.hq_hc_down_silu_q(xn, _lin._hq_q, _lin._hq_s, self.hc_lowrank,
++                                                          self.hc_count)
++                return act, None
++            if _HQ_HC_FUSED and xn.shape[0] <= _HQ_HC_MAX_M:
++                act, _ = torch.ops.vllm.hq_hc_down_silu(
++                    xn, self.input_mix_weight_down.weight, self.hc_lowrank, self.hc_count)
++                return act, None
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
++        _lin = self.input_mix_weight_down_block_inject
++        if hasattr(_lin, "_hq_q"):
++            return torch.ops.vllm.hq_hc_down_silu_q(xn, _lin._hq_q, _lin._hq_s, self.hc_lowrank,
++                                                    self.hc_count)
++        if _HQ_HC_FUSED and num_tokens <= _HQ_HC_MAX_M:
++            return torch.ops.vllm.hq_hc_down_silu(
++                xn, self.input_mix_weight_down_block_inject.weight, self.hc_lowrank, self.hc_count)
+         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
+             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+         )
+@@ -215,6 +267,11 @@
+         """Up projection, sigmoid gate and gated mean over the HC streams."""
+         num_tokens = xn.shape[0]
+         w_up = self.input_mix_weight_up.weight
++        if hasattr(self.input_mix_weight_up, "_hq_q"):
++            return torch.ops.vllm.hq_hc_up_gate_mix_q(lowrank, self.input_mix_weight_up._hq_q,
++                                                      self.input_mix_weight_up._hq_s, xn, self.hc_count)
++        if _HQ_HC_FUSED and num_tokens <= _HQ_HC_MAX_M:
++            return torch.ops.vllm.hq_hc_up_gate_mix(lowrank, w_up, xn, self.hc_count)
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         sm100 = current_platform.is_device_capability_family(100)
+diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+new file mode 100644
+index 000000000..5498d08a6
+--- /dev/null
++++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+@@ -0,0 +1,283 @@
++"""Fused hyper-connection kernels for SM86 (Qwen4 HC: hc_count=4, lowrank=256).
++
++down:    y = xn @ Wd^T  (Wd [N_pad, K=hc*H]); act = silu(y[:, :R] / HC); inj = y[:, R:R+HC]
++up_mix:  out[m, d] = mean_s sigmoid((act @ Wu^T)[m, s*H + d]) * xn[m, s*H + d]   (Wu [hc*H, R])
++
++Weights are bf16 (scale=None) or int8 with fp32 scales: down per (row, 128-column group), up per row.
++All M are supported (M-tiled), so int8 weights can replace the bf16 ones entirely.
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++DOWN_GS = 128
++
++
++@triton.jit
++def _down_partial_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, M, N, K, M_PAD, stride_x, stride_w,
++                         K_PER: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                         BLOCK_K: tl.constexpr, GS: tl.constexpr, HAS_SCALE: tl.constexpr):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    k0 = pid_k * K_PER
++    NG = K // GS
++    for kk in tl.static_range(0, K_PER, BLOCK_K):
++        offs_k = k0 + kk + tl.arange(0, BLOCK_K)
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :],
++                    mask=offs_m[:, None] < M, other=0.0)
++        w = tl.load(w_ptr + offs_n[:, None] * stride_w + offs_k[None, :],
++                    mask=offs_n[:, None] < N, other=0)
++        part = tl.dot(x, tl.trans(w.to(x.dtype)))
++        if HAS_SCALE:
++            s = tl.load(s_ptr + offs_n * NG + (k0 + kk) // GS, mask=offs_n < N, other=0.0)
++            part = part * s[None, :]
++        acc += part
++    tl.store(ws_ptr + pid_k * M_PAD * N + offs_m[:, None] * N + offs_n[None, :], acc,
++             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
++
++
++@triton.jit
++def _down_fused_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, cnt_ptr, act_ptr, inj_ptr, M, N, K, stride_x, stride_w,
++                       K_PER: tl.constexpr, SPLIT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                       BLOCK_K: tl.constexpr, GS: tl.constexpr, HAS_SCALE: tl.constexpr,
++                       R: tl.constexpr, HC: tl.constexpr, WANT_INJ: tl.constexpr):
++    """Small-M down projection; the last split-K CTA of each N tile reduces and applies silu / inject."""
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    k0 = pid_k * K_PER
++    NG = K // GS
++    for kk in tl.static_range(0, K_PER, BLOCK_K):
++        offs_k = k0 + kk + tl.arange(0, BLOCK_K)
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :],
++                    mask=offs_m[:, None] < M, other=0.0)
++        w = tl.load(w_ptr + offs_n[:, None] * stride_w + offs_k[None, :],
++                    mask=offs_n[:, None] < N, other=0)
++        part = tl.dot(x, tl.trans(w.to(x.dtype)))
++        if HAS_SCALE:
++            s = tl.load(s_ptr + offs_n * NG + (k0 + kk) // GS, mask=offs_n < N, other=0.0)
++            part = part * s[None, :]
++        acc += part
++    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++    tl.store(ws_ptr + (pid_k * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], acc, mask=mask)
++    old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++    if old == SPLIT - 1:
++        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++        for sk in tl.static_range(SPLIT):
++            acc += tl.load(ws_ptr + (sk * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], mask=mask,
++                           other=0.0, cache_modifier=".cg")
++        acc = acc.to(tl.bfloat16).to(tl.float32)
++        a = acc / HC
++        a = a * tl.sigmoid(a)
++        tl.store(act_ptr + offs_m[:, None] * R + offs_n[None, :], a.to(tl.bfloat16),
++                 mask=(offs_m[:, None] < M) & (offs_n[None, :] < R))
++        if WANT_INJ:
++            tl.store(inj_ptr + offs_m[:, None] * HC + (offs_n[None, :] - R), acc.to(tl.bfloat16),
++                     mask=(offs_m[:, None] < M) & (offs_n[None, :] >= R) & (offs_n[None, :] < R + HC))
++        tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++
++
++@triton.jit
++def _down_reduce_kernel(ws_ptr, act_ptr, inj_ptr, N, M_PAD,
++                        SPLIT: tl.constexpr, R: tl.constexpr, HC: tl.constexpr,
++                        BLOCK_C: tl.constexpr, WANT_INJ: tl.constexpr):
++    m = tl.program_id(0)
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < N
++    acc = tl.zeros([BLOCK_C], dtype=tl.float32)
++    for s in tl.static_range(SPLIT):
++        acc += tl.load(ws_ptr + s * M_PAD * N + m * N + offs, mask=mask, other=0.0)
++    # match the reference: the linear output is rounded to bf16 before silu
++    acc = acc.to(tl.bfloat16).to(tl.float32)
++    a = acc / HC
++    a = a * tl.sigmoid(a)
++    tl.store(act_ptr + m * R + offs, a.to(tl.bfloat16), mask=offs < R)
++    if WANT_INJ:
++        tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
++
++
++@triton.jit
++def _up_mix_kernel(a_ptr, w_ptr, scale_ptr, x_ptr, out_ptr, M, stride_x, stride_out,
++                   H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr, BLOCK_M: tl.constexpr,
++                   BLOCK_D: tl.constexpr, HAS_SCALE: tl.constexpr):
++    pid_d = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
++    offs_r = tl.arange(0, R)
++    a = tl.load(a_ptr + offs_m[:, None] * R + offs_r[None, :], mask=offs_m[:, None] < M, other=0.0)
++    out = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++    for s in tl.static_range(HC):
++        rows = s * H + offs_d
++        w = tl.load(w_ptr + rows[:, None] * R + offs_r[None, :])
++        g = tl.dot(a, tl.trans(w.to(a.dtype)))
++        if HAS_SCALE:
++            g *= tl.load(scale_ptr + rows)[None, :]
++        g = g.to(tl.bfloat16).to(tl.float32)
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + rows[None, :], mask=offs_m[:, None] < M,
++                    other=0.0).to(tl.float32)
++        out += tl.sigmoid(g) * x
++    out /= HC
++    tl.store(out_ptr + offs_m[:, None] * stride_out + offs_d[None, :], out.to(tl.bfloat16),
++             mask=offs_m[:, None] < M)
++
++
++import os as _os
++
++FUSED_SMALL = _os.environ.get("HQ_HC_SEMA", "1") == "1"
++# M <= 16 configs: down (split, BLOCK_N, BLOCK_K, warps), up (BLOCK_D, warps)
++DOWN_SMALL = [32, 32, 128, 4]
++UP_SMALL = [8, 1]
++_COUNTERS: dict = {}
++
++
++def _counter(w, n):
++    key = (w.data_ptr(), w.device.index)
++    c = _COUNTERS.get(key)
++    if c is None or c.numel() < n:
++        c = torch.zeros(max(n, 64), dtype=torch.int32, device=w.device)
++        _COUNTERS[key] = c
++    return c
++
++
++def down_silu(xn, wd, sd, R, HC, want_inj=True):
++    M, K = xn.shape
++    N = wd.shape[0]
++    if M <= 16 and FUSED_SMALL:
++        split, bn, bk, nw = DOWN_SMALL
++        nt = triton.cdiv(N, bn)
++        ws = torch.empty(split * 16 * N, dtype=torch.float32, device=xn.device)
++        act = torch.empty(M, R, dtype=torch.bfloat16, device=xn.device)
++        inj = torch.empty(M, HC, dtype=torch.bfloat16, device=xn.device)
++        _down_fused_kernel[(nt, split)](
++            xn, wd, sd if sd is not None else wd, ws, _counter(wd, nt), act, inj, M, N, K, xn.stride(0),
++            wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
++            HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
++        return act, inj
++    if M <= 64:
++        BLOCK_M = max(16, triton.next_power_of_2(M))
++        split, bn, bk = 16, 32, 64
++    else:
++        BLOCK_M = 64
++        split, bn, bk = 4, 64, 64
++    m_tiles = triton.cdiv(M, BLOCK_M)
++    M_PAD = m_tiles * BLOCK_M
++    ws = torch.empty(split * M_PAD * N, dtype=torch.float32, device=xn.device)
++    _down_partial_kernel[(triton.cdiv(N, bn), split, m_tiles)](
++        xn, wd, sd if sd is not None else wd, ws, M, N, K, M_PAD, xn.stride(0), wd.stride(0),
++        K_PER=K // split, BLOCK_M=BLOCK_M, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS, HAS_SCALE=sd is not None,
++        num_warps=4)
++    act = torch.empty(M, R, dtype=torch.bfloat16, device=xn.device)
++    inj = torch.empty(M, HC, dtype=torch.bfloat16, device=xn.device)
++    _down_reduce_kernel[(M,)](ws, act, inj, N, M_PAD, SPLIT=split, R=R, HC=HC,
++                              BLOCK_C=triton.next_power_of_2(N), WANT_INJ=want_inj, num_warps=4)
++    return act, inj
++
++
++def up_gate_mix(act, wu, su, xn, HC):
++    M, R = act.shape
++    H = wu.shape[0] // HC
++    bd = 16 if 16 < M <= 64 else 32
++    nw = 4
++    if M <= 16:
++        bd, nw = UP_SMALL
++    BLOCK_M = max(16, min(64, triton.next_power_of_2(M)))
++    out = torch.empty(M, H, dtype=torch.bfloat16, device=act.device)
++    _up_mix_kernel[(H // bd, triton.cdiv(M, BLOCK_M))](
++        act, wu, su if su is not None else wu, xn, out, M, xn.stride(0), out.stride(0),
++        H=H, R=R, HC=HC, BLOCK_M=BLOCK_M, BLOCK_D=bd, HAS_SCALE=su is not None, num_warps=nw)
++    return out
++
++
++def quantize_down(w: torch.Tensor):
++    n, k = w.shape
++    g = w.float().view(n, k // DOWN_GS, DOWN_GS)
++    s = g.abs().amax(-1).clamp(min=1e-12) / 127.0
++    q = torch.round(g / s[..., None]).clamp(-127, 127).to(torch.int8).view(n, k)
++    return q.contiguous(), s.contiguous()
++
++
++def quantize_rows(w: torch.Tensor):
++    s = w.float().abs().amax(1).clamp(min=1e-12) / 127.0
++    q = torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8)
++    return q.contiguous(), s.contiguous()
++
++
++# --- custom ops (bf16 and int8 variants) -------------------------------------------------------
++
++def _down_impl(xn: torch.Tensor, wd: torch.Tensor, R: int, HC: int) -> tuple[torch.Tensor, torch.Tensor]:
++    return down_silu(xn, wd, None, R, HC)
++
++
++def _down_q_impl(xn: torch.Tensor, wd: torch.Tensor, sd: torch.Tensor, R: int,
++                 HC: int) -> tuple[torch.Tensor, torch.Tensor]:
++    return down_silu(xn, wd, sd, R, HC)
++
++
++def _down_fake(xn: torch.Tensor, wd: torch.Tensor, R: int, HC: int) -> tuple[torch.Tensor, torch.Tensor]:
++    M = xn.shape[0]
++    return xn.new_empty(M, R), xn.new_empty(M, HC)
++
++
++def _down_q_fake(xn: torch.Tensor, wd: torch.Tensor, sd: torch.Tensor, R: int,
++                 HC: int) -> tuple[torch.Tensor, torch.Tensor]:
++    M = xn.shape[0]
++    return xn.new_empty(M, R), xn.new_empty(M, HC)
++
++
++def _up_impl(act: torch.Tensor, wu: torch.Tensor, xn: torch.Tensor, HC: int) -> torch.Tensor:
++    return up_gate_mix(act, wu, None, xn, HC)
++
++
++def _up_q_impl(act: torch.Tensor, wu: torch.Tensor, su: torch.Tensor, xn: torch.Tensor,
++               HC: int) -> torch.Tensor:
++    return up_gate_mix(act, wu, su, xn, HC)
++
++
++def _up_fake(act: torch.Tensor, wu: torch.Tensor, xn: torch.Tensor, HC: int) -> torch.Tensor:
++    return act.new_empty(act.shape[0], wu.shape[0] // HC)
++
++
++def _up_q_fake(act: torch.Tensor, wu: torch.Tensor, su: torch.Tensor, xn: torch.Tensor,
++               HC: int) -> torch.Tensor:
++    return act.new_empty(act.shape[0], wu.shape[0] // HC)
++
++
++direct_register_custom_op("hq_hc_down_silu", _down_impl, mutates_args=[], fake_impl=_down_fake)
++direct_register_custom_op("hq_hc_down_silu_q", _down_q_impl, mutates_args=[], fake_impl=_down_q_fake)
++direct_register_custom_op("hq_hc_up_gate_mix", _up_impl, mutates_args=[], fake_impl=_up_fake)
++direct_register_custom_op("hq_hc_up_gate_mix_q", _up_q_impl, mutates_args=[], fake_impl=_up_q_fake)
++
++
++if __name__ == "__main__":
++    torch.manual_seed(0)
++    H, HC, R = 2048, 4, 256
++    N = R + HC + 12
++    dev = "cuda"
++    wd = (torch.randn(N, HC * H, device=dev) * 0.02).bfloat16()
++    wu = (torch.randn(HC * H, R, device=dev) * 0.05).bfloat16()
++    wdq, sd = quantize_down(wd)
++    wuq, su = quantize_rows(wu)
++
++    def ref(xn):
++        y = torch.nn.functional.linear(xn, wd)
++        lr = y[:, :R].float() / HC
++        act = (lr * torch.sigmoid(lr)).bfloat16()
++        g = torch.nn.functional.linear(act, wu).float()
++        return act, (torch.sigmoid(g) * xn.float()).view(-1, HC, H).mean(1).bfloat16()
++
++    for M in (1, 7, 48, 200, 1024):
++        xn = torch.randn(M, HC * H, device=dev).bfloat16()
++        ra, ro = ref(xn)
++        for q in (False, True):
++            a, _ = down_silu(xn, wdq if q else wd, sd if q else None, R, HC)
++            o = up_gate_mix(a, wuq if q else wu, su if q else None, xn, HC)
++            err = ((o.float() - ro.float()).norm() / ro.float().norm()).item()
++            print(f"M={M} {'int8' if q else 'bf16'} err {err:.4f}")

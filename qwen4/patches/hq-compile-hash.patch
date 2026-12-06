@@ -1,0 +1,28 @@
+Every HQ_* environment variable (except the HQ_PHASE* timers and HQ_KV_GROUP_LOG) joins the torch.compile cache key.
+The knobs pick kernels and weight layouts inside the traced model, so a cache compiled under one setting must not
+be loaded under another; before this, switching HQ_HC_INT8 or HQ_GDN_REPLAY needed VLLM_DISABLE_COMPILE_CACHE=1.
+
+Kind: fix
+What: HQ_* knobs in the torch.compile cache key
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 7986a48b5 (hq-compile-hash); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/envs.py b/envs.py
+index aa087c932..b4c02dc40 100644
+--- a/envs.py
++++ b/envs.py
+@@ -2704,6 +2704,11 @@
+ 
+         factors[factor] = normalize_value(raw)
+ 
++    # HyperQwen: the HQ_* knobs choose kernels and weight layouts inside the traced model (hq-compile-hash).
++    for k, v in sorted(os.environ.items()):
++        if k.startswith("HQ_") and not k.startswith(("HQ_PHASE", "HQ_KV_GROUP_LOG")):
++            factors[k] = v
++
+     ray_noset_env_vars = [
+         # Refer to
+         # https://github.com/ray-project/ray/blob/c584b1ea97b00793d1def71eaf81537d70efba42/python/ray/_private/accelerators/nvidia_gpu.py#L11

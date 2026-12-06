@@ -1,0 +1,212 @@
+HQ_W4=<regex>: the int8 dense layers it matches are served as int4 (symmetric, one bf16 scale per 32 input columns)
+by vLLM's Marlin W4A16 kernel, and their int8 weight is freed. The int4 weights come from HQ_W4_SIDECAR, written by
+qwen4/scripts/gptq_w4.py (GPTQ from the bf16 release over Hessians that HQ_HCOLLECT collects in hq_w8a16), or from
+round-to-nearest of the int8 weight if the sidecar lacks a layer.
+
+On the 3090, Marlin W4A16 at group 32 is faster than the Triton int8 GEMV at every batch size the GDN projections
+see (in_proj 12288x2048: 22.5 vs 32.8 us at 1-8 tokens, 49 vs 65 us at 48, 824 vs 902 us at 1024; out_proj
+2048x4096: 9.9 vs 13.5 us), and the two projections take 0.6 GB less. Round-to-nearest int4 costs +0.010 (in_proj)
+and +0.017 (out_proj) NLL on the mixed eval set; GPTQ brings both together to +0.0095.
+
+Kind: feature
+What: int4 GPTQ GDN projections on Marlin W4A16 (`HQ_W4`, `HQ_W4_SIDECAR`), Hessian collector (`HQ_HCOLLECT`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from bf8a6617b (w4-gdn); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w4_marlin.py b/model_executor/layers/quantization/hq_w4_marlin.py
+new file mode 100644
+index 000000000..07d3d7569
+--- /dev/null
++++ b/model_executor/layers/quantization/hq_w4_marlin.py
+@@ -0,0 +1,106 @@
++"""HQ_W4=<regex>: int8 weight-only dense layers whose prefix matches are served as int4 with one bf16 scale per 32
++input columns (symmetric, -7..7, stored uint4b8) by vLLM's Marlin W4A16 kernel; their int8 weight is freed.
++
++The int4 weights come from HQ_W4_SIDECAR (a safetensors file with <prefix>.q int8 [N, K] and <prefix>.s bf16
++[N, K/32], written by qwen4/scripts/gptq_w4.py: GPTQ with act-order and static MSE-clipped scales, from the bf16
++checkpoint) when it has the layer, else from round-to-nearest of the int8 weight (MSE-optimal clip per group).
++
++On the 3090, Marlin W4A16 at group 32 beats the Triton int8 GEMV at every batch size the GDN projections see
++(in_proj 12288x2048: 22.5 vs 32.8 us at M = 1..3, 49 vs 65 us at M = 48; out_proj 2048x4096: 9.9 vs 13.5 us)."""
++import os
++
++import torch
++
++from vllm import _custom_ops as ops
++from vllm.logger import init_logger
++from vllm.model_executor.layers.quantization.utils.marlin_utils import (
++    apply_gptq_marlin_linear,
++    get_marlin_workspace,
++    marlin_make_empty,
++    marlin_permute_scales,
++)
++from vllm.scalar_type import scalar_types
++
++logger = init_logger(__name__)
++
++GS = 32
++WTYPE = scalar_types.uint4b8
++_SIDECAR = None
++
++
++def _sidecar():
++    global _SIDECAR
++    if _SIDECAR is None:
++        path = os.environ.get("HQ_W4_SIDECAR")
++        if path:
++            from safetensors import safe_open
++
++            _SIDECAR = safe_open(path, "pt", device="cpu")
++        else:
++            _SIDECAR = False
++    return _SIDECAR
++
++
++def rtn(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """fp32 [N, K] -> (int8 q in -7..7 [N, K], fp32 scales [N, K/GS], bf16-representable)."""
++    N, K = w.shape
++    g = w.view(N, K // GS, GS)
++    amax = g.abs().amax(-1).clamp(min=1e-8)
++    best_s, best_e = None, None
++    for c in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75):
++        sc = (amax * c / 7.0).to(torch.bfloat16).float()  # searched with the scale as stored
++        e = ((torch.round(g / sc[..., None]).clamp(-7, 7) * sc[..., None] - g) ** 2).sum(-1)
++        if best_e is None:
++            best_e, best_s = e, sc
++        else:
++            m = e < best_e
++            best_e = torch.where(m, e, best_e)
++            best_s = torch.where(m, sc, best_s)
++    return torch.round(g / best_s[..., None]).clamp(-7, 7).to(torch.int8).view(N, K), best_s
++
++
++def pack(q: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """int8 q in -7..7 [N, K], scales [N, K/GS] -> Marlin uint4b8 weight and bf16 scales."""
++    N, K = q.shape
++    qt = (q.to(torch.int32) + 8).t().contiguous()  # [K, N]
++    qw = torch.zeros(K // 8, N, dtype=torch.int32, device=q.device)
++    for i in range(8):
++        qw |= qt[i::8] << (4 * i)  # GPTQ packing: 8 consecutive k per int32, low nibble first
++    mq = ops.gptq_marlin_repack(qw, size_k=K, size_n=N, num_bits=4)
++    ms = marlin_permute_scales(s.to(torch.bfloat16).t().contiguous(), size_k=K, size_n=N, group_size=GS)
++    return mq, ms
++
++
++def setup(layer: torch.nn.Module, q8: torch.Tensor, s8: torch.Tensor) -> str:
++    """Build the Marlin int4 weight of an int8 layer (q8 [N, K] int8, s8 [N, K / G8]); returns its source."""
++    N, K = q8.shape
++    assert K % 128 == 0 and N % 64 == 0, (N, K)
++    w8 = (q8.float().view(N, s8.shape[1], -1) * s8.float()[..., None]).view(N, K)
++    prefix = getattr(layer, "prefix", "")
++    sc = _sidecar()
++    src = "rtn"
++    if sc and prefix + ".q" in sc.keys():
++        q = sc.get_tensor(prefix + ".q").to(q8.device)
++        s = sc.get_tensor(prefix + ".s").to(q8.device).float()
++        wq = (q.float().view(N, K // GS, GS) * s[..., None]).view(N, K)
++        cos = torch.nn.functional.cosine_similarity(wq.flatten(), w8.flatten(), dim=0).item()
++        if q.shape == (N, K) and cos > 0.98:
++            src = f"gptq (cos {cos:.4f})"
++        else:
++            q = None
++    else:
++        q = None
++    if q is None:
++        if sc:
++            logger.warning("HQ_W4: %s is not in HQ_W4_SIDECAR (or does not match); using round-to-nearest int4", prefix)
++        q, s = rtn(w8)
++    layer._hq_w4q, layer._hq_w4s = pack(q, s)
++    layer._hq_w4zp = marlin_make_empty(q8.device)
++    layer._hq_w4nk = (N, K)
++    return src
++
++
++def apply(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
++    N, K = layer._hq_w4nk
++    return apply_gptq_marlin_linear(x, layer._hq_w4q, layer._hq_w4s, layer._hq_w4zp, get_marlin_workspace(x.device),
++                                    WTYPE, N, K)
+diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
+index 9c8a2eb2c..aa08e609e 100644
+--- a/model_executor/layers/quantization/hq_w8a16_op.py
++++ b/model_executor/layers/quantization/hq_w8a16_op.py
+@@ -132,9 +132,37 @@
+     return bn, split, 4, 3
+ 
+ 
++# HQ_HCOLLECT=<dir> (with --enforce-eager): accumulate X^T X of the inputs of the layers modelopt registers in _NAMES
++# (prefix matching HQ_HCOLLECT_RE) over prefill calls; creating <dir>/save writes <dir>/<prefix>.pt. Input to
++# qwen4/scripts/gptq_w4.py (w4-gdn).
++_HC_DIR = os.environ.get("HQ_HCOLLECT")
++_NAMES: dict = {}
++_HACC: dict = {}
++
++
++def _hcollect(x: torch.Tensor, wq: torch.Tensor) -> None:
++    name = _NAMES.get(wq.data_ptr())
++    if name is None or x.shape[0] < 64:
++        return
++    xf = x.float()
++    h = (xf.t() @ xf).cpu()
++    if name in _HACC:
++        _HACC[name][0].add_(h)
++        _HACC[name][1] += x.shape[0]
++    else:
++        _HACC[name] = [h, x.shape[0]]
++    if os.path.exists(os.path.join(_HC_DIR, "save")):
++        os.remove(os.path.join(_HC_DIR, "save"))
++        for k, (hh, n) in _HACC.items():
++            torch.save({"H": hh, "n": n}, os.path.join(_HC_DIR, k + ".pt"))
++        open(os.path.join(_HC_DIR, "saved"), "w").write(str(len(_HACC)))
++
++
+ def _impl(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+     if x.stride(1) != 1:
+         x = x.contiguous()
++    if _HC_DIR:
++        _hcollect(x, wq)
+     M, K = x.shape
+     N = wq.shape[0]
+     G = K // scale.shape[1]
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index cbb166c6d..9bf659ac4 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3385,6 +3385,23 @@
+             layer._hq_wq = w8.view(torch.int8)
+             layer._hq_ws = layer.weight_scale.data.contiguous()
+             layer._hq_w8 = True
++            hq_env, hq_re = __import__("os").environ, __import__("re")
++            prefix = getattr(layer, "prefix", "")
++            if hq_w8a16_op._HC_DIR and hq_re.search(hq_env.get("HQ_HCOLLECT_RE", "linear_attn"), prefix):
++                # HyperQwen: collect this layer's input Hessian for GPTQ (w4-gdn)
++                hq_w8a16_op._NAMES[layer._hq_wq.data_ptr()] = prefix
++            w4re = hq_env.get("HQ_W4")
++            if w4re and hq_re.search(w4re, prefix):
++                # HyperQwen: int4 group-32 weights served by Marlin W4A16; the int8 weight is freed (w4-gdn)
++                from . import hq_w4_marlin
++
++                src = hq_w4_marlin.setup(layer, layer._hq_wq, layer._hq_ws)
++                logger.info_once("HQ_W4: Marlin int4 (group 32) for layers matching %r", w4re)
++                logger.debug("HQ_W4 %s: %s", prefix, src)
++                layer._hq_w4 = True
++                layer._hq_w8 = False
++                del layer._hq_wq, layer._hq_ws
++                layer.weight.data = layer.weight.data.new_empty(0)
+             return
+         if (
+             self.spec.weight == kInt8Static
+@@ -3450,6 +3467,11 @@
+         )
+ 
+     def apply(self, layer, x, bias=None):
++        if getattr(layer, "_hq_w4", False):
++            from . import hq_w4_marlin
++
++            y = hq_w4_marlin.apply(layer, x)
++            return y if bias is None else y + bias
+         if getattr(layer, "_hq_w8", False):
+             shp = x.shape
+             y = torch.ops.vllm.hq_w8a16(x.reshape(-1, shp[-1]), layer._hq_wq, layer._hq_ws)

@@ -166,6 +166,11 @@ has an open speculation fault at any k
 and TP=4; TP=3 and PP=3 are invalid for this model's head count, which is a
 property of the checkpoint rather than a missing feature.
 
+**Qwen4-35B-A3B on one 3090** has its own track in [qwen4/](qwen4/README.md), on a
+newer vLLM than this pin: 1976 tok/s at 48 concurrent streams and about 205 tok/s
+single-stream prose with MTP, from int8 dense and NVFP4 expert weights and SM86
+kernels for the MoE, hyper-connections and small GEMVs.
+
 **What we want next.** Smaller Qwen checkpoints so 16 GB and 12 GB cards get the
 same treatment rather than a shrug; a larger one for 48 GB; the EXL3 route in
 [#103](https://github.com/syv-ai/HyperQwen/issues/103) as a second quantization

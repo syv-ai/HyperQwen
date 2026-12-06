@@ -1,0 +1,128 @@
+vLLM's fused QSA prepare does the indexer's Q norm/RoPE, raw key store, group compression, compressed key norm/RoPE,
+the main attention's QK norm/RoPE/gate and the K/V cache write in one launch. It was off below sm_89 with an FP8 cache,
+because it stores e4m3 through a Triton fp8e4nv pointer that sm_86 cannot lower, so each QSA layer ran ~16 separate
+kernels (~28 us at one token). On sm_86 the cache now goes in as its uint8 storage and the writer encodes e4m3 bytes
+in software: round to nearest even, saturating at +-448, which matches vLLM's CUDA cache writer on every finite bf16
+value at the scales tried. Q comes back viewed as FP8, as the attention wrapper expects.
+
+Single stream on a 3090 (conc recipe, no speculation): 179-182 -> 184-190 tok/s. Quality: mixed-set NLL 1.5643 vs
+1.5623 (prefill), 1.5619 vs 1.5615 with every token stepped through decode; arithmetic QA 65/65.
+
+Kind: feature
+What: fused QSA prepare on sm_86 with an FP8 KV cache, software e4m3 encode (`HQ_QSA_FUSED_PREPARE`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from e3b665872 (qsa-prepare-sm86); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_prepare.py b/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+index 6f32fd702..66f4e9a16 100644
+--- a/models/qwen4_exp/nvidia/ops/qsa_prepare.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+@@ -5,7 +5,7 @@
+ import torch
+ 
+ from vllm.platforms import current_platform
+-from vllm.triton_utils import tl, triton
++from vllm.triton_utils import tl, tldevice as libdevice, triton
+ 
+ from .qsa_nvfp4 import _store_qat_row
+ 
+@@ -85,6 +85,19 @@
+     return tl.reshape(result, (TILE_T, TILE_H, D))
+ 
+ 
++@triton.jit
++def _e4m3_bits(x):
++    """fp32 -> e4m3fn byte, round to nearest even, saturating at +-448: what vLLM's CUDA cache writer stores
++    (cvt satfinite), for an FP8 destination held as raw bytes below sm_89, where Triton has no fp8e4nv type."""
++    sign = (x.to(tl.int32, bitcast=True) >> 24) & 0x80
++    a = tl.minimum(tl.abs(x), 448.0)
++    ab = a.to(tl.int32, bitcast=True)
++    r = ab + 0x7FFFF + ((ab >> 20) & 1)
++    nrm = (((r >> 23) - 120) << 3) | ((r >> 20) & 7)
++    sub = libdevice.rint(a * 512.0).to(tl.int32)  # below 2^-6: multiples of 2^-9
++    return (tl.where(a < 0.015625, sub, nrm) | sign).to(tl.uint8)
++
++
+ @triton.jit
+ def _to_dst_dtype(x, dst, scale):
+     """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+@@ -92,6 +105,8 @@
+     x = x.to(tl.bfloat16)
+     if out_ty == tl.float8e4nv:
+         x = x.to(tl.float32) / scale
++    elif out_ty == tl.uint8:
++        return _e4m3_bits(x.to(tl.float32) / scale)
+     return x.to(out_ty)
+ 
+ 
+@@ -578,7 +593,7 @@
+     main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
+     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
+     if num_tokens == 0:
+-        return main_q_out, main_gate_out
++        return _hq_fp8_view(main_q_out), main_gate_out
+     num_q_heads, head_dim = q_out.shape[1:]
+     assert cos_sin_cache.shape[-1] * 2 == head_dim
+     assert q.shape == (num_tokens, num_q_heads * head_dim)
+@@ -685,7 +700,12 @@
+         launch_pdl=use_pdl,
+         num_warps=1,
+     )
+-    return main_q_out, main_gate_out
++    return _hq_fp8_view(main_q_out), main_gate_out
++
++
++def _hq_fp8_view(q: torch.Tensor) -> torch.Tensor:
++    # Below sm_89 the FP8 cache comes in as its uint8 storage and Q is written as e4m3 bytes; callers expect FP8 Q
++    return q.view(torch.float8_e4m3fn) if q.dtype == torch.uint8 else q
+ 
+ 
+ __all__ = ["qsa_prepare"]
+diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
+index 2e4a70c48..3e26392a7 100644
+--- a/models/qwen4_exp/nvidia/qsa.py
++++ b/models/qwen4_exp/nvidia/qsa.py
+@@ -4,6 +4,8 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, replace
+ from typing import ClassVar, cast
+@@ -911,6 +913,9 @@
+             and (
+                 self.kv_cache_torch_dtype != torch.uint8
+                 or current_platform.has_device_capability(89)
++                # sm_86: the fused writer encodes e4m3 bytes in software (qsa-prepare-sm86)
++                or (current_platform.is_device_capability(86)
++                    and os.environ.get("HQ_QSA_FUSED_PREPARE", "1") == "1")
+             )
+         )
+         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
+diff --git a/models/qwen4_exp/nvidia/qsa_indexer.py b/models/qwen4_exp/nvidia/qsa_indexer.py
+index 8c40e994a..2973edb4f 100644
+--- a/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -14,6 +14,7 @@
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
++from vllm.platforms import current_platform
+ 
+ from ..common.qsa_indexer import (
+     QSACompressedKeyCache,
+@@ -293,7 +294,8 @@
+                 dtype=self.indexer_dtype,
+             )
+             main_kv_cache = main_kv_cache.transpose(1, 2)
+-            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
++            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3") and current_platform.has_device_capability(89):
++                # below sm_89 the uint8 storage goes in as is; qsa_prepare writes e4m3 bytes (qsa-prepare-sm86)
+                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+             main_outputs = qsa_prepare(
+                 projected_q,

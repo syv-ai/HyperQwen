@@ -1,0 +1,222 @@
+# Qwen4-35B-A3B on one 24 GB SM86 card (RTX 3090)
+
+A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `docker/requirements.txt`, so this
+directory carries its own base, patch series, converter, launcher and benchmarks. Nothing here touches `patches/`.
+
+## Results
+
+Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05/06:
+
+| workload | result |
+|---|---|
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2750-2770 tok/s** sustained (64: 2580, 48: 2145) |
+| single stream, no speculation (`MODE=conc`) | 184-190 tok/s |
+| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-222 tok/s, math 301-305, code 309-320 (AL 1.69 / 2.57 / 2.52), TTFT ~80 ms |
+| quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
+
+Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
+prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
+eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and Wikipedia in English, German,
+Danish and French; run-to-run noise on it is about 0.003.
+
+For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
+on a 3090.
+
+Field report, RTX 4090 (SM89, 450 W) at `ea0b869`, where only `moe-fp4-decode` of the custom kernels is active:
+48 streams 2651-2659 tok/s, single stream 173, MTP prose 204-213 / math 291-298 / code 297-303 (AL 1.66-1.75 /
+2.53-2.57 / 2.50-2.55), QA 65/65 (PR #499 review). An independent full-context NLL on the default docs at 8192
+context (TP2 A4000, bf16 state) was 1.639-1.643.
+
+## Stack
+
+1. vLLM nightly wheel `0.35.0rc1.dev241+g3a3294feb` (vLLM main `3a3294feb`, torch 2.14.0+cu130), transformers 5.25.1.
+2. `base/pr71659-vllm.diff`: the `vllm/` part of vLLM PR #71659 (Qwen4 support), `git diff 3a3294feb..90d317c06`.
+   It is vendored, so a force-push to the PR cannot change what this applies.
+3. `patches/series`: this track's topics, in apply order. Each file starts with its provenance headers (`Kind:`,
+   `What:`, `Upstream:`, `Cut-against:`, `Retires-when:`) like the main series.
+
+`install.sh` creates a venv with (1) and runs `apply.sh`, which applies (2) and (3) with `--fuzz 0`, staged, like
+`patches/apply.sh`:
+
+    VENV=/opt/venv-qwen4 bash qwen4/install.sh
+
+The topics are commits (`[qwen4] <topic>`) on a vLLM checkout of `90d317c06`. Regenerate a file with
+`bash scripts/export-patch.sh <checkout> <commit> qwen4/patches/<topic>.patch`. The prose above the hunks is kept on
+re-export and may be edited; the hunks may not.
+
+| patch | what | knob (default) |
+|---|---|---|
+| wheel-no-enable-pdl | the wheel's compiled GDN MTP op predates the PR's `enable_pdl` argument | - |
+| embed-quant-host | NVFP4 token embedding, optionally in pinned host memory | `HQ_EMBED_HOST` (0) |
+| mtp-share-target-heads | MTP shares the target's embedding and LM head | - |
+| w8a16-triton | Triton int8 weight-only GEMV/GEMM for the dense layers | `HQ_W8_TRITON` (1) |
+| mtp-draft-vocab | vocab-pruned int8 MTP draft head (`data/mtp_vocab64k.pt`) | `HQ_MTP_VOCAB` (unset) |
+| small-linear | one-launch split-K GEMV for small bf16 linears (router, ba, gates) | `HQ_SMALL_LINEAR` (1) |
+| gemma-norms | one-kernel Gemma RMSNorm, copy-free gated GDN norm | `HQ_NORMS` (1) |
+| hc-sm86 | fused hyper-connection down/up kernels, int8 HC weights | `HQ_HC_FUSED` (1), `HQ_HC_INT8` (0) |
+| moe-align-small | one-CTA MoE align for <= 32 routed rows | `HQ_MOE_ALIGN` (1) |
+| moe-fp4-decode | two-kernel NVFP4 MoE for one decode token on Marlin-packed experts | `HQ_MOE_FP4` (1), `HQ_MOE_FP4_MAXR` (8) |
+| gdn-spec-replay | GDN spec decode with one state block plus a raw-input ring per request | `HQ_GDN_REPLAY` (0) |
+| gdn-state-index-batch | one foreach copy for the GDN builders' state indices | `HQ_UBT_BATCH` (1) |
+| kv-grouping | paired GDN KV groups, packed attention block size | `HQ_GDN_GROUP`, `HQ_ATTN_BLOCK` (off) |
+| sampler-topk | chunked top-k/top-p sampler when every top_k <= 64 | `HQ_SAMPLER` (1) |
+| lm-head-screen | 4-bit screen + exact rescore LM head when every request samples top_k <= 64 or greedily, <= 16 tokens | `HQ_LM_SCREEN` (0; serve.sh: 1) |
+| phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
+| prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
+| hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |
+| w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT` |
+| hc-large-m | HC down/up launch configs above 64 tokens (the down took 70-105 us per call at M = 65..128, now 21) | - |
+| gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
+| mtp-draft-screen | the pruned draft head's argmax through the LM-head screen (4-bit bound + exact int8 rescore of the survivors) | `HQ_MTP_SCREEN` (1) |
+| qsa-prepare-sm86 | vLLM's one-launch QSA prepare (norms, RoPE, compression, cache write) on sm_86, with a software e4m3 encode | `HQ_QSA_FUSED_PREPARE` (1) |
+| hc-mid-m | pipelined HC down (last-CTA reduce) and up kernels for 17-128 tokens: ~10 us less per HC site at 96 | `HQ_HC_MID` (1) |
+| gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
+| sampler-raw | the fast top-k sampler reads the raw bf16 logits and applies the temperature to the selected top-k only (no fp32 copy, no temperature pass); exact | `HQ_SAMPLER_RAW` (1) |
+| screen-launch | LM-screen launch configs re-swept L2-cold: one-token screen 302 vs 381 us (248k head), 86 vs 100 us (64k draft head); 3-row screen 355 vs 428 us | none |
+
+The kernels were tuned on SM86, and most gate on it (`get_device_capability() == (8, 6)`), so other GPUs keep
+vLLM's paths. The exception is `moe-fp4-decode` (`HQ_MOE_FP4`): it checks dtype, layout and row count, not the
+GPU, and also runs on SM89 (RTX 4090: QA 65/65 with it on). `HQ_MOE_FP4=0` turns it off. The knobs
+are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
+torch.compile cache key, so changing one recompiles instead of loading a graph traced under another setting.
+
+## Checkpoint
+
+From [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (NVFP4 routed experts, bf16
+everything else, about 40 GB with the 19 GB PLE n-gram table):
+
+    python qwen4/scripts/convert_q4.py SRC /models/q4-sm86-v2  --mtp drop  --lm-head int8 --embed nvfp4 --dense int8
+    python qwen4/scripts/convert_q4.py SRC /models/q4-sm86-v2m --mtp quant --lm-head int8 --embed nvfp4 --dense int8
+
+Dense linears and the LM head become int8 weight-only (ModelOpt `INT8_PB_WO`, group 128), the embedding NVFP4, and
+the routed experts stay NVFP4. `-v2m` keeps the MTP layer, quantized the same way. The PLE n-gram table is written
+once to `_shared/` next to the outputs and hard-linked into each. NVFP4 for the dense layers was rejected
+(NLL 2.10 to 2.39), and so was int4 (1.67 to 1.94-2.03 on prose).
+
+The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
+
+    HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &
+    python qwen4/scripts/w4_calibrate.py /tmp/hess CORPUS_DIR       # *.txt; we used ~170k tokens of the same mix as the eval set, different texts
+    python qwen4/scripts/gptq_w4.py /tmp/hess SRC /models/q4-sm86-v2/w4_gptq.safetensors
+    ln /models/q4-sm86-v2/w4_gptq.safetensors /models/q4-sm86-v2m/   # same layer names in the MTP checkpoint
+
+The sidecar is 1 GB (int8 holding -7..7, plus scales). GPTQ uses act-order and static per-32 scales chosen by an
+MSE-optimal clip, from the bf16 weights; it cuts the activation-weighted output error of round-to-nearest 2-4x on
+in_proj and 4-10x on out_proj, whose inputs have strong outlier channels.
+
+## Serving
+
+    MODE=conc MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh     # throughput: 96 seqs x 2k, KV 2.6 GB (121k tokens)
+    MODE=mtp  MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh     # single stream: MTP K=2, pruned draft head
+
+What the recipe sets, and why:
+
+- conc: `HQ_GDN_STATE_INT8=1`. A sequence's 30 GDN states are 31 MB in bf16, most of its cache, and decode reads
+  and writes all of them every token. int8 with a scale per 64 values halves both; quality is unchanged on the mixed
+  set even with every token stepped through the decode kernel. MTP mode keeps bf16 (speculative decoding).
+- `VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2`, and `HQ_ATTN_BLOCK=112` with the int8 state (192 with bf16). Default
+  grouping padded every attention, indexer and PLE group to an 11 MB block per request: 27 sequences fit instead of
+  64. All groups share one page size, so the attention block is sized to the GDN pair's page: with the int8 state
+  and 192-token blocks the GDN pages were padded back to the bf16 size, and 2.4 GB still held only ~60 sequences.
+- `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
+  to a full KV cache.
+- `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
+- `HQ_LM_SCREEN=1`. The LM head reads a 4-bit plane of itself first and rescores only the rows that can reach
+  the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from
+  0.67 to 0.43 ms at one token and 0.71 to 0.52 ms at MTP verify. It needs top_k <= 64 (the checkpoint's default
+  is 20) or greedy decoding, and no logprobs, penalties or grammar; other requests get the full head.
+- `HQ_PROMPT_LOGPROBS_CHUNK=128`. Prompt logprobs computed 1024 rows of logits at once, 0.5 GB; next to the
+  screen that OOMed at 2.2 GB of KV cache and killed the engine.
+- `HQ_W4='linear_attn\.(in_proj|out_proj)'` with `HQ_W4_SIDECAR`, when the sidecar exists. 0.5 ms off the
+  single-token step, and 0.6 GB that goes to the KV cache.
+- conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (121k
+  tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
+  With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
+  preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
+- Throughput by streams, int8 state: 48 2145, 64 2580, 80 2377, 96 2750-2770 tok/s (64 and 96 after hc-mid-m,
+  gemm-mid-m and sampler-raw; 96 was 2506-2600 before them). Before hc-large-m it
+  stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
+- MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
+  1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
+  Re-checked on the full series (2026-12-06, alternating boots): K=2 prose 208-225 / math 293-306 / code 317-320
+  (AL 1.71-1.74 / 2.52-2.60 / 2.51-2.54), K=3 209-210 / 291-305 / 307-318 (AL 1.75-1.76 / 2.74-2.89 / 2.74-2.82):
+  K=3's extra acceptance is spent on the longer verify and the third draft step. K=2 stays.
+- MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
+  that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
+
+## Benchmarks
+
+`bench/`, against a running server on port 8000:
+
+- `bench_q4.py --n 1 --out 1024`: single-stream steady decode tok/s (T=0.7 unless `TEMP=0`).
+- `sustain2.py 48 75`: closed-loop concurrency, 48 streams, 75 s.
+- `al_eval.py 0`: MTP acceptance length and tok/s per category (prose, math, code), from `/metrics`.
+- `req_tl.py`: per-request TTFT and decode timeline (streamed).
+- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant. `eval_nll.py` scores each file in windows of the server's context
+  (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
+- `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
+
+The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
+~200 to ~80 tok/s with no code change. It looks like host memory reclaim. Warm the server first (3 consecutive good
+runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s: `HQ_PHASE=400 HQ_PHASE_GPU=1` logs
+`HQGPU ... ms/replay`, which ignores the host.
+
+## Tried and rejected
+
+- Expert pruning to 208 or 224 of 256: arithmetic QA 65/65 fell to 37/65, even with diverse calibration.
+- DFlash2 drafter (K=7): code and math 290-350 tok/s, prose 130-165. It needs 1+K GDN states per request and loses
+  to no-spec at concurrency. MTP K=2 with replay is the better single-stream trade.
+- For the single-token MoE: Triton dedup and tl.dot variants, two CUDA rewrites (FMA, mma.sync), and L2 prefetch
+  chaining were all slower than `moe-fp4-decode`. At M=3 (MTP verify), Marlin's expert dedup beats it.
+- A one-launch hyper-connection kernel (combine, norm, down and up, with a grid-wide ticket): bit-exact but
+  15.7 us against 14.3 us for the three kernels.
+- int8-activation GEMMs (2% error), NVFP4 or int4 dense weights (see Checkpoint).
+- Round-to-nearest int4 for the GDN projections (+0.010 in_proj, +0.017 out_proj NLL on the mixed set at group 32;
+  out_proj +0.033 at group 128). int4 for the QSA attention and shared-expert projections: +0.016 and +0.020 even at
+  group 32, for little time (they are small).
+- Triton int4 kernels in place of Marlin: an FMA GEMV with the mantissa trick is 19.9 us for in_proj at one token
+  (Marlin 22.5) but needs a second weight copy for more tokens, and the tensor-core versions lose to int8 at 2+ tokens.
+- Serving the full LM head from the screen's nibble planes, to drop Marlin's copy (0.5 GB): 1.27 ms at 48 tokens
+  against Marlin's 0.75 ms.
+- Probabilistic MTP drafting (`draft_sample_method`): acceptance the same as greedy drafting at T=0.7.
+- One launch for HC down + up, with the up CTAs prefetching their weights and spinning on a ready counter:
+  12.3 us per site against 11.9 for the two kernels.
+- fp8 (e4m3) GDN state: Triton has no e4m3 conversion on SM86; int8 with per-64 scales is as good as bf16 anyway.
+- int4 hyper-connection weights (group 32, round-to-nearest): +0.076 NLL on the mixed set for both projections,
+  +0.05 for the up projection alone, +0.02 for the down alone, to save ~3 us of the ~13.6 us per HC site.
+- Router GEMV and top-8 selection in one kernel: 0.9 us saved per layer at one token, slower at the 3 tokens of an
+  MTP verify; not worth a second router path.
+- A 32k-token draft vocabulary in place of 64k: within run-to-run noise on English prose, and the vocabulary was
+  picked from English-heavy text, so acceptance on other languages would drop.
+- A row-parallel HC down projection in place of the split-K one: slower at one token.
+- Freeing the LM screen (0.5 GB) for more concurrency: 112 streams at 2.95 GB of KV give 2640-2660 tok/s, the same
+  as 96 with the screen; 3.1 GB does not start. Throughput has flattened by 96 streams.
+- Softmax top-k and the MoE align in one single-CTA kernel: 6.45 us against 5.05 for vLLM's top-k + the align.
+- Combine + norm folded into the HC down kernel (the norm is a per-stream scale, applied at the split-K
+  reduction): 10.75 us at best against 2.1 + 6.6 for the two kernels at one token.
+- A Triton int4 GEMV next to Marlin for the GDN projections: 21.8 vs 23.3 us (in_proj) at one token, slower from
+  two tokens, and it needs a second copy of the weights.
+- An int8 tensor-core (IMMA) LM-head screen for large batches, from the 4-bit h-plane with int8 activations (per-128
+  scales, the rounding error added to the 6-sigma bound): 1657 us at 96 rows against 1671 for Marlin's whole int8
+  head, before compaction and rescoring; 887 vs ~1030 at 64. Not worth the top-k gate.
+- Host-side trimming: MTP single stream is GPU-bound (an extra 0.5 ms of host work per step changes nothing, 1 ms
+  costs 4%), and at 96 streams the host has several ms of slack per step. At 96 rows the MoE (w13 175 us, w2 99 us
+  per layer) runs at the HBM floor of the experts it touches, `dec8` at the int8-state floor, and the LM head
+  (int8 Marlin, 1.69 ms, outside the graph) at ~58 TFLOPS. The router and gate GEMVs that look slow in traces run
+  on the shared-expert stream; alone they take 2.7-3.8 us, already faster than cuBLAS.
+- A higher-precision MTP layer. The source keeps it in bf16; serving it so (+1.1 GB) or with int8 experts (+0.35 GB)
+  gave prose AL 1.73-1.77 and code 2.50-2.57, against 1.68-1.75 and 2.41-2.52 for NVFP4 experts with int8 dense in
+  the same sessions: within the run-to-run spread of `al_eval.py`. The int8 draft is also slower (no NVFP4 decode
+  kernel), the bf16 one no faster.
+- Re-sweeping the int8 small-M GEMM table (`_SMALL`) over warps 1-8, BLOCK_N, split and stages, L2-cold, at 1 and 3
+  rows: every shape is within 0-3% of its best config at 3 rows (the MTP verify), at most 5% at 1 row on the 2048x4096
+  down projection (14.2 vs 13.4 us). Under 0.1 ms per step in total; left as is.
+- A Triton W4A16 GEMV for the GDN projections at 1-4 rows, own layout (needs a second copy, ~0.4 GB, affordable in
+  `MODE=mtp`). Scalar FMA with exponent-trick nibbles: 19.1 / 8.7 us (in / out) at one row against Marlin's 22.8 /
+  10.9, but 26.7 / 12.5 at the three rows of an MTP verify (Marlin 23.1 / 10.8). Tensor-core (bf16 dequant, 8 K=16
+  dots per group): 28.2 / 14.7 at three rows. The verify graph has no idle time (5.77 ms span, 5.70 busy, 989
+  kernels): what is left is per-kernel overhead and kernels short of bandwidth.
+- `moe-fp4-decode` at the 24 routes of an MTP K=2 verify (`HQ_MOE_FP4_MAXR=24`): verify graph 6.37 / 6.62 ms against
+  6.04 / 6.40 with Marlin, alternating boots. Duplicate experts across the three tokens share weights through L2
+  (their CTAs launch side by side), so an explicit dedup would save little; at one token it reads ~50% of HBM peak
+  against Marlin's ~78% at three tokens.
