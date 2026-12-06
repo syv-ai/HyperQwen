@@ -24,3 +24,4 @@ qsa-prepare-sm86.patch
 hc-mid-m.patch
 gemm-mid-m.patch
 sampler-raw.patch
+screen-launch.patch
