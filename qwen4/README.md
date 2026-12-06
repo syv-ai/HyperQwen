@@ -73,6 +73,7 @@ re-export and may be edited; the hunks may not.
 | gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
 | sampler-raw | the fast top-k sampler reads the raw bf16 logits and applies the temperature to the selected top-k only (no fp32 copy, no temperature pass); exact | `HQ_SAMPLER_RAW` (1) |
 | screen-launch | LM-screen launch configs re-swept L2-cold: one-token screen 302 vs 381 us (248k head), 86 vs 100 us (64k draft head); 3-row screen 355 vs 428 us | none |
+| gdn-state-int8-prefill | fix: with the int8 GDN state on cards where vLLM picks FlashInfer's GDN prefill (SM90, SM10x, SM12x), `auto` now resolves to the Triton prefill; the FlashInfer prefill read the int8 state as bf16, so a prompt's second and later prefill chunks started from garbage (RTX 5090: NLL 3.20 at two chunks, 1.85 with Triton). An explicit `flashinfer` dequantizes first; that path is not measured on hardware | `--additional-config '{"gdn_prefill_backend": ...}'` |
 
 The kernels were tuned on SM86, and most gate on it (`get_device_capability() == (8, 6)`), so other GPUs keep
 vLLM's paths. The exception is `moe-fp4-decode` (`HQ_MOE_FP4`): it checks dtype, layout and row count, not the
