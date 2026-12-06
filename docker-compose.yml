@@ -112,6 +112,17 @@ services:
     command: qwen4
     depends_on: {}
 
+  qwen4-sm86-fast:
+    <<: *serve
+    profiles: [qwen4-sm86-fast]
+    image: hyperqwen-qwen4-sm86-fast:vllm-0.34
+    build:
+      context: .
+      dockerfile: docker/qwen4-sm86-fast.Dockerfile
+    pull_policy: never
+    command: qwen4
+    depends_on: {}
+
   prepare:
     <<: *qwen
     command: prepare
