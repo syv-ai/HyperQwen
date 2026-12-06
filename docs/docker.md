@@ -1,5 +1,66 @@
 # Docker, and WSL2
 
+## Qwen4 on two Ampere GPUs
+
+The optional `qwen4` service serves `qwen4-35b-a3b`. This vLLM 0.34.0
+profile uses the **Qwen4Exp** configuration in the
+[palmfuture GPTQ INT4 checkpoint](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4).
+The official checkpoint uses the newer `qwen4_moe` configuration. Put the
+weights on a local SSD. About 41 GB of the 66 GB checkpoint is the BF16
+n-gram embedding table, which vLLM reads from disk during inference.
+
+```bash
+hf download palmfuture/Qwen4-35B-A3B-GPTQ-Int4 \
+  --revision 47e73e1e30f5aaabe474689a6fe64eb87372781a \
+  --local-dir "${MODELS_DIR:-./models}/Qwen4-35B-A3B-GPTQ-Int4"
+GPU_COUNT=2 docker compose --profile qwen4 up -d qwen4
+```
+
+Give this service its own port if another server is running. Set `QWEN4_SPEC=off`
+for ordinary decoding, `QWEN4_SPEC=mtp` for the native draft head, or `QWEN4_SPEC=dflash2`
+for the [Qwen4 W4A16 drafter](https://huggingface.co/quant-mind/Qwen4-35B-A3B-DFlash2-W4A16).
+For DFlash2, download revision `87659fe708be0abc9ac83b164f6ffe4a5639025a`
+into `Qwen4-35B-A3B-DFlash2-W4A16` next to the target, as above. Review
+the drafter's license note before redistributing its weights.
+Place `QWEN4_SPEC`, `VISION`, `PORT` and `VLLM_API_KEY` in the Compose
+`.env` file. The default serves text at 4096 tokens. `VISION=1` accepts
+one image per request and defaults to 16384 tokens. Both modes use TP2
+and one concurrent request. `MAX_LEN` overrides the context budget.
+
+The Qwen4 launcher defaults to eager execution. Set `QWEN4_DECODE_GRAPH=1`
+in the same `.env` file to capture decode CUDA graphs for one request.
+The first start includes compilation and graph capture. With
+`QWEN4_SPEC=mtp`, `QWEN4_MTP_TOKENS` selects 2 or 3 draft tokens (default 3).
+
+### SM86-Fast with DFlash2 and Vision
+
+The separate `qwen4-sm86-fast` service loads the SM86-Fast GPTQ checkpoint
+with its quantized output head, the W4A16 DFlash2 drafter (7 tokens), TP2
+and decode CUDA graphs. Use a fresh checkout and a local SSD. The optional
+image pins the HyperQwen base by digest and verifies the SHA-256 of the
+checkpoint author's head-loader patch during the build. The model weights
+are downloaded separately. Review both model cards for provenance and license
+terms. [Target](https://huggingface.co/quant-mind/Qwen4-35B-A3B-SM86-Fast/tree/0864e16f4bd65f5be0978c98f89f0bee08137732)
+· [Drafter](https://huggingface.co/quant-mind/Qwen4-35B-A3B-DFlash2-W4A16/tree/87659fe708be0abc9ac83b164f6ffe4a5639025a)
+
+```bash
+hf download quant-mind/Qwen4-35B-A3B-SM86-Fast \
+  --revision 0864e16f4bd65f5be0978c98f89f0bee08137732 \
+  --local-dir "${MODELS_DIR:-./models}/Qwen4-35B-A3B-SM86-Fast"
+hf download quant-mind/Qwen4-35B-A3B-DFlash2-W4A16 \
+  --revision 87659fe708be0abc9ac83b164f6ffe4a5639025a \
+  --local-dir "${MODELS_DIR:-./models}/Qwen4-35B-A3B-DFlash2-W4A16"
+GPU_COUNT=2 docker compose build qwen4-sm86-fast
+GPU_COUNT=2 docker compose up -d --no-build qwen4-sm86-fast
+```
+
+Use the Compose `.env` for the port and API key as above. Explicit values for
+`VISION`, `QWEN4_MODEL`, `QWEN4_SPEC` and `QWEN4_DECODE_GRAPH` override the
+image defaults. The default context is 16384 tokens, with one image and one
+concurrent request. Client-side resizing changes prefill time and the detail
+available to the model. Report the input resolution and distinguish decode
+throughput from output tokens divided by the full request duration.
+
 > **WSL2 + RTX 3090 checklist** — full path: [quickstart.md](quickstart.md).
 > 1. `cp .env.example .env` and `make keygen` (never commit `.env`).
 > 2. Keep `VLLM_WSL2_ENABLE_PIN_MEMORY=1` or the V2 runner aborts on UVA.

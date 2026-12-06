@@ -78,3 +78,4 @@ vision-tower-cpu-offload-meta.patch
 kvarn-extensible-kv-commit.patch
 wna8-int-humming-kernel.patch
 humming-explicit-input-schema.patch
+qwen4-dflash-attention-input.patch
