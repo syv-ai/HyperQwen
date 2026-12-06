@@ -33,7 +33,13 @@ esac
 spec=()
 case "${QWEN4_SPEC:-off}" in
   off|none) ;;
-  mtp) spec=(--speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}') ;;
+  mtp)
+    mtp_tokens=${QWEN4_MTP_TOKENS:-3}
+    case "$mtp_tokens" in
+      2|3) ;;
+      *) echo "QWEN4_MTP_TOKENS must be 2 or 3" >&2; exit 1 ;;
+    esac
+    spec=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$mtp_tokens,\"index_share_for_mtp_iteration\":true}") ;;
   dflash2)
     draft=${QWEN4_DRAFTER:-$REPO/models/Qwen4-35B-A3B-DFlash2-W4A16}
     [[ -s "$draft/model.safetensors" && -s "$draft/config.json" ]] || {
@@ -45,12 +51,17 @@ case "${QWEN4_SPEC:-off}" in
   *) echo "QWEN4_SPEC must be off, mtp or dflash2" >&2; exit 1 ;;
 esac
 
+case "${QWEN4_DECODE_GRAPH:-0}" in
+  0) execution=(--enforce-eager) ;;
+  1) execution=(--compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}') ;;
+  *) echo "QWEN4_DECODE_GRAPH must be 0 or 1" >&2; exit 1 ;;
+esac
 qwen_request_metrics_args "${QWEN4_SPEC:-off}"
 exec vllm serve "$model" --served-model-name qwen4-35b-a3b \
   --host "$BIND_HOST" --port "${PORT:-18020}" \
   --tensor-parallel-size 2 --distributed-executor-backend mp --dtype bfloat16 \
   --engram-config '{"disk_offload":true}' --disable-extensible-kv-cache \
   --kv-cache-dtype fp8 --gpu-memory-utilization "${GPU_UTIL:-0.94}" \
-  --enforce-eager --max-model-len "${MAX_LEN:-$default_context}" --max-num-seqs 1 \
+  "${execution[@]}" --max-model-len "${MAX_LEN:-$default_context}" --max-num-seqs 1 \
   --max-num-batched-tokens "${BATCH_TOKENS:-4096}" --reasoning-parser qwen3 \
   "${vision[@]}" "${spec[@]}" "${METRICS_ARGS[@]}" "$@"

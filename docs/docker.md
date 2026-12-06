@@ -27,6 +27,11 @@ Place `QWEN4_SPEC`, `VISION`, `PORT` and `VLLM_API_KEY` in the Compose
 one image per request and defaults to 16384 tokens. Both modes use TP2
 and one concurrent request. `MAX_LEN` overrides the context budget.
 
+The Qwen4 launcher defaults to eager execution. Set `QWEN4_DECODE_GRAPH=1`
+in the same `.env` file to capture decode CUDA graphs for one request.
+The first start includes compilation and graph capture. With
+`QWEN4_SPEC=mtp`, `QWEN4_MTP_TOKENS` selects 2 or 3 draft tokens (default 3).
+
 > **WSL2 + RTX 3090 checklist** — full path: [quickstart.md](quickstart.md).
 > 1. `cp .env.example .env` and `make keygen` (never commit `.env`).
 > 2. Keep `VLLM_WSL2_ENABLE_PIN_MEMORY=1` or the V2 runner aborts on UVA.
