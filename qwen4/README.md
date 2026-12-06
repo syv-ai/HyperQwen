@@ -137,6 +137,9 @@ What the recipe sets, and why:
   stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
 - MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
   1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
+  Re-checked on the full series (2026-12-06, alternating boots): K=2 prose 208-225 / math 293-306 / code 317-320
+  (AL 1.71-1.74 / 2.52-2.60 / 2.51-2.54), K=3 209-210 / 291-305 / 307-318 (AL 1.75-1.76 / 2.74-2.89 / 2.74-2.82):
+  K=3's extra acceptance is spent on the longer verify and the third draft step. K=2 stays.
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 
