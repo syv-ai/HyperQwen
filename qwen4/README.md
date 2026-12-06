@@ -9,7 +9,7 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 
 | workload | result |
 |---|---|
-| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2600 tok/s** sustained (64: 2419, 48: 2145) |
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2750-2770 tok/s** sustained (64: 2580, 48: 2145) |
 | single stream, no speculation (`MODE=conc`) | 184-190 tok/s |
 | single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-222 tok/s, math 301-305, code 309-320 (AL 1.69 / 2.57 / 2.52), TTFT ~80 ms |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
@@ -125,7 +125,8 @@ What the recipe sets, and why:
   tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
   With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
-- Throughput by streams, int8 state: 48 2145, 64 2419-2449, 80 2377, 96 2506-2600 tok/s. Before hc-large-m it
+- Throughput by streams, int8 state: 48 2145, 64 2580, 80 2377, 96 2750-2770 tok/s (64 and 96 after hc-mid-m,
+  gemm-mid-m and sampler-raw; 96 was 2506-2600 before them). Before hc-large-m it
   stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
 - MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
   1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
