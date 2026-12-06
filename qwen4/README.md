@@ -204,3 +204,8 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   gave prose AL 1.73-1.77 and code 2.50-2.57, against 1.68-1.75 and 2.41-2.52 for NVFP4 experts with int8 dense in
   the same sessions: within the run-to-run spread of `al_eval.py`. The int8 draft is also slower (no NVFP4 decode
   kernel), the bf16 one no faster.
+- A Triton W4A16 GEMV for the GDN projections at 1-4 rows, own layout (needs a second copy, ~0.4 GB, affordable in
+  `MODE=mtp`). Scalar FMA with exponent-trick nibbles: 19.1 / 8.7 us (in / out) at one row against Marlin's 22.8 /
+  10.9, but 26.7 / 12.5 at the three rows of an MTP verify (Marlin 23.1 / 10.8). Tensor-core (bf16 dequant, 8 K=16
+  dots per group): 28.2 / 14.7 at three rows. The verify graph has no idle time (5.77 ms span, 5.70 busy, 989
+  kernels): what is left is per-kernel overhead and kernels short of bandwidth.
