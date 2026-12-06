@@ -64,6 +64,7 @@ re-export and may be edited; the hunks may not.
 | gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
 | mtp-draft-screen | the pruned draft head's argmax through the LM-head screen (4-bit bound + exact int8 rescore of the survivors) | `HQ_MTP_SCREEN` (1) |
 | qsa-prepare-sm86 | vLLM's one-launch QSA prepare (norms, RoPE, compression, cache write) on sm_86, with a software e4m3 encode | `HQ_QSA_FUSED_PREPARE` (1) |
+| hc-mid-m | pipelined HC down (last-CTA reduce) and up kernels for 17-128 tokens: ~10 us less per HC site at 96 | `HQ_HC_MID` (1) |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
 are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
@@ -124,6 +125,8 @@ What the recipe sets, and why:
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
 - Throughput by streams, int8 state: 48 2145, 64 2419-2449, 80 2377, 96 2506-2600 tok/s. Before hc-large-m it
   stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
+- MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
+  1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 
@@ -170,3 +173,10 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
 - A 32k-token draft vocabulary in place of 64k: within run-to-run noise on English prose, and the vocabulary was
   picked from English-heavy text, so acceptance on other languages would drop.
 - A row-parallel HC down projection in place of the split-K one: slower at one token.
+- Freeing the LM screen (0.5 GB) for more concurrency: 112 streams at 2.95 GB of KV give 2640-2660 tok/s, the same
+  as 96 with the screen; 3.1 GB does not start. Throughput has flattened by 96 streams.
+- Softmax top-k and the MoE align in one single-CTA kernel: 6.45 us against 5.05 for vLLM's top-k + the align.
+- Combine + norm folded into the HC down kernel (the norm is a per-stream scale, applied at the split-K
+  reduction): 10.75 us at best against 2.1 + 6.6 for the two kernels at one token.
+- A Triton int4 GEMV next to Marlin for the GDN projections: 21.8 vs 23.3 us (in_proj) at one token, slower from
+  two tokens, and it needs a second copy of the weights.
