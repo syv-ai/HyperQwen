@@ -23,3 +23,4 @@ mtp-draft-screen.patch
 qsa-prepare-sm86.patch
 hc-mid-m.patch
 gemm-mid-m.patch
+sampler-raw.patch

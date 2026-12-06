@@ -66,6 +66,7 @@ re-export and may be edited; the hunks may not.
 | qsa-prepare-sm86 | vLLM's one-launch QSA prepare (norms, RoPE, compression, cache write) on sm_86, with a software e4m3 encode | `HQ_QSA_FUSED_PREPARE` (1) |
 | hc-mid-m | pipelined HC down (last-CTA reduce) and up kernels for 17-128 tokens: ~10 us less per HC site at 96 | `HQ_HC_MID` (1) |
 | gemm-mid-m | per-shape int8 GEMM and skinny-linear (router, ba, gate) configs for 17-160 rows, in-kernel split-K reduce; replaces cuBLAS for the skinny ones | `HQ_W8_MID` (1), `HQ_SMALL_LINEAR_MID` (1) |
+| sampler-raw | the fast top-k sampler reads the raw bf16 logits and applies the temperature to the selected top-k only (no fp32 copy, no temperature pass); exact | `HQ_SAMPLER_RAW` (1) |
 
 The kernels target SM86 and gate on it (`get_device_capability() == (8, 6)`); other GPUs keep vLLM's paths. The knobs
 are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
