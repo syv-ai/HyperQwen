@@ -1,41 +1,93 @@
-"""Send a calibration corpus through a server started with HQ_HCOLLECT=<dir> and --enforce-eager (prefill only), then
-make the collector write the accumulated input Hessians to <dir>.
+"""Collect W4 calibration Hessians using the server tokenizer and the eager conc recipe.
 
     HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &
-    python qwen4/scripts/w4_calibrate.py /tmp/hess CORPUS_DIR      # CORPUS_DIR/**/*.txt, ~150k+ tokens
+    python qwen4/scripts/w4_calibrate.py /tmp/hess CORPUS_DIR
 
-Each file is cut to 6000 characters (the conc server's context is 2048 tokens)."""
-import glob, json, os, sys, time, urllib.request
+Use a fresh collector and output directory for each run. Nonempty UTF-8 files are tokenized
+individually in path order and packed into consecutive prefills. The reported count covers
+corpus tokens submitted before the separate request that triggers the collector's save.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from itertools import islice
+from pathlib import Path
 
-hdir, corpus = sys.argv[1], sys.argv[2]
-port = os.environ.get("PORT", "8000")
-url = f"http://127.0.0.1:{port}/v1/completions"
+# _hcollect skips inputs below 64 rows. serve.sh allows 1024 batched tokens per prefill.
+MIN_ROWS = 64
+PREFILL_LIMIT = 1024
 
 
-def prefill(text):
-    b = {"model": "qwen4", "prompt": text, "max_tokens": 1, "temperature": 0}
-    r = urllib.request.urlopen(urllib.request.Request(url, json.dumps(b).encode(), {"Content-Type": "application/json"}),
-                               timeout=600)
-    return json.load(r)["usage"]["prompt_tokens"]
-
-
-files = sorted(glob.glob(os.path.join(corpus, "**", "*.txt"), recursive=True))
-n = 0
-for f in files:
-    t = open(f, errors="ignore").read()[:6000]
-    if len(t) < 800:
-        continue
+def request(base, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data, {"Content-Type": "application/json"})
     try:
-        n += prefill(t)
-    except Exception as e:  # too long for the context, etc.
-        print("skip", f, str(e)[:80])
-print("calibration prompt tokens:", n, "from", len(files), "files")
-open(os.path.join(hdir, "save"), "w").write("1")
-prefill(open(files[0], errors="ignore").read()[:3000])  # the collector saves on its next call
-for _ in range(300):
-    if os.path.exists(os.path.join(hdir, "saved")):
-        print("wrote", open(os.path.join(hdir, "saved")).read(), "Hessians to", hdir)
-        break
-    time.sleep(1)
-else:
-    sys.exit("the collector did not save; is the server running with HQ_HCOLLECT and --enforce-eager?")
+        with urllib.request.urlopen(req, timeout=600) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f"{path}: HTTP {error.code}: {error.read(4096).decode('utf-8', 'replace')}") from error
+
+
+def windows(tokens, limit):
+    block = list(islice(tokens, limit))
+    while block:
+        following = list(islice(tokens, limit))
+        if 0 < len(following) < MIN_ROWS:
+            split = len(block) - (MIN_ROWS - len(following))
+            following = block[split:] + following
+            block = block[:split]
+        if len(block) < MIN_ROWS:
+            raise SystemExit("too few tokens to fill a collector prefill of at least 64 rows")
+        yield block
+        block = following
+
+
+def calibrate(hdir, corpus):
+    base = "http://127.0.0.1:" + os.environ.get("PORT", "8000")
+    save, saved = hdir / "save", hdir / "saved"
+    if save.exists() or saved.exists():
+        raise SystemExit("collector directory already contains a save marker; start a fresh run")
+    models = request(base, "/v1/models")["data"]
+    limit = min(next(m["max_model_len"] for m in models if m["id"] == "qwen4") - 1, PREFILL_LIMIT)
+    if limit < MIN_ROWS:
+        raise SystemExit("server context is too small for a 64-token prefill and one output token")
+
+    files_used = 0
+
+    def corpus_tokens():
+        nonlocal files_used
+        for path in sorted(corpus.rglob("*.txt")):
+            text = path.read_text(encoding="utf-8")
+            if text:
+                ids = request(base, "/tokenize", {"model": "qwen4", "prompt": text})["tokens"]
+                if ids:
+                    files_used += 1
+                    yield from ids
+
+    def prefill(ids):
+        result = request(base, "/v1/completions", {"model": "qwen4", "prompt": ids, "max_tokens": 1, "temperature": 0})
+        if result["usage"]["prompt_tokens"] != len(ids):
+            raise SystemExit("server prompt-token count differs from the submitted token IDs")
+
+    count = 0
+    for block in windows(corpus_tokens(), limit):
+        prefill(block)
+        count += len(block)
+    if count == 0:
+        raise SystemExit("empty calibration corpus")
+    print("calibration prompt tokens:", count, "from", files_used, "files")
+    save.write_text("1")
+    prefill(block[:MIN_ROWS])
+    for _ in range(300):
+        if saved.exists():
+            print("wrote", saved.read_text(), "Hessians to", hdir)
+            return
+        time.sleep(1)
+    raise SystemExit("the collector did not save; is the server running with HQ_HCOLLECT and --enforce-eager?")
+
+
+if __name__ == "__main__":
+    calibrate(Path(sys.argv[1]), Path(sys.argv[2]))

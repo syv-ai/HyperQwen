@@ -101,6 +101,10 @@ The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ si
     python qwen4/scripts/gptq_w4.py /tmp/hess SRC /models/q4-sm86-v2/w4_gptq.safetensors
     ln /models/q4-sm86-v2/w4_gptq.safetensors /models/q4-sm86-v2m/   # same layer names in the MTP checkpoint
 
+Start each calibration with a fresh collector and output directory. The client tokenizes each nonempty UTF-8
+file, packs the corpus into prefills that fit the server, and reports the number of corpus tokens submitted.
+The separate 64-token request that triggers the write is excluded from that count.
+
 The sidecar is 1 GB (int8 holding -7..7, plus scales). GPTQ uses act-order and static per-32 scales chosen by an
 MSE-optimal clip, from the bf16 weights; it cuts the activation-weighted output error of round-to-nearest 2-4x on
 in_proj and 4-10x on out_proj, whose inputs have strong outlier channels.
