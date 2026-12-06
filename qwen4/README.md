@@ -208,6 +208,9 @@ runs) and report best-of-N. Compare GPU changes by graph replay time, not tok/s:
   gave prose AL 1.73-1.77 and code 2.50-2.57, against 1.68-1.75 and 2.41-2.52 for NVFP4 experts with int8 dense in
   the same sessions: within the run-to-run spread of `al_eval.py`. The int8 draft is also slower (no NVFP4 decode
   kernel), the bf16 one no faster.
+- Re-sweeping the int8 small-M GEMM table (`_SMALL`) over warps 1-8, BLOCK_N, split and stages, L2-cold, at 1 and 3
+  rows: every shape is within 0-3% of its best config at 3 rows (the MTP verify), at most 5% at 1 row on the 2048x4096
+  down projection (14.2 vs 13.4 us). Under 0.1 ms per step in total; left as is.
 - A Triton W4A16 GEMV for the GDN projections at 1-4 rows, own layout (needs a second copy, ~0.4 GB, affordable in
   `MODE=mtp`). Scalar FMA with exponent-trick nibbles: 19.1 / 8.7 us (in / out) at one row against Marlin's 22.8 /
   10.9, but 26.7 / 12.5 at the three rows of an MTP verify (Marlin 23.1 / 10.8). Tensor-core (bf16 dequant, 8 K=16
