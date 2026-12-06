@@ -22,3 +22,4 @@ gdn-state-int8.patch
 mtp-draft-screen.patch
 qsa-prepare-sm86.patch
 hc-mid-m.patch
+gemm-mid-m.patch
