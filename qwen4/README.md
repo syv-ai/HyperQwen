@@ -9,15 +9,24 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 
 | workload | result |
 |---|---|
-| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2710-2770 tok/s** sustained (80: 2550, 64: 2560-2580, 48: 2230-2250, 24: 1550-1575) |
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2811-2831 tok/s** sustained (64: 2654-2655, 48: 2306-2315, 32: 1911-1914, 24: 1622-1629, 16: 1292-1308). With `HQ_MOE_SHARE=0`: 2740-2759 (64: 2564-2567, 48: 2241, 32: 1880-1884, 24: 1556-1570) |
 | single stream, no speculation (`MODE=conc`) | 184-193 tok/s |
 | single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-226 tok/s, math 301-308, code 309-320 (AL 1.70 / 2.59 / 2.50), TTFT ~80 ms |
-| quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
+| quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65 one question at a time; with 32 or 65 at a time one borderline question (350, answered 310) flips in about one run in five, with `moe-share` and without; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections); with 20-96 unrelated texts in every step the NLL of 343k tokens stays within 0.002 of the unshared router's (`moe-share`) |
+
+**Known issue in `MODE=mtp`: overlapping requests** (found 2026-12-07; it has been there since the mode was
+added). When two requests overlap in their prefill, the answer of the one that finishes its prompt first can be
+corrupted: a few fluent words, then confident nonsense. On the 3090 at `serve.sh` defaults, two prompts of 3.5k
+tokens sent together corrupted the first answer in 2 runs of 2, and four prompts of 1k tokens corrupted 2 answers
+of 4; with `MML=32768 SEQS=4`, two prompts of 13k tokens did in 2 runs of 3. Clean in the same sessions: requests
+one at a time, prompts short enough to prefill in one step together (four of 235 tokens), a request that arrives
+after the previous prompt is done, and `MODE=conc` (four of 13k tokens). Until it is fixed, do not send
+`MODE=mtp` a second request while the first is still reading its prompt.
 
 Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
 prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
 eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and Wikipedia in English, German,
-Danish and French. The score repeats from run to run (1.5632 twice in a row); before `moe-align-order` and
+Danish and French. The score repeats from run to run (1.5632 twice in a row, and again on a boot with `moe-share`, where its requests run alone); before `moe-align-order` and
 `w8-splitk-order` it moved by about 0.003.
 
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
@@ -36,6 +45,23 @@ Field reports from the PR #499 review, each with this track's recipe at `serve.s
 The 3090 Ti numbers are above this page's 3090 numbers for three reasons that are not the software: 350 W against
 this box's 270 W cap, faster memory, and the host-side tensor-core unlock, which this track has not been measured
 with on a plain 3090.
+
+Long contexts, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that `MODE=conc`
+takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256
+tokens, one burst per row, so a stream's decode rate includes the steps it spent behind the other streams'
+prefill chunks:
+
+| mode | streams x prompt tokens | TTFT median (max) | decode per stream, median (min) | aggregate |
+|---|---|---|---|---|
+| conc | 4 x 876-1326 | 0.54 s (0.69) | 119 (104) tok/s | 381 tok/s |
+| conc | 4 x 13096-17210, two runs | 3.08 / 3.19 s (5.16 / 4.94) | 67 / 73 (45 / 49) | 143 / 148 |
+| conc | 1 x 26256 | 2.08 s | 173 | |
+| mtp | 4 x 876-1326 | 1.59 s (1.66) | 161 (144) | 321 |
+| mtp | 4 x 13096-17210 | 3.39 s (5.70) | 80 (47) | 148 |
+| mtp | 1 x 26256 | 2.15 s | 263 | |
+
+The `mtp` rows with four streams are speeds: prompts that overlap like these are what the known issue above is
+about.
 
 ## Stack
 
@@ -89,6 +115,7 @@ re-export and may be edited; the hunks may not.
 | w8-splitk-order | fix: int8 GEMM split-K without atomics above 16 rows: fp32 partials, then a second kernel adds them in split order. The atomics added them in arrival order, which now and then flipped one bf16 rounding on the narrow weights (shared-expert gate_up, QSA o_proj) at 17-64 rows and made greedy decoding differ from run to run. The 17-256 row configs are re-swept with the card at its power cap: at 96 rows the calls are 9-17% faster (the expert down projection unchanged) | `HQ_W8_MID` (1) |
 | moe-align-order | fix for stock vLLM: MoE token sort with a fixed row order above 32 routed rows. vLLM's counting sort leaves each expert's rows in the order its CUDA blocks win an atomic (above 256 routed rows, 33 tokens at top-8: a different order on every call), and Marlin's MoE result follows that order in its last bits. Same layout, two launches: 3.9-4.8 us against vLLM's 4.9-5.5 at 5-128 tokens, 0.1-0.4 us more at 192-256 | `HQ_MOE_ALIGN` (1; `small`: vLLM's sort above 32 routed rows; 0: vLLM's sort) |
 | mamba-md-reuse | the 16 Mamba-type KV groups (15 GDN pairs, the PLE state) keep the attention metadata of the step before on a FULL-graph decode step with the same batch; their builders restaged the same state indices every step. 1.4 ms less engine-thread work per step (2.0 ms with MTP): at one stream the thread is busy for 3.5 ms of a 5.2 ms step, not 4.8. tok/s moves only when the host is the limit: with the engine pinned to one core next to two busy loops, one stream runs at 91-94 tok/s against 73 | `HQ_MD_REUSE` (1; `check` rebuilds and asserts the reused metadata is equal; 0) |
+| moe-share | in a step with at least 17 requests a (token, expert) pair whose expert serves no other token of the batch moves to an expert the batch already reads, if the router gives that expert at least 0.9x the pair's probability. 28-30 of the 64-104 experts a layer reads at 24-96 streams serve one pair, and each costs a full 1.5 MB read: 12% fewer expert weights per layer, 1.6-4.0% more tok/s at 20-96 streams, NLL unchanged on 343k tokens in every kind of text. A request that runs alone or with up to 15 others is routed bit for bit as before | `HQ_MOE_SHARE` (0; serve.sh: `17:0.9`), `HQ_MOE_SHARE_STATS` |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -180,10 +207,11 @@ What the recipe sets, and why:
   tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
   With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
-- Throughput by streams, int8 state, on the full series: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
-  96 2710-2770 tok/s. 48 was 2145 before kv-alloc-fastpath and the hot-swept int8 table, 96 was 2506-2600 before
-  hc-mid-m, gemm-mid-m and sampler-raw. Before hc-large-m it
-  stopped at ~2270 from 64 streams up: the HC down projection took 8 ms of a 38 ms step at 80 sequences.
+- Throughput by streams, int8 state, on the full series: 16 1292-1308, 20 1409-1430, 24 1622-1629, 32 1911-1914,
+  48 2306-2315, 64 2654-2655, 96 2811-2831 tok/s. Before moe-share: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
+  96 2710-2770. 48 was 2145 before kv-alloc-fastpath and the hot-swept int8 table, 96 was 2506-2600 before
+  hc-mid-m, gemm-mid-m and sampler-raw. Before hc-large-m it stopped at ~2270 from 64 streams up: the HC down
+  projection took 8 ms of a 38 ms step at 80 sequences.
 - MTP: K=2 is the best mix. Greedy, same session: K=1 prose 232 / math 267 / code 280 tok/s (AL 1.56 / 1.92 /
   1.93), K=2 228 / 301 / 315, K=3 213 / 305 / 311. Use `K=1` for prose-only serving.
   Re-checked on the full series (2026-12-06, alternating boots): K=2 prose 208-225 / math 293-306 / code 317-320
@@ -192,7 +220,9 @@ What the recipe sets, and why:
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
 
-On other cards and shared cards (from the PR #499 field reports):
+### On other cards and shared cards
+
+From the PR #499 field reports:
 
 - If other processes hold memory on the card, vLLM's startup check can fail at the default
   `--gpu-memory-utilization` (an RTX 5090 with 1.9 GB in use: 28.84 of the required 28.85 GiB free). Pass a lower
@@ -223,8 +253,15 @@ On other cards and shared cards (from the PR #499 field reports):
   ask for 512 tokens, so they finish and re-arrive together; `SPREAD=1` draws each length from 256-768.
 - `al_eval.py 0`: MTP acceptance length and tok/s per category (prose, math, code), from `/metrics`.
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
-- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses). `eval_nll.py` scores each file in windows of the server's context
+- `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses,
+  `CONC=24` asks 24 questions at a time). `eval_nll.py` scores each file in windows of the server's context
   (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
+- `eval_nll_mix.py N FILE...`: the NLL with N texts in every step. On a server started with
+  `--long-prefill-token-threshold 1` each of N windows advances one token per step, which is the batch a decode
+  step of N streams has; `eval_nll.py` only ever puts rows of one text in a step. Each group of N starts behind
+  a one-step request, because the scheduler lifts the cap for a request that is alone. `DUMP=file` writes the NLL
+  of every window: a batch-dependent change is judged by the per-window differences of two runs over a thousand
+  windows or more (see `moe-share` under Benchmarks), not by two means over a few hundred.
 - `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, each sent alone 12 times at temperature
   0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first. `OTHER=3` puts an
   unrelated request before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change
@@ -258,13 +295,103 @@ rows (so the output also varied with every kernel of this track switched off). O
 because the router's top-8 and the sparse attention's key selection turn it into a different expert or key a few
 layers later. Found by tracing per-module checksums of identical requests. Not covered: requests that run at the
 same time. The kernels pick their tiling by row count and the MoE places a row by what else is in the batch, so a
-request's last bits depend on what it is batched with.
+request's last bits depend on what it is batched with, and in a step with 17 or more requests `moe-share` lets
+the batch choose between a token's near-equal experts.
 
 Kernel configs have to be timed with the card at its power cap, as it is in serving: replay the config's CUDA
 graph for 0.35 s and time the last 0.2 s. A few milliseconds per config on a cold card rank them differently. Hot,
 the wide int8 GEMMs want two pipeline stages and 128-wide tiles; with the three stages the cold sweep had picked,
-the same calls are 14-20% slower at 96 rows. The skinny-linear, HC and LM-screen tables were swept cold and have
-not been redone.
+the same calls are 14-20% slower at 96 rows. The HC tables for 17-128 rows, re-swept hot, are within 3% of their
+best config at 96 rows. The skinny-linear and LM-screen tables were swept cold and have not been redone.
+
+A hot sweep of one kernel alone is still not the serving step. At 96 streams the card sits at its power cap with
+no idle time, so tok/s follows the energy of a step: moving fewer bytes or doing fewer flops pays, re-tiling the
+same work mostly does not. The int8 GDN state kernel is the example: alone and hot, one warp per CTA beat four by
+15% at 96 rows (150 against 176 us); inside the serving step the same call took 140 us against 135 us with the
+old config, and four alternating boots showed no difference at 24, 48 or 96 streams. A config change is judged by
+a profile of the loaded step (`HQ_PHASE_GPU`, or a torch profile of 96 streams) or by tok/s, not by the sweep.
+
+`moe-share` is the one topic that changes what the model computes, and only for a request that shares its
+steps with 16 or more others. At 24 / 48 / 96 streams a layer reads 64 / 84 / 104 of its 256 experts, and 28 to 30
+of them at every batch size serve a single (token, expert) pair: a full 1.5 MB expert read for one row, in a
+step that is bound by exactly that traffic. The router's softmax is flat around the top-8 cut (the 9th expert has
+96% of the 8th's probability, the 12th 85%). So such a pair moves to an expert that the batch already reads and
+the token does not use yet, if the router gives that expert at least 0.9x the pair's probability; the pair takes
+the new expert's probability and the token's weights are renormalized. Of a token's one-token pairs, the largest
+set of its least probable ones that can all move does. That moves 26 / 34 / 41% of the one-token pairs at 24 / 48 /
+96 streams (0.30 / 0.21 / 0.13 pairs per token), and a layer reads 12% fewer experts at every batch size.
+
+`HQ_MOE_SHARE` is a list of `requests:rho`: `17:0.9` (serve.sh) shares in steps with at least 17 requests,
+`17:0.9,64:0.85` would use 0.85 from 64. The model runner writes the step's request count to the device before
+every step and the two kernels read it there, so the size of the CUDA graph a batch is padded to does not
+matter, and a prompt that prefills alone does not share within itself. A request that runs alone, or with up to
+15 others, is routed bit for bit as without the patch: `repeat_check.py` on a sharing boot reproduces the tokens
+and logprobs saved from an `HQ_MOE_SHARE=0` boot in both modes, and the one-document NLL is the same 1.5632.
+`HQ_MOE_SHARE_STATS=400` prints the experts read and the pairs moved every 400 steps.
+
+Alternating boots (17:0.9 / off / 17:0.9 / off), sustained closed-loop runs of 60 s with the host at full
+speed, tok/s of each boot:
+
+| streams | `HQ_MOE_SHARE=17:0.9` (serve.sh) | `HQ_MOE_SHARE=0` | |
+|---|---|---|---|
+| 96 | 2831, 2811 | 2740, 2759 | +2.6% |
+| 64 | 2655, 2654 | 2564, 2567 | +3.5% |
+| 48 | 2315, 2306 | 2241, 2241 | +3.1% |
+| 32 | 1914, 1911 | 1884, 1880 | +1.6% |
+| 24 | 1629, 1622 | 1570, 1556 | +4.0% |
+| 20 (in the 24-row graph) | 1409, 1430 | 1382, 1392 | +2.3% |
+| 16 (below the first entry) | 1292, 1296 | 1294, 1308 |  |
+| 1 | 189.6-189.7 | 189.8-190.2 | |
+
+At 16 streams the kernels are not launched and the difference is inside the spread of the boots (earlier
+boots without sharing gave 1291-1308), as it is for a single stream. No traceback in any boot.
+
+The quality check is the NLL with N unrelated texts in every step (`eval_nll_mix.py`): 1344 windows of 256
+tokens, 343k tokens (661 windows of books, 240 of Python, 306 of technical docs, 137 of Wikipedia), N of them
+advancing one token per step. The cells are the NLL with sharing minus the NLL without, prose first and all
+texts in parentheses, from the per-window differences. The standard error is 0.0020-0.0025 for prose and
+0.0010-0.0013 for all texts:
+
+| rows in the step | 0.9 (serve.sh) | 0.85 |
+|---|---|---|
+| 20 | +0.0015 (-0.0008) | |
+| 24 | +0.0005 (-0.0011) | |
+| 32 | | +0.0028 (+0.0002) |
+| 48 | -0.0000 (-0.0007) | |
+| 64 | | +0.0056 (+0.0027) |
+| 96 | -0.0008 (+0.0000) | |
+
+At 0.9 no category at any batch size shows a cost (code, technical docs and Wikipedia: -0.0047 to +0.0017 per
+cell). At 0.85 a layer reads 16-18% fewer experts and prose pays 0.003 to 0.006. A first rule matched a token's
+r-th most probable one-token pair with its r-th candidate. It moved fewer pairs at the same factor (8 / 10 / 11%
+of the experts at 0.9), and its table shows where the cost starts:
+
+| rows in the step | 0.9 | 0.85 | 0.8 |
+|---|---|---|---|
+| 24 | +0.0000 (-0.0002) | +0.0056 (+0.0025) | +0.0142 (+0.0068) |
+| 32 | -0.0020 (-0.0019) | -0.0012 (-0.0018) | +0.0074 (+0.0035) |
+| 48 | +0.0007 (-0.0004) | +0.0011 (-0.0002) | +0.0066 (+0.0029) |
+| 64 | | +0.0036 (+0.0017) | +0.0054 (+0.0026) |
+| 80 | | | +0.0057 (+0.0027) |
+| 96 | | | +0.0006 (+0.0007) |
+
+Only prose shows a cost, and it grows with the pairs moved per token (0.51 / 0.34 / 0.20 at 24 / 48 / 96 rows at
+0.8, against 0.22 / 0.18 / 0.12 at 0.9). A factor of 0.8 from 24 rows had passed a first check on the mixed eval
+set, for two reasons that apply to any batch-dependent change:
+
+- vLLM's scheduler does not apply `--long-prefill-token-threshold` to a request that is alone. Of N windows sent
+  together, the first to arrive was scored in one step and the other N-1 advanced together, so every "N rows"
+  result was measured at N-1. `eval_nll_mix.py` now starts each group behind a one-step request and counts the
+  groups that did not run in step.
+- A routing change moves the NLL of one 256-token window by 0.03 to 0.06 either way, with a mean near zero. The
+  192 windows of the mixed eval set therefore have a standard error of 0.0025, too coarse for a cost of 0.003
+  to 0.007. It takes a thousand windows and the per-window differences, by kind of text, to see it.
+
+`qa_eval.py`, 65 questions, 20 runs with 65 at a time, 10 with 32 and 10 with 24, on one boot each: with `17:0.9`
+5 / 2 / 0 runs score 64/65, with `HQ_MOE_SHARE=0` 3 / 2 / 0, every miss the same question (a trip of 350
+minutes answered 310, the one that used to flip from run to run before `w8-splitk-order`). One question at a
+time is 65/65 on both boots. So concurrency moves that question with or without sharing, and nothing else
+moves.
 
 ## Tried and rejected
 
@@ -324,6 +451,20 @@ not been redone.
   10.9, but 26.7 / 12.5 at the three rows of an MTP verify (Marlin 23.1 / 10.8). Tensor-core (bf16 dequant, 8 K=16
   dots per group): 28.2 / 14.7 at three rows. The verify graph has no idle time (5.77 ms span, 5.70 busy, 989
   kernels): what is left is per-kernel overhead and kernels short of bandwidth.
+- `moe-share` with a factor below 0.9: 0.85 reads 16-18% fewer experts per layer (0.9: 12%) and costs prose
+  0.003-0.006 NLL at 32 and 64 rows in a step; 0.8 with the first pairing rule cost prose 0.005-0.014 at 24-80 rows
+  (see Benchmarks). `HQ_MOE_SHARE=17:0.9,64:0.85` is there for whoever wants that trade.
+- `moe-share` gated on the rows of a step (the first version, from 24 rows): a prompt of 24 to 256 tokens shared
+  within its own prefill, so a request that ran alone no longer got the unshared routing (one-text NLL on chunks
+  of 32-250 tokens moved by -0.017 to +0.004, and MTP texts changed). The gate now counts requests.
+- `moe-share` with a token's r-th most probable one-token pair matched to its r-th candidate: a probable pair
+  that cannot move still used up the best candidate. Moving the largest movable set of the least probable pairs
+  takes 12% of the experts at a factor of 0.9 where that rule took 8-11%, at the same NLL.
+- Row-dependent tiles for the int8 GDN state decode kernel (one warp per CTA, 16-row CTAs up to 24 streams): 15%
+  faster alone on a hot card, nothing in the serving step (see Benchmarks).
+- A lazily applied rank-1 ring for the int8 GDN state, requantizing the state every few steps instead of every
+  step: more accurate, but the prototype kernel was slower alone, the bound on the gain is about 4% at 96 streams,
+  it costs 72-108 MB, and the layout change reaches the prefill, replay and KV-grouping code.
 - `moe-fp4-decode` at the 24 routes of an MTP K=2 verify (`HQ_MOE_FP4_MAXR=24`): verify graph 6.37 / 6.62 ms against
   6.04 / 6.40 with Marlin, alternating boots. Duplicate experts across the three tokens share weights through L2
   (their CTAs launch side by side), so an explicit dedup would save little; at one token it reads ~50% of HBM peak

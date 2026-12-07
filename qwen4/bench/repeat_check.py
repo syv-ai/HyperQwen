@@ -7,7 +7,8 @@ Each prompt runs N times with logprobs (full LM head) and N times without (the g
 are 20 to 1300 tokens long: the MoE token sort changes kernel at 33 tokens, the int8 GEMMs at 17 and 65 rows, and a
 prompt above 1024 tokens is prefilled in two chunks. OTHER=k sends an unrelated request before every k-th run. PORT
 as for serve.sh. Requests that run at the same time are not covered: what a request is batched with changes the
-last bits of its logits.
+last bits of its logits, and in a step with 17 or more requests moe-share lets the batch pick between a token's
+near-equal experts (HQ_MOE_SHARE=0 turns that off).
 
 SAVE=file writes each prompt's result, COMPARE=file checks against an earlier run: two boots that differ only in a
 host-side knob (HQ_KV_ALLOC_FAST, HQ_MD_REUSE, WARMUP) must agree to the last digit. A different kernel config,

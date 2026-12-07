@@ -6,7 +6,8 @@
 #
 # Knobs: PORT (8000), K (MTP draft tokens, 2), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it),
 # TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
-# MOE_BACKEND (marlin); extra arguments go to `vllm serve`.
+# MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step); extra
+# arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
@@ -47,6 +48,11 @@ export HQ_HC_INT8=${HQ_HC_INT8:-1} HQ_EMBED_HOST=${HQ_EMBED_HOST:-1}
 export HQ_LM_SCREEN=${HQ_LM_SCREEN:-1}
 # prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
 export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
+# moe-share, `requests:rho`: in a step with at least 17 requests a (token, expert) pair whose expert no other
+# token of the batch uses moves to an expert the batch already reads, if the router gives that expert at least
+# 0.9x the pair's probability. A request that runs alone, or with up to 15 others, is routed as without it.
+# 0 = off: then a request's experts never depend on what it is batched with
+export HQ_MOE_SHARE=${HQ_MOE_SHARE:-17:0.9}
 # int4 GDN in/out projections (w4-gdn), when the GPTQ sidecar exists (qwen4/scripts/gptq_w4.py); frees 0.6 GB
 W4_SIDECAR=${HQ_W4_SIDECAR:-$MODEL/w4_gptq.safetensors}
 if [ -z "${HQ_W4+set}" ] && [ -f "$W4_SIDECAR" ]; then

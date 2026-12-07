@@ -1,0 +1,531 @@
+At 24-96 decode rows the routed experts run at the memory floor of the expert weights they read: 1.5 MB per
+expert and layer, and the Marlin MoE GEMMs are 12 ms of a 33 ms step at 96 streams. Counted in serving on prose
+streams (top-8 of 256 experts), a layer reads 64 / 84 / 104 distinct experts at 24 / 48 / 96 streams, and 28 to 30
+of them at every batch size serve one (token, expert) pair of the batch. Each of those costs a full expert read
+for one row. The router's softmax is flat around the top-8 cut: the mean probabilities by rank are 0.0230 0.0172
+0.0145 0.0128 0.0116 0.0106 0.0099 0.0094 | 0.0090 0.0086 0.0083 0.0080, so the 9th expert has 96% of the 8th's
+probability and the 12th 85%.
+
+The rule. A pair whose expert no other token of the batch uses can move to an expert that at least two pairs of
+the batch use and that the token does not use yet (a candidate), if the router gives the candidate at least rho
+x the pair's probability. The moved pair takes the candidate's probability and the token's eight weights are
+renormalized, as the router does for its top-k. Of a token's one-token pairs the largest set of its least
+probable ones that can all move does, the more probable of them to the better candidates: the most probable
+pairs lose the most by moving and rarely have a candidate, so they must not take the best ones. Tokens without a
+moved pair keep ids and weights bit for bit. A candidate has two pairs that stay, so no move leaves an expert
+alone, and the expert that lost its only pair is not read at all.
+
+The gate. HQ_MOE_SHARE is `requests:rho[,requests:rho[,requests:rho]]`: a step with at least that many requests
+uses that rho, and below the first entry nothing moves (0 = off, the default; serve.sh sets 17:0.9). The model
+runner writes the number of requests of the step into an int32 on the device while it prepares the inputs, and
+the kernels read it there. FusedTopKRouter launches them in steps of up to 256 rows that can hold the first
+entry's requests (softmax scoring with renormalization, the CUDA path); padded rows of a CUDA graph carry id -1
+and have no pairs. So a request that runs alone, or with up to 15 others, is routed as without this patch, in
+its prefill and in its decode steps, whatever graph size it is padded to: repeat_check.py on a boot with 17:0.9
+reproduces the tokens and logprobs saved from a boot with HQ_MOE_SHARE=0, in MODE=conc and in MODE=mtp. The first
+version gated on the rows of the step: a prompt of 24 to 256 tokens then shared within its own prefill, and a
+request that ran alone got other logits (one-text NLL on 32-250 token chunks -0.017 to +0.004, other MTP texts).
+
+With 17:0.9 on prose streams (HQ_MOE_SHARE_STATS=n prints these counts every n steps): 26 / 34 / 41% of the
+one-token pairs move at 24 / 48 / 96 streams, 0.30 / 0.21 / 0.13 pairs per token, and a layer reads 11.7 / 12.3 /
+12.1% fewer experts.
+
+hq_moe_share.py, two launches per layer: _count_kernel (a CTA per 16 experts, no atomics) counts the pairs per
+expert, _share_kernel (a CTA per token) ranks the token's one-token pairs and its candidates and rewrites its own
+row in place. A CTA reads the counts and its own row only, so the result does not depend on the order the CTAs
+run in. 3.8 us for both at 96 rows, timed alone. The module's self-test compares ids and weights with the same rule
+in torch ops for 16-256 rows, bf16 and fp32 logits (bf16 has exact ties), int32 and int64 ids, padded rows, one to
+three entries and request counts below, at and above them: no mismatch in 400 cases (5596 rows with a moved
+pair), the weights within 2e-6, unchanged rows bit-identical, two calls identical.
+
+Quality on the 3090, MODE=conc: teacher-forced NLL with N windows of 256 tokens advancing one token per step
+(--long-prefill-token-threshold 1, bench/eval_nll_mix.py), which is the batch a decode step of N streams has.
+1344 windows, 343k tokens: 661 of books, 240 of Python, 306 of technical docs, 137 of Wikipedia. NLL with sharing
+minus NLL without, from the per-window differences; the standard error is 0.0020-0.0025 for prose and
+0.0010-0.0013 for all:
+
+  rows   rho    prose     all       code      tech      wiki
+  20     0.9    +0.0015   -0.0008   -0.0020   -0.0034   -0.0044
+  24     0.9    +0.0005   -0.0011   -0.0026   -0.0032   -0.0010
+  48     0.9    -0.0000   -0.0007   -0.0011   -0.0001   -0.0047
+  96     0.9    -0.0008   +0.0000   +0.0002   +0.0017   -0.0002
+  32     0.85   +0.0028   +0.0002   -0.0007   -0.0044   -0.0004
+  64     0.85   +0.0056   +0.0027   +0.0018   -0.0019   +0.0008
+
+A factor of 0.9 costs nothing that 343k tokens can show, in any category and at any batch size; 0.85 removes
+16-18% of the experts and costs prose 0.003 to 0.006.
+The same table for the pairing rule this patch started with (a token's r-th most probable one-token pair with its
+r-th candidate), which at 0.9 removed 7.8 / 10.2 / 10.8% of the experts where the rule above removes 12%:
+
+  rows   0.9: prose, all     0.85: prose, all    0.8: prose, all
+  24     +0.0000  -0.0002    +0.0056  +0.0025    +0.0142  +0.0068
+  32     -0.0020  -0.0019    -0.0012  -0.0018    +0.0074  +0.0035
+  48     +0.0007  -0.0004    +0.0011  -0.0002    +0.0066  +0.0029
+  64                         +0.0036  +0.0017    +0.0054  +0.0026
+  80                                             +0.0057  +0.0027
+  96                                             +0.0006  +0.0007
+
+Only prose shows a cost, and it grows with the pairs moved per token: 0.51 / 0.34 / 0.20 at 24 / 48 / 96 rows
+with that rule at 0.8, against 0.22 / 0.18 / 0.12 at 0.9.
+
+Two things about that measurement. vLLM's scheduler does not apply the prefill cap to a request that is alone,
+so of N windows sent together the first was scored in one step and N-1 advanced together: eval_nll_mix.py now
+starts each group behind a one-step request. And a routing change moves the NLL of one 256-token window by 0.03
+to 0.06 either way with a mean near zero, so the 192 windows of the mixed eval set have a standard error of
+0.0025: on them a factor of 0.8 from 24 rows looked free.
+
+Arithmetic QA (qa_eval.py, 65 questions) on one boot each, 20 runs with 65 questions at a time, 10 with 32 and 10
+with 24: with 17:0.9, 5 / 2 / 0 runs score 64/65; without sharing 3 / 2 / 0. Every miss is the same question (a
+trip of 350 minutes answered 310, the one that flipped from run to run before w8-splitk-order); one question at
+a time is 65/65 on both. The one-document NLL is that of the unshared router (1.5632 on the 56-text set), since
+its requests run alone.
+
+Speed, alternating boots (17:0.9 / off), sustained closed-loop runs of 60 s with the host at full speed, tok/s:
+
+  streams  17:0.9        0
+  96       2831, 2811    2740, 2759    +2.6%
+  64       2655, 2654    2564, 2567    +3.5%
+  48       2315, 2306    2241, 2241    +3.1%
+  32       1914, 1911    1884, 1880    +1.6%
+  24       1629, 1622    1570, 1556    +4.0%
+  20       1409, 1430    1382, 1392    +2.3%
+  16       1292, 1296    1294, 1308
+  1        189.6-189.7   189.8-190.2
+
+At 16 streams the kernels are not launched and the difference is inside the spread of the boots (earlier boots
+without sharing gave 1291-1308), as it is for a single stream.
+
+Kind: feature
+What: in a step with at least 17 requests a (token, expert) pair whose expert serves no other token of the batch moves to an expert the batch already reads, if the router gives that expert at least 0.9x the pair's probability: 12% fewer expert weights read per layer and 1.6-4.0% more tok/s at 20-96 streams, NLL unchanged on 343k tokens; a request that runs alone or with up to 15 others is routed as before (`HQ_MOE_SHARE=requests:rho,...`, 0 = off)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 3cec0325d (moe-share); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/hq_moe_share.py b/model_executor/layers/fused_moe/hq_moe_share.py
+new file mode 100644
+index 000000000..1ebdca58b
+--- /dev/null
++++ b/model_executor/layers/fused_moe/hq_moe_share.py
+@@ -0,0 +1,351 @@
++"""moe-share: a batch's one-token experts move to experts the batch already reads.
++
++At 24-96 decode rows the routed experts run at the memory floor of the expert weights they touch (1.5 MB per
++expert and layer with int4 weights), and about 30 of the experts a layer touches serve a single (token, expert)
++pair of the batch, whatever the batch size. The router's softmax is flat around the top-k cut: on prose the 9th
++expert has 96% of the 8th's probability. So a pair whose expert no other token of the batch uses can move to an
++expert that other tokens do use and that the token does not use yet (a candidate), if the router gives that
++expert at least rho x the pair's probability. The moved pair takes the new expert's probability and the token's
++weights are renormalized, as the router does for its top-k. Tokens without a moved pair keep their ids and
++weights bit for bit.
++
++Which of a token's one-token pairs move: the largest set of its least probable ones that can all move, the more
++probable of them to the better candidates. The token's most probable pairs are the ones it loses most by
++moving, and they rarely find a candidate anyway; they must not use up the best candidates.
++
++What a token is batched with now changes its routing, not only the last bits of its logits. So the rule is tied
++to the number of requests in the step, which the model runner writes before every step (set_step_requests):
++HQ_MOE_SHARE is a list of `requests:rho`, and a step with at least that many requests uses that rho. Below the
++first entry nothing moves: a request that is alone in the engine, or one of a few, gets the routing it gets
++without this module, in its prefill and in its decode steps. The router calls this for steps of up to 256 rows
++that are large enough to hold the first entry's requests (a graph padded to that size has rows with id -1, which
++have no pairs).
++
++Two launches: _count_kernel (a CTA per 16 experts, no atomics) counts the pairs per expert, _share_kernel (one CTA
++per token) ranks the token's one-token pairs and its candidates and rewrites ids and weights in place. A token's
++CTA reads the counts and its own row only, so the result does not depend on the order the CTAs run in.
++"""
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++def parse_tiers(spec: str) -> tuple[tuple[int, float], ...]:
++    """'24:0.9,48:0.85,64:0.8' -> ((24, 0.9), (48, 0.85), (64, 0.8)); '', '0': () = off."""
++    spec = spec.strip()
++    if spec in ("", "0"):
++        return ()
++    tiers = []
++    for part in spec.split(","):
++        n, _, rho = part.partition(":")
++        tiers.append((int(n), float(rho)))
++    if not (1 <= len(tiers) <= 3 and all(a[0] < b[0] for a, b in zip(tiers, tiers[1:]))
++            and tiers[0][0] >= 2 and all(0.0 <= r <= 1.0 for _, r in tiers)):
++        raise ValueError(f"HQ_MOE_SHARE={spec!r}: one to three `requests:rho` entries, requests ascending from "
++                         "2, rho in [0, 1]; 0 turns it off")
++    return tuple(tiers)
++
++
++# HQ_MOE_SHARE: (requests, rho) by rising request count; () = off
++TIERS = parse_tiers(os.environ.get("HQ_MOE_SHARE", "0"))
++MAX_ROWS = 256
++# HQ_MOE_SHARE_STATS=n: count the experts read and the pairs moved on the device and print them every n steps
++# (for a look at a workload; it adds atomics to both kernels)
++STATS_EVERY = int(os.environ.get("HQ_MOE_SHARE_STATS", "0"))
++
++# the number of requests in the current step, per device index: 0 until the runner has written it
++_STEP_REQS: dict[int, torch.Tensor] = {}
++_LAST_REQS: dict[int, int] = {}
++# HQ_MOE_SHARE_STATS: [router calls, experts read before, pairs moved, real rows, one-token pairs] since the last log
++_STATS: dict[int, torch.Tensor] = {}
++_STEPS = [0, 0]
++
++
++def _index(device) -> int:
++    d = torch.device(device)
++    return torch.cuda.current_device() if d.index is None else d.index
++
++
++def step_requests(device) -> torch.Tensor:
++    i = _index(device)
++    if i not in _STEP_REQS:
++        _STEP_REQS[i] = torch.zeros(1, dtype=torch.int32, device=torch.device("cuda", i))
++        _LAST_REQS[i] = 0
++    return _STEP_REQS[i]
++
++
++def set_step_requests(n: int, device) -> None:
++    """Called by the model runner while it prepares a step's inputs, like its padding mask: the kernels of that
++    step read the value from the device."""
++    t = step_requests(device)
++    i = _index(device)
++    if STATS_EVERY:
++        _STEPS[0] += 1
++        _STEPS[1] += n
++        if _STEPS[0] >= STATS_EVERY and i in _STATS:
++            calls, before, moved, rows, singles = _STATS[i].tolist()[:5]
++            _STATS[i].zero_()
++            if calls:
++                print(f"moe-share stats: {_STEPS[0]} steps, {_STEPS[1] / _STEPS[0]:.1f} requests per step, {calls} "
++                      f"router calls: {rows / calls:.1f} rows, {before / calls:.1f} experts read, "
++                      f"{moved / calls:.2f} moved ({100 * moved / max(before, 1):.1f}%), "
++                      f"{singles / max(rows, 1):.3f} one-token pairs and {moved / max(rows, 1):.3f} moves per row",
++                      flush=True)
++            _STEPS[0] = _STEPS[1] = 0
++    if _LAST_REQS[i] != n:
++        t.fill_(n)
++        _LAST_REQS[i] = n
++
++
++def _stats(device) -> torch.Tensor:
++    i = _index(device)
++    if i not in _STATS:
++        _STATS[i] = torch.zeros(8, dtype=torch.int32, device=torch.device("cuda", i))
++    return _STATS[i]
++
++
++# (experts per CTA, routed pairs per iteration, num_warps) of the count kernel
++COUNT_CFG = (16, 256, 4)
++
++
++@triton.jit
++def _count_kernel(ids_ptr, cnt_ptr, stats_ptr, numel, E: tl.constexpr, EB: tl.constexpr, CH: tl.constexpr,
++                  STATS: tl.constexpr):
++    # CTA b counts the pairs of experts [b * EB, (b + 1) * EB): no atomics, nothing to zero first
++    e = tl.program_id(0) * EB + tl.arange(0, EB)
++    acc = tl.zeros([EB], dtype=tl.int32)
++    for c in range(0, numel, CH):
++        i = c + tl.arange(0, CH)
++        x = tl.load(ids_ptr + i, mask=i < numel, other=-1).to(tl.int32)
++        acc += tl.sum((x[:, None] == e[None, :]).to(tl.int32), 0)
++    tl.store(cnt_ptr + e, acc, mask=e < E)
++    if STATS:
++        tl.atomic_add(stats_ptr + 1, tl.sum(((acc > 0) & (e < E)).to(tl.int32), 0))
++        if tl.program_id(0) == 0:
++            tl.atomic_add(stats_ptr, 1)
++
++
++@triton.jit
++def _share_kernel(logits_ptr, ids_ptr, w_ptr, cnt_ptr, reqs_ptr, stats_ptr, stride_l, r0, f0, r1, f1, r2, f2,
++                  E: tl.constexpr, EP: tl.constexpr, K: tl.constexpr, STATS: tl.constexpr):
++    t = tl.program_id(0)
++    k = tl.arange(0, K)
++    own = tl.load(ids_ptr + t * K + k).to(tl.int32)
++    valid = (own >= 0) & (own < E)                       # padded rows carry -1
++    own_c = tl.where(valid, own, 0)
++    single = valid & (tl.load(cnt_ptr + own_c) == 1)
++    n_single = tl.sum(single.to(tl.int32), 0)
++    reqs = tl.load(reqs_ptr)                             # requests in the step: below r0 nothing moves
++    if STATS:
++        tl.atomic_add(stats_ptr + 3, tl.sum(valid.to(tl.int32), 0) // K)
++        tl.atomic_add(stats_ptr + 4, n_single)
++    if (n_single > 0) & (reqs >= r0):
++        e = tl.arange(0, EP)
++        x = tl.load(logits_ptr + t * stride_l + e, mask=e < E, other=float("-inf")).to(tl.float32)
++        mx = tl.max(x, 0)
++        p = tl.exp(x - mx)                               # the weights only need probability ratios
++        cnt = tl.load(cnt_ptr + e, mask=e < E, other=0)
++        rho_t = tl.where(reqs >= r2, f2, tl.where(reqs >= r1, f1, f0))
++        p_own = tl.exp(tl.load(logits_ptr + t * stride_l + own_c).to(tl.float32) - mx)
++        # the token's one-token pairs by falling probability: rank 0 is the most probable one
++        s = tl.where(single, p_own, -1.0)
++        ahead = (s[None, :] > s[:, None]) | ((s[None, :] == s[:, None]) & (k[None, :] < k[:, None]))
++        rank = tl.sum(ahead.to(tl.int32), 1)
++        # candidates: experts with at least two pairs in the batch that this token does not use. The best
++        # n_single of them, best first
++        mine = tl.sum((own[:, None] == e[None, :]).to(tl.int32), 0) > 0
++        cand = tl.where((cnt >= 2) & (e < E) & (mine == 0), p, -1.0)
++        cv = tl.full([K], -1.0, dtype=tl.float32)
++        ci = tl.zeros([K], dtype=tl.int32)
++        for r in range(0, n_single):
++            v = tl.max(cand, 0)
++            i = tl.argmax(cand, 0)                       # ties: the lowest expert id
++            cv = tl.where(k == r, v, cv)
++            ci = tl.where(k == r, i.to(tl.int32), ci)
++            cand = tl.where(e == i, -1.0, cand)
++        # the largest set of the least probable pairs that can all move: drop the d most probable ones, for the
++        # smallest d that leaves every other pair a candidate of at least rho x its probability. The pair of rank q
++        # gets candidate q - d, so the more probable of the moving pairs get the better candidates
++        d = n_single
++        for dd in range(0, n_single):
++            c_dd = tl.sum(tl.where((rank - dd)[:, None] == k[None, :], cv[None, :], 0.0), 1)
++            fails = single & (rank >= dd) & ((c_dd <= 0.0) | (c_dd < rho_t * p_own))
++            d = tl.minimum(d, tl.where(tl.sum(fails.to(tl.int32), 0) == 0, dd, n_single))
++        if d < n_single:
++            pick = (rank - d)[:, None] == k[None, :]
++            ok = single & (rank >= d)
++            new_p = tl.where(ok, tl.sum(tl.where(pick, cv[None, :], 0.0), 1), p_own)
++            new_id = tl.where(ok, tl.sum(tl.where(pick, ci[None, :], 0), 1), own)
++            tl.store(ids_ptr + t * K + k, new_id.to(ids_ptr.dtype.element_ty))
++            tl.store(w_ptr + t * K + k, (new_p / tl.sum(new_p, 0)).to(w_ptr.dtype.element_ty))
++            if STATS:
++                tl.atomic_add(stats_ptr + 2, n_single - d)
++
++
++def hq_moe_share(logits: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, num_experts: int,
++                 tiers: tuple[tuple[int, float], ...], reqs: torch.Tensor | None = None) -> None:
++    """In place on topk_ids [T, K] and topk_weights [T, K] (the router's renormalized softmax top-k of logits).
++    Rows with ids -1 are graph padding. tiers: (requests, rho) by rising requests, as parse_tiers returns them.
++    reqs: int32 [1] on the device, the number of requests in the step (default: what the runner wrote)."""
++    T, K = topk_ids.shape
++    (r0, f0), (r1, f1), (r2, f2) = (tuple(tiers) + (tiers[-1],) * 2)[:3]
++    if reqs is None:
++        reqs = step_requests(topk_ids.device)
++    assert logits.shape == (T, num_experts) and logits.stride(1) == 1
++    assert topk_ids.is_contiguous() and topk_weights.is_contiguous()
++    ep = max(16, triton.next_power_of_2(num_experts))
++    cnt = torch.empty(num_experts, dtype=torch.int32, device=topk_ids.device)
++    eb, ch, nw = COUNT_CFG
++    stats = _stats(topk_ids.device) if STATS_EVERY else cnt
++    _count_kernel[(triton.cdiv(num_experts, eb),)](topk_ids, cnt, stats, T * K, E=num_experts, EB=eb, CH=ch,
++                                                   STATS=STATS_EVERY > 0, num_warps=nw)
++    _share_kernel[(T,)](logits, topk_ids, topk_weights, cnt, reqs, stats, logits.stride(0), r0, f0, r1, f1, r2, f2,
++                        E=num_experts, EP=ep, K=K, STATS=STATS_EVERY > 0, num_warps=4)
++
++
++def share_ref(logits: torch.Tensor, w: torch.Tensor, ids: torch.Tensor, E: int, rho: float):
++    """The same rule in torch ops, for the self-test (real rows only)."""
++    T, K = ids.shape
++    idl = ids.long()
++    x = logits.float()
++    p = torch.exp(x - x.max(1, keepdim=True).values)
++    cnt = torch.zeros(E, device=ids.device).index_add_(0, idl.flatten(), torch.ones(T * K, device=ids.device))
++    praw = p.gather(1, idl)
++    single = cnt[idl] == 1
++    cand = p.masked_fill(~(cnt >= 2)[None, :], -1.0).scatter(1, idl, -1.0)
++    cv, ci = cand.sort(dim=1, descending=True, stable=True)
++    cv, ci = cv[:, :K], ci[:, :K]
++    sv, si = torch.where(single, praw, torch.full_like(praw, -1.0)).sort(dim=1, descending=True, stable=True)
++    # drop the d most probable one-token pairs, for the smallest d that lets all the others move
++    q = torch.arange(K, device=ids.device)[None, :]
++    n = (sv > 0).sum(1)
++    d = n.clone()
++    for dd in range(K - 1, -1, -1):
++        c = torch.full_like(cv, -1.0)
++        c[:, dd:] = cv[:, :K - dd]
++        fails = (sv > 0) & (q >= dd) & ((c <= 0) | (c < rho * sv))
++        d = torch.where(~fails.any(1) & (dd < n), torch.full_like(d, dd), d)
++    idx = (q - d[:, None]).clamp(min=0)
++    ok = (sv > 0) & (q >= d[:, None])
++    cv, ci = cv.gather(1, idx), ci.gather(1, idx)
++    ids2 = ids.scatter(1, si, torch.where(ok, ci.to(ids.dtype), ids.gather(1, si)))
++    p2 = praw.scatter(1, si, torch.where(ok, cv, praw.gather(1, si)))
++    w2 = torch.where(ok.any(1, keepdim=True), p2 / p2.sum(1, keepdim=True), w.float()).to(w.dtype)
++    return w2, ids2
++
++
++if __name__ == "__main__":
++    torch.manual_seed(0)
++    E, K, dev = 256, 8, "cuda"
++
++    def case(T, trial, dtype=torch.int32, pad=0):
++        # flat logits with a few shared directions, like the router's; bf16 logits have many exact ties
++        base = torch.randn(4, E, device=dev) * 0.6
++        mix = torch.softmax(torch.randn(T, 4, device=dev) * 2.0, -1)
++        logits = (mix @ base + torch.randn(T, E, device=dev) * (0.15 + 0.1 * trial)).to(
++            torch.bfloat16 if trial % 2 else torch.float32).contiguous()
++        p = torch.softmax(logits.float(), -1)
++        w0, ids0 = p.topk(K, dim=1)
++        w0 = (w0 / w0.sum(1, keepdim=True)).contiguous()
++        ids0 = ids0.to(dtype).contiguous()
++        if pad:                                          # graph padding: the last rows carry -1
++            ids0[T - pad:] = -1
++        return logits, w0, ids0
++
++    assert parse_tiers("0") == () and parse_tiers("24:0.9,48:0.85,64:0.8") == ((24, 0.9), (48, 0.85), (64, 0.8))
++    reqs = torch.zeros(1, dtype=torch.int32, device=dev)
++    bad = moved_rows = 0
++    for T in (16, 17, 24, 48, 64, 96, 128, 256):
++        for rho in (0.95, 0.8, 0.7, 0.3, 0.0):
++            for trial in range(10):
++                pad = (0, 0, 0, 0, 0, 3, T - 15, T - 16, 0, 0)[trial]    # trials 6, 7: 15 and 16 real rows
++                n = T - pad
++                # (tiers, requests in the step, the rho that must apply; None: nothing may move)
++                tiers, nreq, want = (
++                    (((2, rho),), n, rho), (((2, rho),), n, rho),
++                    (((2, 0.9), (n + 1, rho)), n, 0.9),              # below the second entry
++                    (((2, 0.9), (n, rho)), n, rho),                  # at the second entry
++                    (((2, rho),), n, rho), (((2, rho),), n, rho),
++                    (((16, rho),), 15, None), (((16, rho),), 16, rho),
++                    (((2, 0.95), (3, 0.9), (n, rho)), n, rho),       # three entries, the last applies
++                    (((2, rho),), 1, None),                          # one request: T rows of its own prefill
++                )[trial]
++                logits, w0, ids0 = case(T, trial, torch.int64 if trial == 4 else torch.int32, pad)
++                if want is not None:                     # the reference on the real rows
++                    wr, idr = share_ref(logits[:n], w0[:n], ids0[:n], E, want)
++                    wr = torch.cat([wr, w0[n:]])
++                    idr = torch.cat([idr, ids0[n:]])
++                else:
++                    wr, idr = w0, ids0
++                reqs.fill_(nreq)
++                w1, id1 = w0.clone(), ids0.clone()
++                hq_moe_share(logits, w1, id1, E, tiers, reqs)
++                w2, id2 = w0.clone(), ids0.clone()
++                hq_moe_share(logits, w2, id2, E, tiers, reqs)
++                same_ids = bool((id1 == idr).all())
++                werr = (w1 - wr).abs().max().item()
++                kept = (id1 == ids0).all(1)
++                moved_rows += int((~kept).sum())
++                keep_bits = bool((w1[kept] == w0[kept]).all())
++                repeat = bool((id1 == id2).all()) and bool((w1 == w2).all())
++                if not (same_ids and werr < 2e-6 and keep_bits and repeat):
++                    bad += 1
++                    print(f"MISMATCH T={T} rho={rho} trial={trial}: ids {same_ids} werr {werr:.2e} "
++                          f"kept-bits {keep_bits} repeat {repeat}")
++        logits, w0, ids0 = case(T, 0)
++        reqs.fill_(T)
++        line = f"T={T}: distinct experts {ids0.unique().numel()}"
++        for rho in (0.95, 0.9, 0.8, 0.0):
++            w1, id1 = w0.clone(), ids0.clone()
++            hq_moe_share(logits, w1, id1, E, ((2, rho),), reqs)
++            line += f", rho {rho}: {id1.unique().numel()} ({int((id1 != ids0).sum())} pairs moved)"
++        print(line)
++    print(f"mismatches: {bad} ({moved_rows} rows with a moved pair over all cases)")
++
++    def bench(f, it=300):
++        for _ in range(3):
++            f()
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g):
++            f()
++        torch.cuda.synchronize()
++        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++        a.record()
++        for _ in range(it):
++            g.replay()
++        b.record()
++        torch.cuda.synchronize()
++        return a.elapsed_time(b) / it * 1000
++
++    set_step_requests(5, dev)                            # the runner's path: its own tensor, written on change
++    set_step_requests(5, dev)
++    assert int(step_requests(dev)) == 5 and step_requests(torch.device("cuda", 0)) is step_requests("cuda")
++    cfgs = [COUNT_CFG]
++    if os.environ.get("SWEEP") == "1":
++        cfgs = [(eb, ch, nw) for eb in (8, 16, 32, 64) for ch in (32, 64, 128, 256) for nw in (1, 2, 4, 8)
++                if 16 <= eb * ch // (32 * nw) <= 128]
++    for T in (16, 24, 48, 96, 128, 256):
++        logits, w0, ids0 = case(T, 0)
++        cnt = torch.empty(E, dtype=torch.int32, device=dev)
++        ws, idw = w0.clone(), ids0.clone()
++        ref = torch.bincount(ids0.flatten().long(), minlength=E).int()
++        res = []
++        for eb, ch, nw in cfgs:
++            f = lambda: _count_kernel[(triton.cdiv(E, eb),)](ids0, cnt, cnt, T * K, E=E, EB=eb, CH=ch, STATS=False,
++                                                             num_warps=nw)
++            t = bench(f)
++            assert bool((cnt == ref).all()), (eb, ch, nw)
++            res.append((t, (eb, ch, nw)))
++        res.sort()
++
++        reqs.fill_(T)
++
++        def both():
++            idw.copy_(ids0)
++            hq_moe_share(logits, ws, idw, E, ((2, 0.9),), reqs)
++        tcp = bench(lambda: idw.copy_(ids0))
++        print(f"T={T}: count " + "  ".join(f"{c}: {t:.1f}" for t, c in res[:5]) +
++              (f"  ... worst {res[-1][1]}: {res[-1][0]:.1f}" if len(res) > 5 else "") +
++              f" us; count + share {bench(both) - tcp:.1f} us (ids copy {tcp:.1f} us)")
+diff --git a/model_executor/layers/fused_moe/router/fused_topk_router.py b/model_executor/layers/fused_moe/router/fused_topk_router.py
+index aad859f21..4b4a9203a 100644
+--- a/model_executor/layers/fused_moe/router/fused_topk_router.py
++++ b/model_executor/layers/fused_moe/router/fused_topk_router.py
+@@ -7,6 +7,7 @@
+ import vllm._custom_ops as ops
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.distributed.eplb.eplb_state import EplbLayerState
++from vllm.model_executor.layers.fused_moe import hq_moe_share as _hq_share
+ from vllm.model_executor.layers.fused_moe.config import (
+     RoutingMethodType,
+     get_routing_method_type,
+@@ -16,6 +17,13 @@
+     get_moe_padding_mask,
+ )
+ 
++# HyperQwen moe-share: HQ_MOE_SHARE=requests:rho[,requests:rho[,requests:rho]] (0 = off). In a step with at least
++# that many requests a (token, expert) pair whose expert serves no other token of the batch moves to the token's
++# best expert that other tokens already use, if that expert's router probability is at least rho x the pair's
++# (hq_moe_share.py). The kernels go into steps of up to 256 rows that can hold the first entry's requests; they
++# read the step's request count at run time, so a smaller batch in a padded graph is left alone.
++_HQ_SHARE_TIERS = _hq_share.TIERS
++
+ 
+ def vllm_topk_softmax(
+     topk_weights: torch.Tensor,
+@@ -258,4 +266,20 @@
+             scoring_func=self.scoring_func,
+         )
+ 
++        if (
++            _HQ_SHARE_TIERS
++            and _HQ_SHARE_TIERS[0][0] <= topk_ids.shape[0] <= _hq_share.MAX_ROWS
++            and self.scoring_func == "softmax"
++            and self.renormalize
++            and topk_ids.is_cuda
++            and not rocm_aiter_ops.is_fused_moe_enabled()
++        ):
++            _hq_share.hq_moe_share(
++                router_logits.contiguous(),
++                topk_weights,
++                topk_ids,
++                self.global_num_experts,
++                _HQ_SHARE_TIERS,
++            )
++
+         return topk_weights, topk_ids
+diff --git a/v1/worker/gpu/model_runner.py b/v1/worker/gpu/model_runner.py
+index c1b9050e8..dfd753e03 100644
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -53,6 +53,7 @@
+ )
+ from vllm.forward_context import BatchDescriptor, set_forward_context
+ from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe import hq_moe_share as _hq_share
+ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+     initialize_mamba_ssu_backend,
+@@ -1510,6 +1511,9 @@
+             idx_mapping_np, device=self.device, dtype=torch.int64
+         )
+         num_reqs = len(req_ids)
++        if _hq_share.TIERS:
++            # moe-share's thresholds count the requests of the step
++            _hq_share.set_step_requests(num_reqs, self.device)
+ 
+         # Get the number of draft tokens for each request.
+         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
