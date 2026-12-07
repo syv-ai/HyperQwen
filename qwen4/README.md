@@ -1,7 +1,76 @@
 # Qwen4-35B-A3B on one 24 GB SM86 card (RTX 3090)
 
+[Quick start](#quick-start) · [Results](#results) · [Stack](#stack) · [Checkpoint](#checkpoint) ·
+[Serving](#serving) · [Other cards](#on-other-cards-and-shared-cards) · [Benchmarks](#benchmarks) ·
+[Tried and rejected](#tried-and-rejected) · [← main README](../README.md)
+
+**On an RTX 3090 at 270 W: about 2,820 tok/s over 96 concurrent requests, and 207-226 tok/s for one user on prose (301-320 on math and code).**
+
 A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `docker/requirements.txt`, so this
 directory carries its own base, patch series, converter, launcher and benchmarks. Nothing here touches `patches/`.
+
+## Quick start
+
+What you need:
+
+- One 24 GB NVIDIA card. The numbers on this page are from an RTX 3090; the RTX 3090 Ti, 4090 and 5090 run the
+  same recipe (field reports below).
+- Linux, or WSL2, with a driver for CUDA 13 (tested: 615) and a CUDA toolkit whose `nvcc` is on `PATH`: the
+  first boot compiles one module with it.
+- [uv](https://docs.astral.sh/uv/), `git` and GNU `patch`.
+- 40 GB of free host memory while it serves: the 20 GB n-gram table and the token embedding stay in host memory.
+- 110 GB of disk for the whole path: 44 GB for the download, 21 GB for each of the two converted checkpoints
+  and 20 GB for the n-gram table they share. The download can go once both are converted, unless you want the
+  int4 step below.
+
+```bash
+git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
+
+# 1. the vLLM nightly wheel and this track's patches, in a venv of their own
+VENV=$PWD/venv-qwen4 bash qwen4/install.sh
+source venv-qwen4/bin/activate
+
+# 2. download the NVFP4 release and convert it (on the CPU, a few minutes per checkpoint)
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
+python qwen4/scripts/convert_q4.py models/Qwen4-35B-A3B-NVFP4 models/q4-sm86-v2  --mtp drop  --lm-head int8 --embed nvfp4 --dense int8
+python qwen4/scripts/convert_q4.py models/Qwen4-35B-A3B-NVFP4 models/q4-sm86-v2m --mtp quant --lm-head int8 --embed nvfp4 --dense int8
+
+# 3. serve one of the two modes (a card runs one at a time)
+MODE=conc MODEL=$PWD/models/q4-sm86-v2  bash qwen4/serve.sh    # many requests at once
+MODE=mtp  MODEL=$PWD/models/q4-sm86-v2m bash qwen4/serve.sh    # one user, the fastest single answer
+```
+
+The server listens on `127.0.0.1:8000` once it logs `Application startup complete.`, and `[qwen4 warm-up] done`
+follows when the first-use kernels are compiled (on our 3090 box with the kernel caches filled: two minutes to the first line and 5 s more to the second; a first boot fills the caches and takes longer). It is `vllm serve`'s OpenAI API with the model name
+`qwen4`, with tool calling on:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4", "max_tokens": 200,
+  "messages": [{"role": "user", "content": "Explain what a mixture-of-experts layer does, in three sentences."}],
+  "chat_template_kwargs": {"enable_thinking": false}}'
+```
+
+| you want | start it with |
+|---|---|
+| the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
+| the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 2 requests at a time, 4096 tokens each |
+| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 189 tok/s in `MODE=conc` and 273 in `MODE=mtp`; four 13k-token prompts at once fit in `MODE=conc`, and for `MODE=mtp` see the known issue under [Results](#results)) |
+| to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
+| another port | `PORT=8001` in front |
+| the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
+
+Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
+under [Serving](#serving).
+
+**The int4 step.** The two GDN projections of every layer can run in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](#results) has the numbers with and without it). It needs a GPTQ sidecar, made once from a calibration run over text of your own: the three commands are under [Checkpoint](#checkpoint), and `serve.sh` uses the sidecar as soon as it is in the checkpoint directory. The sidecar behind the numbers on this page is not published yet.
+
+**Updating.** The patches are applied to the venv's vLLM, and `apply.sh` refuses a venv that carries another
+series. After a `git pull` that changes `qwen4/patches/`, make the venv again (remove `venv-qwen4`, rerun
+`install.sh`); the converted checkpoints stay as they are unless the converter changed.
+
+**If the first boot fails**, see [On other cards and shared cards](#on-other-cards-and-shared-cards): an old
+system `nvcc`, a card that other processes use and a memory-capped container are the cases reviewers ran into.
 
 ## Results
 
