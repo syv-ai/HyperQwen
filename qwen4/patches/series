@@ -32,3 +32,4 @@ w8-splitk-order.patch
 moe-align-order.patch
 mamba-md-reuse.patch
 moe-share.patch
+gdn-replay-conv-window.patch

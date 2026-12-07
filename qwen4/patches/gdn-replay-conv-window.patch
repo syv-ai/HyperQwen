@@ -1,0 +1,71 @@
+With HQ_GDN_REPLAY=1 (gdn-spec-replay) a request has one GDN state block instead of 1 + K, and
+get_mamba_num_speculative_blocks returns 0. The conv state keeps its kernel-1 + K columns: a verify step shifts
+the window in place, and the next step reads it at the offset of the tokens that were accepted.
+QwenGatedDeltaNetAttention sized that window from the state-index table
+(max_query_len=spec_state_indices_tensor.size(-1)). The table has 1 + K columns only while it is the builder's
+FULL-graph buffer. In a step that is not staged for a FULL graph, which is a step that also carries a prefill
+row and every step in eager mode, it is a slice of the block table and has one column. causal_conv1d_update then
+compiled for a window of one token (NP2_STATELEN 4 with the kernel-4 conv) and ran it on rows of three: the
+outputs of the step were right and the first two inputs of the window were stored, the third was not. When both
+drafts were accepted the next step read columns 2-4, and column 4 held what the slot's last FULL-graph step, or
+its previous request, had left there. The newest of the three conv taps was wrong for the next tokens in all 30
+GDN layers, and the delta rule wrote the result into the recurrent state.
+
+What it looked like. MODE=mtp, two requests whose prompts overlap: the one that finishes its prompt first decodes
+its first tokens in steps that also carry the other's prefill chunks. Its answer began with the right words and
+turned into confident nonsense ("The provided text is" and then "- a bottom line the plan of work to make the
+window built over"), with normal logprobs from the server for those tokens. A request that runs alone never meets
+such a step, so QA, NLL, repeat_check.py and the single-stream numbers did not see it, and MODE=conc has no
+speculative rows. Two predictions from the cause held before the fix was written: with --enforce-eager both
+requests of a pair came back corrupted, also the one that decoded alone, and with K=1 none did (a window of two
+fits the size it was compiled for).
+
+The fix sizes the window as 1 + num_spec whatever the width of the table, as mamba_mixer2.py does for ReplaySSM.
+In a FULL-graph step that is the value it had: the same kernel variant, and for a request alone the same tokens
+and logprobs as before (repeat_check.py 3 80 with COMPARE= against a run saved before the fix: every run of all six
+prompts matches it, with and without logprobs).
+
+Measured on the 3090 with qwen4/bench/overlap_check.py of the HyperQwen repo, which sends the requests together
+and then has the server score every answer with nothing else running (NLL of the answer's tokens after its
+prompt, and the worst mean over 16 consecutive tokens). MODE=mtp, K=2, 160 answer tokens, greedy:
+
+                                         before                          after
+  MML=32768 SEQS=4, 2 x 13k tokens       3 of 3 runs: NLL 3.1-3.8,       4 runs, 8 answers: 0.20-0.32,
+                                         worst 16: 8.8-11.1              worst 16: 0.38-0.71
+  defaults (2 seqs, 4096), 2 x 3.5k      3 of 3 runs: NLL 2.7-4.3,       4 runs, 8 answers: 0.14-0.34,
+                                         worst 16: 7.9-8.8               worst 16: 0.35-0.78
+
+"Before" is the request that decoded next to the other's prompt; the other one scored 0.19-0.24 in every run, and
+the alone answers 0.16-0.36 on both builds.
+After the fix also: 4 x 13k tokens (8 answers, 0.22-0.29), 4 x 1k (12 answers, 0.17-0.40), 2 x 13k sent 3 s apart
+(0.19-0.32), 2 x 1.5k (0.27-0.31), and 2 x 13k with --enforce-eager (0.24-0.30): 48 answers, 29 of them from a
+request that decoded next to a prompt, none above its alone answer by more than 0.14 in NLL or 0.32 in its worst
+window. MODE=conc for reference: 2 and 8 x 1.8k tokens, 22 answers, 0.24-0.43.
+On the fixed build: QA 65/65, al_eval.py prose 223 / math 305 / code 314 tok/s (AL 1.70 / 2.59 / 2.50), as before.
+
+Kind: fix
+What: fix for gdn-spec-replay: the conv window of a speculative row is 1 + K tokens also in steps that are not staged for a FULL graph (a step with a prefill, eager mode); it was sized from a one-column table there, the last draft's conv input was not stored, and in `MODE=mtp` a request that decoded next to another request's prefill could return corrupted text
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed with gdn-spec-replay
+
+--- exported from 1a5576c76 (gdn-replay-conv-window); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 9713b7e6e..4f41823bf 100644
+--- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -2328,7 +2328,12 @@
+                 ],
+                 num_accepted_tokens=num_accepted_tokens,
+                 query_start_loc=spec_query_start_loc,
+-                max_query_len=spec_state_indices_tensor.size(-1),
++                # HyperQwen (gdn-replay-conv-window): the window is 1 + num_spec tokens whatever the number
++                # of state blocks. With one block per request (gdn-spec-replay, ReplaySSM) the table has one
++                # column unless the step is staged for a FULL graph, and a window sized from it stores the
++                # first two tokens of a three-token window only: after a step with a prefill in it (or any
++                # step in eager mode) that accepted both drafts, the next token read a stale conv input.
++                max_query_len=max(spec_state_indices_tensor.size(-1), self.num_spec + 1),
+                 validate_data=False,
+             )
+ 

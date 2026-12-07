@@ -55,7 +55,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 |---|---|
 | the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 2 requests at a time, 4096 tokens each |
-| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 189 tok/s in `MODE=conc` and 273 in `MODE=mtp`; four 13k-token prompts at once fit in `MODE=conc`, and for `MODE=mtp` see the known issue under [Results](#results)) |
+| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 189 tok/s in `MODE=conc` and 273 in `MODE=mtp`; four 13k-token prompts at once fit in either) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
@@ -83,14 +83,12 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 | single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-226 tok/s, math 301-308, code 309-320 (AL 1.70 / 2.59 / 2.50), TTFT ~80 ms |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65 one question at a time; with 32 or 65 at a time one borderline question (350, answered 310) flips in about one run in five, with `moe-share` and without; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections); with 20-96 unrelated texts in every step the NLL of 343k tokens stays within 0.002 of the unshared router's (`moe-share`) |
 
-**Known issue in `MODE=mtp`: overlapping requests** (found 2026-12-07; it has been there since the mode was
-added). When two requests overlap in their prefill, the answer of the one that finishes its prompt first can be
-corrupted: a few fluent words, then confident nonsense. On the 3090 at `serve.sh` defaults, two prompts of 3.5k
-tokens sent together corrupted the first answer in 2 runs of 2, and four prompts of 1k tokens corrupted 2 answers
-of 4; with `MML=32768 SEQS=4`, two prompts of 13k tokens did in 2 runs of 3. Clean in the same sessions: requests
-one at a time, prompts short enough to prefill in one step together (four of 235 tokens), a request that arrives
-after the previous prompt is done, and `MODE=conc` (four of 13k tokens). Until it is fixed, do not send
-`MODE=mtp` a second request while the first is still reading its prompt.
+**If you serve `MODE=mtp` to more than one request at a time, update to `gdn-replay-conv-window`** (2026-12-07).
+Before it, a request that decoded while another request's prompt was still being read could return a few right
+words and then confident nonsense; the mode had that from the start. Requests one at a time, which is what
+every MTP number on this page measures, and `MODE=conc` were not affected. With the fix
+`bench/overlap_check.py` flags none of 48 answers (2 and 4 prompts of 1k to 13k tokens at once, 29 of them from
+a request that decoded next to another one's prompt); before it, that request was flagged in 3 runs of 3.
 
 Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
 prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
@@ -129,8 +127,8 @@ prefill chunks:
 | mtp | 4 x 13096-17210 | 3.39 s (5.70) | 80 (47) | 148 |
 | mtp | 1 x 26256 | 2.15 s | 263 | |
 
-The `mtp` rows with four streams are speeds: prompts that overlap like these are what the known issue above is
-about.
+The `mtp` rows with four streams were measured before `gdn-replay-conv-window`: they are speeds (the fix does
+not change the work of a step), and their answers were not checked.
 
 ## Stack
 
@@ -185,6 +183,7 @@ re-export and may be edited; the hunks may not.
 | moe-align-order | fix for stock vLLM: MoE token sort with a fixed row order above 32 routed rows. vLLM's counting sort leaves each expert's rows in the order its CUDA blocks win an atomic (above 256 routed rows, 33 tokens at top-8: a different order on every call), and Marlin's MoE result follows that order in its last bits. Same layout, two launches: 3.9-4.8 us against vLLM's 4.9-5.5 at 5-128 tokens, 0.1-0.4 us more at 192-256 | `HQ_MOE_ALIGN` (1; `small`: vLLM's sort above 32 routed rows; 0: vLLM's sort) |
 | mamba-md-reuse | the 16 Mamba-type KV groups (15 GDN pairs, the PLE state) keep the attention metadata of the step before on a FULL-graph decode step with the same batch; their builders restaged the same state indices every step. 1.4 ms less engine-thread work per step (2.0 ms with MTP): at one stream the thread is busy for 3.5 ms of a 5.2 ms step, not 4.8. tok/s moves only when the host is the limit: with the engine pinned to one core next to two busy loops, one stream runs at 91-94 tok/s against 73 | `HQ_MD_REUSE` (1; `check` rebuilds and asserts the reused metadata is equal; 0) |
 | moe-share | in a step with at least 17 requests a (token, expert) pair whose expert serves no other token of the batch moves to an expert the batch already reads, if the router gives that expert at least 0.9x the pair's probability. 28-30 of the 64-104 experts a layer reads at 24-96 streams serve one pair, and each costs a full 1.5 MB read: 12% fewer expert weights per layer, 1.6-4.0% more tok/s at 20-96 streams, NLL unchanged on 343k tokens in every kind of text. A request that runs alone or with up to 15 others is routed bit for bit as before | `HQ_MOE_SHARE` (0; serve.sh: `17:0.9`), `HQ_MOE_SHARE_STATS` |
+| gdn-replay-conv-window | fix for gdn-spec-replay: in a step that also carries a prefill, and in every step in eager mode, the conv state of a speculative row stored two of the three tokens of its window, so after a step that accepted both drafts the next token read a stale conv input. In `MODE=mtp` the answer of a request that decoded while another request's prompt was being read began with the right words and turned into confident nonsense. Requests one at a time, `MODE=conc` and `K=1` were not affected | - |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -325,6 +324,11 @@ From the PR #499 field reports:
 - `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses,
   `CONC=24` asks 24 questions at a time). `eval_nll.py` scores each file in windows of the server's context
   (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
+- `overlap_check.py [PROMPT_TOKENS [STREAMS [RUNS [FILE...]]]]`: requests whose prompts overlap, which no test
+  with one request at a time covers. Each request first runs alone, then all are sent together, and every
+  answer is scored by the server with nothing else running (the NLL of its tokens after its prompt, as a mean
+  and as the worst 16 consecutive tokens). An overlapping answer may differ from the alone answer, since
+  batching changes the last bits, but it has to score like it. Exits 1 otherwise.
 - `eval_nll_mix.py N FILE...`: the NLL with N texts in every step. On a server started with
   `--long-prefill-token-threshold 1` each of N windows advances one token per step, which is the batch a decode
   step of N streams has; `eval_nll.py` only ever puts rows of one text in a step. Each group of N starts behind
@@ -354,8 +358,13 @@ spread. With a starved engine (the engine process pinned to one core next to two
 91-94 tok/s with the reuse and 73 without; 96 streams do not change (2496 against 2499-2515, the host work still
 fits inside the GPU step), and MTP scatters too much to call (54-114 against 38-86 over six runs each).
 
-Greedy decoding repeats: a request sent while nothing else runs returns the same tokens and the same logprobs
-every time, in both modes (`repeat_check.py`: every check passes, also with other requests between the runs).
+Greedy decoding repeats up to 2,048 tokens of context: a request sent while nothing else runs returns the same
+tokens and the same logprobs every time, in both modes (`repeat_check.py`: every check passes, also with other
+requests between the runs). Above 2,048 tokens it does not yet. From the first position where the sparse
+attention selects 512 of more than 512 key blocks, two identical requests differ: a 13k-token prompt scored three
+times gave an NLL of 1.644, 1.650 and 1.645, with nearly every position after token 2,049 different, and greedy
+answers to it part after 6 to 41 tokens (found 2026-12-07 in both modes; the answers score alike, the cause is
+being isolated).
 Before `w8-splitk-order` and `moe-align-order` it did not. In 40 identical runs the first token's top-5 logprobs
 took 20 to 40 distinct values, one `qa_eval.py` question was answered 350 in 34 runs and 310 in 6 (the 64/65 that
 showed up now and then), and 200-token continuations differed in every run. Both causes were atomics that leave an
