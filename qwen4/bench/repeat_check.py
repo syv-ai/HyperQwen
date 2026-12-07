@@ -8,11 +8,18 @@ are 20 to 1300 tokens long: the MoE token sort changes kernel at 33 tokens, the 
 prompt above 1024 tokens is prefilled in two chunks. OTHER=k sends an unrelated request before every k-th run. PORT
 as for serve.sh. Requests that run at the same time are not covered: what a request is batched with changes the
 last bits of its logits.
+
+SAVE=file writes each prompt's result, COMPARE=file checks against an earlier run: two boots that differ only in a
+host-side knob (HQ_KV_ALLOC_FAST, HQ_MD_REUSE, WARMUP) must agree to the last digit. A different kernel config,
+card or checkpoint legitimately does not.
 """
 import json, os, sys, urllib.request
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 T = int(sys.argv[2]) if len(sys.argv) > 2 else 48
 OTHER = int(os.environ.get("OTHER", "0"))
+SAVE, COMPARE = os.environ.get("SAVE"), os.environ.get("COMPARE")
+base = json.load(open(COMPARE)) if COMPARE else None
+saved = {}
 URL = f"http://127.0.0.1:{os.environ.get('PORT', '8000')}/v1/chat/completions"
 DOC = [f"Section {i}: the {w} subsystem keeps {i * 7 % 13 + 2} queues and reports status code {i * 31 % 97}."
        for i, w in enumerate(("ingest", "routing", "billing", "audit", "cache", "scheduler", "telemetry") * 8)]
@@ -53,6 +60,17 @@ for name, prompt in P.items():
             other = next(r for r in runs if r != runs[0])
             pos = next((p for p, (x, y) in enumerate(zip(runs[0], other)) if x != y), min(len(runs[0]), len(other)))
             line += f"; first difference at position {pos}, {len({tuple(t for t, _ in r) for r in runs})} distinct texts"
+        key = f"{name}/{'logprobs' if logprobs else 'text'}"
+        saved[key] = json.loads(json.dumps(runs[0]))
+        if base is not None:
+            if base.get(key) == saved[key]:
+                line += "  (matches the saved run)"
+            else:
+                bad += 1
+                line += "  DIFFERS from the saved run"
         print(line, flush=True)
-print("PASS: every run of every prompt is identical" if not bad else f"FAIL: {bad} of {2 * len(P)} checks differ")
+if SAVE:
+    json.dump(saved, open(SAVE, "w"))
+print(("PASS: every run of every prompt is identical" + (" and matches the saved run" if base is not None else ""))
+      if not bad else f"FAIL: {bad} difference(s) in {2 * len(P)} checks")
 sys.exit(1 if bad else 0)

@@ -10,8 +10,8 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 | workload | result |
 |---|---|
 | 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2710-2770 tok/s** sustained (80: 2550, 64: 2560-2580, 48: 2230-2250, 24: 1550-1575) |
-| single stream, no speculation (`MODE=conc`) | 184-190 tok/s |
-| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-222 tok/s, math 301-305, code 309-320 (AL 1.69 / 2.57 / 2.52), TTFT ~80 ms |
+| single stream, no speculation (`MODE=conc`) | 184-193 tok/s |
+| single stream, MTP K=2 (`MODE=mtp`), streamed, greedy | prose 207-226 tok/s, math 301-308, code 309-320 (AL 1.70 / 2.59 / 2.50), TTFT ~80 ms |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections) |
 
 Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
@@ -88,6 +88,7 @@ re-export and may be edited; the hunks may not.
 | kv-alloc-fastpath | the scheduler's `allocate_slots` returns at once for a running request whose step fits the blocks it holds. It walked all 18 KV groups three times per request and step to learn that: `Scheduler.schedule` 9.3 -> 0.8 ms per step at 96 streams, and the step time no longer follows the host's slow phases | `HQ_KV_ALLOC_FAST` (1; `check` also runs the stock path and asserts both agree) |
 | w8-splitk-order | fix: int8 GEMM split-K without atomics above 16 rows: fp32 partials, then a second kernel adds them in split order. The atomics added them in arrival order, which now and then flipped one bf16 rounding on the narrow weights (shared-expert gate_up, QSA o_proj) at 17-64 rows and made greedy decoding differ from run to run. The 17-256 row configs are re-swept with the card at its power cap: at 96 rows the calls are 9-17% faster (the expert down projection unchanged) | `HQ_W8_MID` (1) |
 | moe-align-order | fix for stock vLLM: MoE token sort with a fixed row order above 32 routed rows. vLLM's counting sort leaves each expert's rows in the order its CUDA blocks win an atomic (above 256 routed rows, 33 tokens at top-8: a different order on every call), and Marlin's MoE result follows that order in its last bits. Same layout, two launches: 3.9-4.8 us against vLLM's 4.9-5.5 at 5-128 tokens, 0.1-0.4 us more at 192-256 | `HQ_MOE_ALIGN` (1; `small`: vLLM's sort above 32 routed rows; 0: vLLM's sort) |
+| mamba-md-reuse | the 16 Mamba-type KV groups (15 GDN pairs, the PLE state) keep the attention metadata of the step before on a FULL-graph decode step with the same batch; their builders restaged the same state indices every step. 1.4 ms less engine-thread work per step (2.0 ms with MTP): at one stream the thread is busy for 3.5 ms of a 5.2 ms step, not 4.8. tok/s moves only when the host is the limit: with the engine pinned to one core next to two busy loops, one stream runs at 91-94 tok/s against 73 | `HQ_MD_REUSE` (1; `check` rebuilds and asserts the reused metadata is equal; 0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -226,7 +227,8 @@ On other cards and shared cards (from the PR #499 field reports):
   (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.
 - `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, each sent alone 12 times at temperature
   0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first. `OTHER=3` puts an
-  unrelated request before every third run.
+  unrelated request before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change
+  (the scheduler shortcut, the metadata reuse) has to reproduce the saved run to the last digit.
 - `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
@@ -239,7 +241,12 @@ part of execute, the sampling launches) has to fit inside the 30.5 ms graph repl
 9.3 ms of it and 14-22 ms in a slow phase, which stretched the step to 40-69 ms. With `kv-alloc-fastpath` it is
 0.8 ms (1.3-2.9 ms slow) and the step stays at 32-35 ms. Alternating boots in one session, 90 s runs that crossed
 slow phases: 2706 and 2733 tok/s with the shortcut, 2533 and 2286 without; median TTFT 1.1 s against 1.2-2.0 s.
-Single stream has no such slack (4.7 ms of host work per 5.3 ms step), so it still follows the host.
+Single stream had no such slack: the engine thread was busy for 4.8 ms of a 5.2 ms step (MTP: 7.0 of 7.7).
+`mamba-md-reuse` takes that to 3.5 ms (MTP: 4.8). While the host keeps up the GPU sets the step, so at full host
+speed nothing moves: one stream 192-193 tok/s, 96 streams 2742-2750 against 2731-2742, MTP inside the boot-to-boot
+spread. With a starved engine (the engine process pinned to one core next to two busy loops) one stream runs at
+91-94 tok/s with the reuse and 73 without; 96 streams do not change (2496 against 2499-2515, the host work still
+fits inside the GPU step), and MTP scatters too much to call (54-114 against 38-86 over six runs each).
 
 Greedy decoding repeats: a request sent while nothing else runs returns the same tokens and the same logprobs
 every time, in both modes (`repeat_check.py`: every check passes, also with other requests between the runs).

@@ -1,0 +1,367 @@
+On every step build_attn_metadata runs the metadata builder of each KV cache group. With kv-grouping Qwen4 has 17
+Mamba-type groups (15 GDN pairs, the PLE state, the QSA ring) next to attention, and for a FULL-graph decode step
+their builders restage what their buffers already hold: the state indices come from the batch's request slots and
+the groups' block-table rows, and neither changes while the same requests decode. That is 1.4 ms of the engine
+thread per step at any batch size (GDN update_block_table 0.47 ms, GDN build 0.23, short-conv build 0.62, the
+rest bookkeeping), 2.0 ms with MTP.
+
+MambaHybridModelState now keys such a step by the attention groups, the padded and real batch size, the request
+slots in order, a version counter per Mamba-type group that BlockTables bumps whenever a row of the group's table
+is written, and with speculative decoding each row's token and draft counts. When the key is the one of the step
+that last ran the builders, build_attn_metadata hands back that step's metadata for the Mamba-type groups and
+skips their builders. With speculative decoding it first copies the step's accepted-token counts into the buffers
+the saved metadata reads. Any other step that runs the builders (a prefill, a PIECEWISE or eager step, a capture,
+another batch) clears the saved state first, because it rewrites the buffers. The attention group is built as
+before. Off with prefix caching and with vLLM's ReplaySSM or RecoverSSM trackers, whose metadata depends on more.
+
+HQ_MD_REUSE=check rebuilds on every would-be reuse and asserts that each tensor and scalar field of the rebuilt
+metadata equals the saved one; 0 keeps the stock path.
+
+Checked on the 3090:
+- check mode, MODE=conc: bursts of 1-96 streams, a tool call, QA, the prompt-logprob run, 96 closed-loop streams
+  with uniform and staggered arrivals, and 96 streams run to the context limit (37 preemptions): no mismatch.
+  MODE=mtp (K=2, with gdn-spec-replay): QA, al_eval.py and repeat_check.py: no mismatch.
+- reuse on against the build without this patch: repeat_check.py's twelve checks (prompts of 24 to 1229 tokens,
+  up to 200 generated tokens, top-5 logprobs and text) match to the last digit, in MODE=conc and in MODE=mtp.
+
+Measured, alternating boots (reuse on / off / on / off):
+- engine thread per step: at one stream execute_model 2.08-2.15 ms against 3.49-3.56 (prepare_attn 0.6 against
+  2.05), so 3.5 ms of a 5.2 ms step, not 4.8; at 96 streams 2.2 against 3.7-3.8 ms in a pure-decode step; with MTP
+  K=2 2.7 against 4.7-4.8 ms of a 7.7 ms step.
+- tok/s in the host's fast phases: unchanged, the GPU sets the step there. One stream 192-193 both ways, 96
+  streams 2742 and 2750 against 2731 and 2742, MTP prose 226 / math 308 / code 317-318 against 224 / 305 /
+  314-315.
+- The headroom is for a slower host. Three of this host's slow phases (every engine phase about 3x slower) fell
+  into the MTP runs: prose 66 and 75 tok/s without reuse, 95 and 157 with it. Not a controlled comparison, the
+  phases differ in depth.
+
+Kind: feature
+What: the Mamba-type KV groups' attention metadata is reused on a FULL-graph decode step whose batch is the one of the step before (`HQ_MD_REUSE`): 1.4 ms less engine-thread work per step
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 0f2b97b66 (mamba-md-reuse); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/worker/gpu/attn_utils.py b/v1/worker/gpu/attn_utils.py
+index e1720a2ac..bf6f43997 100644
+--- a/v1/worker/gpu/attn_utils.py
++++ b/v1/worker/gpu/attn_utils.py
+@@ -134,12 +134,87 @@
+         )
+ 
+ 
++import dataclasses as _hq_dc
+ import os as _hq_os_ubt
+ 
+ import vllm.v1.attention.backends.gdn_attn as _hq_gdn
++from vllm.logger import init_logger as _hq_init_logger
++
++_hq_logger = _hq_init_logger(__name__)
+ 
+ _HQ_UBT_BATCH = _hq_os_ubt.environ.get("HQ_UBT_BATCH", "1") == "1"
+ 
++# HyperQwen (mamba-md-reuse): "1" (default) reuses the Mamba-type groups' metadata on a FULL-graph decode step
++# whose batch is the one of the step before, "0" rebuilds every step, "check" rebuilds and compares.
++_HQ_MD_REUSE = _hq_os_ubt.environ.get("HQ_MD_REUSE", "1")
++
++
++class HQMdReuse:
++    """Metadata of the Mamba-type KV cache groups from the last qualifying step, by group.
++
++    What those builders stage for a FULL decode graph (state indices, padding, initial-state flags) is a function
++    of the batch's request slots and of the groups' block-table rows. `key` holds both for the step that last ran
++    the builders; any other step that runs them clears it first, because it rewrites their buffers.
++    """
++
++    __slots__ = ("key", "saved", "refresh", "num_hits", "num_checked")
++
++    def __init__(self) -> None:
++        self.key: Any = None
++        self.saved: dict[int, dict[str, Any]] = {}
++        # speculative decoding: the builders' accepted-token buffers, restaged on every reuse
++        self.refresh: list[torch.Tensor] = []
++        self.num_hits = 0
++        self.num_checked = 0
++
++    def clear(self) -> None:
++        self.key = None
++        self.saved = {}
++        self.refresh = []
++
++
++def _hq_md_snapshot(saved: dict[int, dict[str, Any]]) -> dict[int, dict[str, dict[str, Any]]]:
++    """Check mode: the tensor fields' values before the builders run again (most alias buffers they rewrite)."""
++    snap: dict[int, dict[str, dict[str, Any]]] = {}
++    for group_id, by_layer in saved.items():
++        snap[group_id] = {}
++        seen: dict[int, dict[str, Any]] = {}
++        for layer_name, metadata in by_layer.items():
++            if id(metadata) not in seen:
++                seen[id(metadata)] = {
++                    f.name: (v.clone() if isinstance(v, torch.Tensor) else v)
++                    for f in _hq_dc.fields(metadata)
++                    for v in [getattr(metadata, f.name)]
++                }
++            snap[group_id][layer_name] = seen[id(metadata)]
++    return snap
++
++
++def _hq_md_compare(
++    snap: dict[int, dict[str, dict[str, Any]]], attn_metadata: dict[str, Any]
++) -> None:
++    for group_id, by_layer in snap.items():
++        for layer_name, old in by_layer.items():
++            new = attn_metadata[layer_name]
++            for name, a in old.items():
++                b = getattr(new, name)
++                if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
++                    same = (
++                        isinstance(a, torch.Tensor)
++                        and isinstance(b, torch.Tensor)
++                        and a.shape == b.shape
++                        and a.dtype == b.dtype
++                        and bool(torch.equal(a, b))
++                    )
++                elif isinstance(a, (int, bool, str, type(None))):
++                    same = a == b
++                else:
++                    continue  # nested plans and dicts exist only on prefill steps
++                assert same, (
++                    f"HQ mamba-md-reuse: group {group_id} layer {layer_name} field {name} "
++                    f"differs from the reused metadata: {a} vs {b}"
++                )
++
+ def get_kv_cache_layer_configs(
+     vllm_config: VllmConfig,
+ ) -> dict[str, KVCacheLayerConfig]:
+@@ -492,7 +567,26 @@
+     ubatch_idx: int = 0,
+     fast_prefill: FastPrefillBatchMetadata | None = None,
+     req_idx: np.ndarray | None = None,
++    hq_reuse: HQMdReuse | None = None,
++    hq_reuse_key: Any = None,
+ ) -> dict[str, Any]:
++    # HyperQwen (mamba-md-reuse)
++    hq_hit = False
++    hq_snap = None
++    hq_accepted = getattr(model_specific_attn_metadata, "num_accepted_tokens", None)
++    if hq_reuse is not None:
++        hq_hit = hq_reuse_key is not None and hq_reuse.key == hq_reuse_key
++        if hq_hit and hq_reuse.refresh:
++            torch._foreach_copy_(
++                hq_reuse.refresh,
++                [hq_accepted[: dst.shape[0]] for dst in hq_reuse.refresh],
++                non_blocking=True,
++            )
++        if hq_hit and _HQ_MD_REUSE == "check":
++            hq_snap = _hq_md_snapshot(hq_reuse.saved)
++            hq_hit = False
++        if not hq_hit:
++            hq_reuse.clear()
+     if _HQ_UBT_BATCH:
+         _hq_gdn._HQ_PENDING = []
+     seq_lens = seq_lens[:num_reqs]
+@@ -522,6 +616,14 @@
+         groups = groups_with_metadata_builders(attn_groups[i])
+         if not groups:
+             continue
++        if hq_hit and i in hq_reuse.saved:  # type: ignore[union-attr]
++            attn_metadata.update(hq_reuse.saved[i])  # type: ignore[union-attr]
++            continue
++        hq_save = (
++            hq_reuse is not None
++            and hq_reuse_key is not None
++            and all(isinstance(g.kv_cache_spec, MambaSpec) for g in groups)
++        )
+         block_table = block_tables[i]
+         slot_mapping = slot_mappings[i]
+         # Per-group causal for hybrid drafters (mixed SWA/full attention).
+@@ -599,10 +701,47 @@
+                 cached_metadata[reuse_key] = metadata
+             for layer_name in attn_group.layer_names:
+                 attn_metadata[layer_name] = metadata
++            if hq_save:
++                by_layer = hq_reuse.saved.setdefault(i, {})  # type: ignore[union-attr]
++                for layer_name in attn_group.layer_names:
++                    by_layer[layer_name] = metadata
+         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+     if _HQ_UBT_BATCH:
+         _pend = _hq_gdn._HQ_PENDING
+         _hq_gdn._HQ_PENDING = None
+         if _pend:
+             torch._foreach_copy_([d for d, _ in _pend], [s for _, s in _pend], non_blocking=True)
++    if hq_reuse is not None:
++        if hq_hit:
++            hq_reuse.num_hits += 1
++        else:
++            hq_reuse.key = hq_reuse_key
++            if hq_reuse_key is not None and hq_accepted is not None:
++                # the buffers the saved metadata reads its accepted-token counts from
++                seen: set[int] = set()
++                for by_layer in hq_reuse.saved.values():
++                    for metadata in by_layer.values():
++                        dst = getattr(metadata, "num_accepted_tokens", None)
++                        if dst is None or dst.data_ptr() in seen:
++                            continue
++                        seen.add(dst.data_ptr())
++                        if (
++                            dst.data_ptr() == hq_accepted.data_ptr()
++                            or dst.shape[0] > hq_accepted.shape[0]
++                            or dst.dtype != hq_accepted.dtype
++                        ):
++                            # not staged into a builder buffer: nothing a later step could refresh
++                            hq_reuse.clear()
++                            break
++                        hq_reuse.refresh.append(dst)
++                    if hq_reuse.key is None:
++                        break
++            if hq_snap is not None:
++                _hq_md_compare(hq_snap, attn_metadata)
++                hq_reuse.num_checked += 1
++                if hq_reuse.num_checked in (100, 2000) or hq_reuse.num_checked % 20000 == 0:
++                    _hq_logger.info(
++                        "HQ mamba-md-reuse: %d reuses checked against a rebuild",
++                        hq_reuse.num_checked,
++                    )
+     return attn_metadata
+diff --git a/v1/worker/gpu/block_table.py b/v1/worker/gpu/block_table.py
+index 9d93f1087..f75276ff3 100644
+--- a/v1/worker/gpu/block_table.py
++++ b/v1/worker/gpu/block_table.py
+@@ -60,6 +60,9 @@
+ 
+         self.num_kv_cache_groups = len(self.block_sizes)
+         assert len(max_num_blocks_per_group) == self.num_kv_cache_groups
++        # HyperQwen (mamba-md-reuse): bumped whenever a row of the group's table is written, so that a consumer
++        # can tell that the rows of a batch still hold what it last read
++        self.hq_group_versions = [0] * self.num_kv_cache_groups
+         if slot_mapping_enabled is None:
+             slot_mapping_enabled = [True] * self.num_kv_cache_groups
+         assert len(slot_mapping_enabled) == self.num_kv_cache_groups
+@@ -155,6 +158,8 @@
+                 )
+             self.block_tables[i].stage_write(req_index, start, block_ids)
+             self.num_blocks.np[i, req_index] = end
++            if overwrite or block_ids:
++                self.hq_group_versions[i] += 1
+ 
+     def apply_staged_writes(self) -> None:
+         if self.num_kv_cache_groups == 0:
+diff --git a/v1/worker/gpu/model_states/mamba_hybrid.py b/v1/worker/gpu/model_states/mamba_hybrid.py
+index 58fd62a0d..ca5fecb10 100644
+--- a/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -22,8 +22,12 @@
+     ShortConvAttentionMetadataBuilder,
+ )
+ from vllm.v1.core.sched.output import NewRequestData
+-from vllm.v1.kv_cache_interface import KVCacheConfig
+-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
++from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
++from vllm.v1.worker.gpu.attn_utils import (
++    _HQ_MD_REUSE,
++    HQMdReuse,
++    build_attn_metadata,
++)
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+@@ -108,6 +112,21 @@
+         self.recoverssm = (
+             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
+         )
++        # HyperQwen (mamba-md-reuse): without prefix caching or the replay/recover trackers, what the Mamba-type
++        # builders stage for a FULL decode graph depends only on which request slots are in the batch, on those
++        # groups' block-table rows and, with speculative decoding, on each row's token and draft counts; the
++        # accepted-token counts are the one input that changes every step
++        self._hq_block_tables: BlockTables | None = None
++        self._hq_mamba_groups: tuple[int, ...] = ()
++        self._hq_md_reuse = (
++            HQMdReuse()
++            if _HQ_MD_REUSE != "0"
++            and not self.prefix_caching
++            and not self.cache_config.use_replayssm
++            and not self._use_replayssm_trackers
++            and self.recoverssm is None
++            else None
++        )
+         if self.prefix_caching or self._use_replayssm_trackers:
+             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
+             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+@@ -140,6 +159,14 @@
+     def initialize_kv_cache(
+         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+     ) -> None:
++        self._hq_block_tables = block_tables
++        self._hq_mamba_groups = tuple(
++            i
++            for i, group in enumerate(kv_cache_config.kv_cache_groups)
++            if any(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values())
++        )
++        if self._hq_md_reuse is not None:
++            self._hq_md_reuse.clear()
+         if self.cache_config.use_replayssm:
+             assign_replayssm_decode_planners(
+                 kv_cache_config,
+@@ -278,6 +305,7 @@
+         # compute them during actual (non-capture) forward execution.
+         num_accepted_tokens = None
+         num_decode_draft_tokens_cpu = None
++        num_decode_draft_tokens_np = None
+         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
+             accepted_batch = self._mamba_num_accepted_tokens_batch
+             if accepted_batch is None:
+@@ -342,6 +370,43 @@
+             num_accepted_tokens=num_accepted_tokens,
+             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+         )
++        # HyperQwen (mamba-md-reuse): a FULL-graph step whose rows are all decodes with prior state: one token
++        # each without speculative decoding, or every row a speculative one. The key names the attention groups,
++        # the batch (padded and real size, request slots in order), the Mamba-type groups' block-table versions
++        # and each row's token and draft counts; an equal key means the builders would stage what their buffers
++        # already hold.
++        hq_reuse_key = None
++        n = input_batch.num_reqs
++        if (
++            self._hq_md_reuse is not None
++            and self._hq_block_tables is not None
++            and cudagraph_mode == CUDAGraphMode.FULL
++            and not for_capture
++            and n > 0
++            and not input_batch.has_prefill
++            and int(seq_lens_cpu_upper_bound[:n].min()) > 1
++            and (
++                (max_query_len == 1 and input_batch.num_tokens == n)
++                if num_decode_draft_tokens_np is None
++                else bool((num_decode_draft_tokens_np[:n] >= 0).all())
++            )
++        ):
++            versions = self._hq_block_tables.hq_group_versions
++            hq_reuse_key = (
++                # a drafter may call with its own groups (other builders, other buffers)
++                id(attn_groups),
++                num_reqs,
++                num_tokens,
++                n,
++                input_batch.idx_mapping_np.tobytes(),
++                tuple(versions[g] for g in self._hq_mamba_groups),
++                None
++                if num_decode_draft_tokens_np is None
++                else (
++                    input_batch.num_scheduled_tokens.tobytes(),
++                    num_decode_draft_tokens_np.tobytes(),
++                ),
++            )
+         attn_metadata = build_attn_metadata(
+             attn_groups=attn_groups,
+             num_reqs=num_reqs,
+@@ -360,6 +425,8 @@
+             model_specific_attn_metadata=mamba_attn_metadata,
+             for_cudagraph_capture=for_capture,
+             rswa_prefix_lens=input_batch.prompt_lens,
++            hq_reuse=self._hq_md_reuse,
++            hq_reuse_key=hq_reuse_key,
+         )
+         if self._use_replayssm_trackers:
+             self._replayssm_query_start_loc = None
