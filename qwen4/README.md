@@ -55,7 +55,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 |---|---|
 | the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 2 requests at a time, 4096 tokens each |
-| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 189 tok/s in `MODE=conc` and 273 in `MODE=mtp`; four 13k-token prompts at once fit in either) |
+| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc` and 258 in `MODE=mtp`; four 13k-token prompts at once fit in either) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
@@ -184,6 +184,7 @@ re-export and may be edited; the hunks may not.
 | mamba-md-reuse | the 16 Mamba-type KV groups (15 GDN pairs, the PLE state) keep the attention metadata of the step before on a FULL-graph decode step with the same batch; their builders restaged the same state indices every step. 1.4 ms less engine-thread work per step (2.0 ms with MTP): at one stream the thread is busy for 3.5 ms of a 5.2 ms step, not 4.8. tok/s moves only when the host is the limit: with the engine pinned to one core next to two busy loops, one stream runs at 91-94 tok/s against 73 | `HQ_MD_REUSE` (1; `check` rebuilds and asserts the reused metadata is equal; 0) |
 | moe-share | in a step with at least 17 requests a (token, expert) pair whose expert serves no other token of the batch moves to an expert the batch already reads, if the router gives that expert at least 0.9x the pair's probability. 28-30 of the 64-104 experts a layer reads at 24-96 streams serve one pair, and each costs a full 1.5 MB read: 12% fewer expert weights per layer, 1.6-4.0% more tok/s at 20-96 streams, NLL unchanged on 343k tokens in every kind of text. A request that runs alone or with up to 15 others is routed bit for bit as before | `HQ_MOE_SHARE` (0; serve.sh: `17:0.9`), `HQ_MOE_SHARE_STATS` |
 | gdn-replay-conv-window | fix for gdn-spec-replay: in a step that also carries a prefill, and in every step in eager mode, the conv state of a speculative row stored two of the three tokens of its window, so after a step that accepted both drafts the next token read a stale conv input. In `MODE=mtp` the answer of a request that decoded while another request's prompt was being read began with the right words and turned into confident nonsense. Requests one at a time, `MODE=conc` and `K=1` were not affected | - |
+| qsa-topk-order | fix for stock vLLM: the sparse attention's block selection repeats. Above 2,048 tokens of context the indexer keeps 512 key blocks through vLLM's compiled `persistent_topk`, which is exact but hands out its output slots through an atomic: a row's blocks came out in another order on every call, and another set where scores tie at the 512th place. The rows that select are written again in block order, ties to the lowest blocks (a program per row in a prefill, per row and 1024 blocks in a decode step). Prompts of 2.1k to 26k tokens repeat to the last digit in both modes; nothing changes below the budget | `HQ_QSA_TOPK_ORDER` (1) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -335,7 +336,8 @@ From the PR #499 field reports:
   a one-step request, because the scheduler lifts the cap for a request that is alone. `DUMP=file` writes the NLL
   of every window: a batch-dependent change is judged by the per-window differences of two runs over a thousand
   windows or more (see `moe-share` under Benchmarks), not by two means over a few hundred.
-- `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, each sent alone 12 times at temperature
+- `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, and on a server with a context of 4096
+  or more one of 2863 tokens (past the sparse attention's budget), each sent alone 12 times at temperature
   0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first. `OTHER=3` puts an
   unrelated request before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change
   (the scheduler shortcut, the metadata reuse) has to reproduce the saved run to the last digit.
@@ -358,23 +360,32 @@ spread. With a starved engine (the engine process pinned to one core next to two
 91-94 tok/s with the reuse and 73 without; 96 streams do not change (2496 against 2499-2515, the host work still
 fits inside the GPU step), and MTP scatters too much to call (54-114 against 38-86 over six runs each).
 
-Greedy decoding repeats up to 2,048 tokens of context: a request sent while nothing else runs returns the same
-tokens and the same logprobs every time, in both modes (`repeat_check.py`: every check passes, also with other
-requests between the runs). Above 2,048 tokens it does not yet. From the first position where the sparse
-attention selects 512 of more than 512 key blocks, two identical requests differ: a 13k-token prompt scored three
-times gave an NLL of 1.644, 1.650 and 1.645, with nearly every position after token 2,049 different, and greedy
-answers to it part after 6 to 41 tokens (found 2026-12-07 in both modes; the answers score alike, the cause is
-being isolated).
+Greedy decoding repeats: a request sent while nothing else runs returns the same tokens and the same logprobs
+every time, in both modes (`repeat_check.py`: every check passes, also with other requests between the runs, and
+with a context of 4096 or more also for a prompt past the sparse attention's 2,048-token budget; prompts of 2.1k,
+13k and 26k tokens scored three times agree at every position).
 Before `w8-splitk-order` and `moe-align-order` it did not. In 40 identical runs the first token's top-5 logprobs
 took 20 to 40 distinct values, one `qa_eval.py` question was answered 350 in 34 runs and 310 in 6 (the 64/65 that
 showed up now and then), and 200-token continuations differed in every run. Both causes were atomics that leave an
 order to arrival time: this track's int8 split-K at 17-64 rows, and vLLM's own MoE token sort above 256 routed
 rows (so the output also varied with every kernel of this track switched off). One changed rounding is enough,
 because the router's top-8 and the sparse attention's key selection turn it into a different expert or key a few
-layers later. Found by tracing per-module checksums of identical requests. Not covered: requests that run at the
-same time. The kernels pick their tiling by row count and the MoE places a row by what else is in the batch, so a
-request's last bits depend on what it is batched with, and in a step with 17 or more requests `moe-share` lets
-the batch choose between a token's near-equal experts.
+layers later. Found by tracing per-module checksums of identical requests.
+
+A third atomic only shows above 2,048 tokens of context, where the sparse attention keeps 512 of its key blocks.
+vLLM's `persistent_topk` is exact, but it writes the blocks of a row in the order its threads arrive, and among
+blocks that tie at the 512th score it takes the ones that arrive first (17 of 110k selecting rows in two prompts).
+Identical requests then differed from position 2,049 on: a 13k-token prompt scored three times gave an NLL of
+1.644, 1.650 and 1.645 with nearly every later position different, and greedy answers to it parted after 6 to 41
+tokens, all of them answers the model scores alike. `repeat_check.py` had missed it, its prompts stopped at 1,229
+tokens. `qsa-topk-order` writes the selection again in block order, ties to the lowest blocks: prompts of 2.1k to 26k
+tokens then repeat to the last digit in both modes. It costs ten launches of 3-4 us in a decode step: at 26k tokens of
+context 5.38 against 5.34 ms per step in `MODE=conc` (186 against 187 tok/s), nothing measurable in `MODE=mtp`
+(7.66 against 7.65 ms per verify step) or in the time to the first token, and nothing below the budget.
+
+Not covered: requests that run at the same time. The kernels pick their tiling by row count and the MoE places a
+row by what else is in the batch, so a request's last bits depend on what it is batched with, and in a step with 17
+or more requests `moe-share` lets the batch choose between a token's near-equal experts.
 
 Kernel configs have to be timed with the card at its power cap, as it is in serving: replay the config's CUDA
 graph for 0.35 s and time the last 0.2 s. A few milliseconds per config on a cold card rank them differently. Hot,

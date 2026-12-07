@@ -33,3 +33,4 @@ moe-align-order.patch
 mamba-md-reuse.patch
 moe-share.patch
 gdn-replay-conv-window.patch
+qsa-topk-order.patch
