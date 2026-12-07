@@ -59,7 +59,7 @@ pipeline on top.
 | --- | --- | --- | --- |
 | **conc** | API backends, pipelines, many requests at once | `MODE=conc` | about 2,820 tok/s over 96 requests (80 at a time before the int4 step) |
 | **mtp** | one user, the fastest single answer | `MODE=mtp` | 207-226 tok/s on prose, 301-320 on math and code |
-| **long prompts** | prompts up to 32k tokens | `MML=32768 SEQS=4` in front of either | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (conc) or 258 tok/s (mtp) |
+| **long prompts** | prompts of tens of thousands of tokens, one request up to 320k | `MML=32768 SEQS=4` in front of either | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (conc) or 258 tok/s (mtp); 126k tokens: 24 s, then 180 or 290 tok/s; 320k tokens (conc, `MML=327680 SEQS=1 KVM=3600000000`): 66 s, then 170 tok/s |
 
 [Qwen4 quick start](qwen4/README.md#quick-start) · [results, and field reports from other cards](qwen4/README.md#results) ·
 [how it is built](qwen4/README.md#stack)

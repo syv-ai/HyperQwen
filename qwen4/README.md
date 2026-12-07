@@ -41,7 +41,7 @@ MODE=mtp  MODEL=$PWD/models/q4-sm86-v2m bash qwen4/serve.sh    # one user, the f
 ```
 
 The server listens on `127.0.0.1:8000` once it logs `Application startup complete.`, and `[qwen4 warm-up] done`
-follows when the first-use kernels are compiled (on our 3090 box with the kernel caches filled: two minutes to the first line and 5 s more to the second; a first boot fills the caches and takes longer). It is `vllm serve`'s OpenAI API with the model name
+follows when the first-use kernels are compiled (on our 3090 box two minutes to the first line and 5 s more to the second; the first boot of a fresh install compiles the kernels and takes 7 to 8 minutes and half a minute). It is `vllm serve`'s OpenAI API with the model name
 `qwen4`, with tool calling on:
 
 ```bash
@@ -55,7 +55,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 |---|---|
 | the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 2 requests at a time, 4096 tokens each |
-| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc` and 258 in `MODE=mtp`; four 13k-token prompts at once fit in either) |
+| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc` and 258 in `MODE=mtp`; four 13k-token prompts at once fit in either). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s; see [Long contexts](#long-contexts)) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
@@ -90,8 +90,10 @@ every MTP number on this page measures, and `MODE=conc` were not affected. With 
 `bench/overlap_check.py` flags none of 48 answers (2 and 4 prompts of 1k to 13k tokens at once, 29 of them from
 a request that decoded next to another one's prompt); before it, that request was flagged in 3 runs of 3.
 
-Without the int4 GDN projections (no GPTQ sidecar): 80 streams 2148 tok/s (some preemption), single stream 166, MTP
-prose 205 / math 289 / code 275. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
+Without the int4 GDN projections (no GPTQ sidecar, what the quick start serves before the int4 step), on the full
+series: 64 streams 2661 tok/s, 48: 2260, 24: 1576, single stream 173, MTP prose 212 / math 290 / code 300, QA 65/65
+in both modes. 80 streams gave 2525 tok/s with 24 preemptions: its 2.0 GB of KV cache hold 93k tokens, so 80
+long answers at once do not all fit. With the bf16 GDN state (`HQ_GDN_STATE_INT8=0`): 64 streams 2212 tok/s. The mixed
 eval set is 56 texts, 61k tokens: Gutenberg books, Python sources, technical docs, and Wikipedia in English, German,
 Danish and French. The score repeats from run to run (1.5632 twice in a row, and again on a boot with `moe-share`, where its requests run alone); before `moe-align-order` and
 `w8-splitk-order` it moved by about 0.003.
@@ -113,8 +115,26 @@ The 3090 Ti numbers are above this page's 3090 numbers for three reasons that ar
 this box's 270 W cap, faster memory, and the host-side tensor-core unlock, which this track has not been measured
 with on a plain 3090.
 
-Long contexts, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that `MODE=conc`
-takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256
+### Long contexts
+
+The model takes up to 1,048,576 tokens of context. `MML` is what the server accepts, and the KV cache (`KVM`, in
+bytes) has to hold it: a token of context costs 10.9 KB in `MODE=conc` and 13 KB in `MODE=mtp`. One request at a
+time (`SEQS=1`) on the 3090, greedy summaries of up to 256 tokens:
+
+| mode | in front of the serve line | prompt tokens | first token after | decode |
+|---|---|---|---|---|
+| conc | `MML=131072 SEQS=1` (the default cache holds 235k tokens) | 26k / 60k / 100k / 126k | 4.8 / 11.0 / 18.6 / 24.0 s | 188 / 185 / 182 / 180 tok/s |
+| conc | `MML=327680 SEQS=1 KVM=3600000000` (holds 329k tokens, 0.46 GB of the card stay free) | 200k / 320k | 38.9 / 66.4 s | 175 / 170 tok/s |
+| mtp | `MML=163840 SEQS=1 KVM=2200000000` (holds 170k tokens, 0.75 GB stay free) | 126k / 158k | 24.7 / 31.9 s | 287-297 / 272-278 tok/s |
+
+The prompt is read at about 5,000 tokens per second at every length. The 100k, 126k (mtp), 158k, 200k and 320k
+prompts were each sent twice and gave the same answer both times (`qsa-topk-order`), and of three codes planted
+at 10%, 50% and 90% of the text all three came back at 126k and 158k tokens in `MODE=mtp` and at 200k and 320k in
+`MODE=conc`. 320k tokens is what fits on a 24 GB card next to the weights: with an `MML` the cache cannot hold,
+vLLM refuses the boot and prints the largest `MML` it could serve.
+
+Several long prompts at once, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that
+`MODE=conc` takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256
 tokens, one burst per row, so a stream's decode rate includes the steps it spent behind the other streams'
 prefill chunks:
 
@@ -271,6 +291,8 @@ What the recipe sets, and why:
   request waited 18 s, the first greedy one 3.4 s, the first at 2 streams 9 s and the first at 16 streams 2.6 s;
   after the warm-up none of them waits (first token in 80 ms at one stream, also for a tool call, top_k 50 and
   full-vocabulary sampling). On later boots the kernels load from the cache and the warm-up takes 6 s.
+  Timed on the 3090 with empty FlashInfer and Triton caches: `MODE=conc` 428 s to `/health` and 34 s of warm-up,
+  `MODE=mtp` 453 s and 23 s; the second boots 133 s and 5 s, 141 s and 1 s.
   Requests that arrive meanwhile are served, only slower. `WARMUP=0` skips it; it is skipped with `HQ_HCOLLECT`.
 - conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (121k
   tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
