@@ -1,0 +1,216 @@
+The weights served here take 20.2 GiB of a 24 GB card, which leaves 3.4 GiB for the KV cache: 320k tokens of
+context at 10.9 KB per token (MODE=conc). The model takes 1,048,576. 16.9 GiB of the weights are the routed
+experts (40 layers x 256 experts x 1.69 MiB: the packed fp4 w13 and w2 and their fp8 block scales), and a decode
+step reads 8 of the 256 experts of a layer.
+
+HQ_MOE_MANAGED=1 (off by default) moves these four tensors of every NVFP4 MoE layer into CUDA managed memory after
+the kernel-format conversion: cudaMallocManaged through ctypes on the libcudart the process has loaded, the bytes
+written from the host, cudaMemAdvise(SetReadMostly), cudaMemPrefetchAsync to the card, and a tensor over the block
+through __cuda_array_interface__. The parameter objects stay and only their data moves, with the same device,
+dtype, shape and bytes, so no kernel changes. Read-mostly makes the host keep a copy of every page the card holds.
+When an ordinary allocation needs the room (the KV cache, at boot), the driver drops the experts it brought to the
+card longest ago without copying anything back, and a kernel that reads a dropped expert faults it in again from
+the host copy. --kv-cache-memory can then be larger than what the weights leave free.
+
+On the 3090 (270 W), MODE=conc, one request at a time (SEQS=1), --max-num-batched-tokens 4096, greedy, each prompt
+once with three codes planted at 10%, 50% and 90% of the text and once for a summary of 256 tokens:
+
+  cache (KVM)                experts that fit   prompt      first token after   decode
+  531k tokens (5800000000)   about 88%          500k        246.2, 246.1 s      57 tok/s (47 tokens), 75 (256)
+                                                26k         19.0, 11.8 s        78, 78
+  1,064k (11600000000)       about 56%          1,000k      827.3, 823.9 s      27 (64 tokens), 35 (256)
+                                                26k         19.1, 18.6 s        36, 37
+
+The three codes came back 3 of 3 at 500k and at 1M tokens, no preemption, no traceback, and the process takes 16-17
+GB more host memory (44 GB of the host stay available without the knob, 27-28 with it). With ordinary memory a
+26k-token prompt starts to answer after 4.2 s at this chunk size and decodes at 186 tok/s, and the largest cache
+that fits (329k tokens) reads a 320k-token prompt in 66 s and decodes at 170 tok/s. The price is the paging: a
+prefill chunk reads every expert of every layer, so the prompt is read at 2,030 tokens per second with the 531k
+cache and at 1,210 with the 1,064k cache, against about 6,000.
+
+Same output as ordinary memory. A 200k-token prompt on MML=327680 KVM=3600000000 gives the answer of the unpatched
+boot in 4 of 4 runs (two boots, the first of them before the prefetch at load was added), and a boot with the
+default caches gives the tokens and logprobs of a boot without the knob in both modes (repeat_check.py SAVE= /
+COMPARE= with 4 runs per check: 12 of 12 checks in MODE=conc, 14 of 14 in MODE=mtp with the 2,863-token prompt),
+arithmetic QA 65/65 in both.
+
+It is for caches that do not fit otherwise. The default caches fill the card to its last 100 MiB, so with the knob
+a few experts page there too: single stream 79-85 tok/s against 192.5 (96 streams ran at 2710 tok/s end to end
+over a 14 s run), and with the 329k cache the 200k prompt took 42-100 s to its first token against 39. The driver
+evicts in the order it brought the experts in, not by use, so a small shortfall already costs a decode step
+several misses. The server also boots more slowly: 131-239 s against 122-127.
+
+Measured on the card alone, with the experts' layout: prefetching a layer's experts (432 MiB) takes 41-45 ms, 10
+GiB/s, also when the card is full (dropping a read-mostly copy costs nothing); eight experts of a layer that are
+not on the card cost the kernel that reads them 3.3-5.4 ms; one pass over all 40 layers by faults takes 2.1-2.2 s
+when half of them fit. Reading managed memory that is on the card costs what ordinary memory costs, in every state
+tried (written on the card or from the host, with and without read-mostly, prefetched or faulted in).
+
+Tried first and rejected: the KV cache in managed memory (the context pages, the weights stay). Correct (the 200k
+answer is the ordinary one) and 1% slower while everything fits, but past the card's capacity a 400k-token prompt
+was read at 1,190 tokens per second and decoded at 1 tok/s: the sparse attention picks its 512 blocks all over the
+context, about 16% of a step's picks fault, and an evicted KV page has to be copied out and back.
+
+Not done here: all paging is by faults, in the driver's order. Prefetching a layer's experts before a prefill
+chunk reads them, and keeping the experts a text uses most on the card, are the two things to try next.
+
+Kind: feature
+What: `HQ_MOE_MANAGED=1` keeps the routed experts' weights in CUDA managed memory (the host holds a copy, the card what fits), so the KV cache can be larger than what the weights leave free: 500k and 1M tokens of context on a 24 GB card, at the price of paging (a 1M-token prompt starts to answer after 14 min, then 27-35 tok/s); off by default, output bit-identical
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 8c83578a3 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/hq_moe_managed.py b/model_executor/layers/fused_moe/hq_moe_managed.py
+new file mode 100644
+index 000000000..227bd9c63
+--- /dev/null
++++ b/model_executor/layers/fused_moe/hq_moe_managed.py
+@@ -0,0 +1,128 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (moe-managed): the routed experts' weights in CUDA managed memory, so the KV cache can take their room.
++
++The weights served here take 20.2 GiB of a 24 GB card and leave 3.4 GiB for the KV cache: 320k tokens of context.
++16.9 GiB of them are the routed experts, and a decode step reads 8 of the 256 experts of a layer. With
++``HQ_MOE_MANAGED=1`` the experts' packed weights and block scales are allocated with ``cudaMallocManaged``, written
++from the host, advised read-mostly and prefetched to the card. The host then keeps a copy of every expert. When an
++ordinary allocation (the KV cache) needs the room, the driver drops the experts it brought to the card longest ago,
++without copying anything back, and a kernel that reads a dropped expert faults it in again from the host copy.
++``--kv-cache-memory`` can so be larger than what the weights leave free, up to the model's 1,048,576 tokens.
++
++The tensors keep their device, dtype, shape and bytes: the kernels do not change and the output is that of ordinary
++memory. What it costs: 16.9 GiB of host memory, and the paging. An expert that is read while it is not on the card
++costs about half a millisecond, and a prefill chunk reads every expert of every layer. On an RTX 3090, one request:
++a 500k-token prompt starts to answer after 246 s and decodes at 57-75 tok/s, a 1M-token prompt after 825 s and at
++27-35 tok/s (ordinary memory, 320k tokens: 66 s, 170 tok/s). It is for contexts that do not fit otherwise: with a
++cache that leaves no room to spare the driver already pages. Off by default; tried on Linux only.
++"""
++
++import ctypes
++import os
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ENABLED = os.environ.get("HQ_MOE_MANAGED", "0") == "1"
++_MIN_BYTES = 1 << 20
++_CUDA_MEM_ATTACH_GLOBAL = 1
++_CUDA_MEM_ADVISE_SET_READ_MOSTLY = 1
++_CUDA_MEM_LOCATION_TYPE_DEVICE = 1
++_runtime = None
++_placed_bytes = 0
++_placed_layers = 0
++
++
++class _MemLocation(ctypes.Structure):
++    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
++
++
++def _cudart() -> ctypes.CDLL:
++    global _runtime
++    if _runtime is None:
++        with open("/proc/self/maps") as maps:
++            path = next(line.split()[-1] for line in maps if "libcudart" in line)
++        _runtime = ctypes.CDLL(path)
++        _runtime.cudaMallocManaged.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
++        _runtime.cudaMemAdvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, _MemLocation]
++        _runtime.cudaMemPrefetchAsync.argtypes = [
++            ctypes.c_void_p, ctypes.c_size_t, _MemLocation, ctypes.c_uint, ctypes.c_void_p
++        ]
++        _runtime.cudaFree.argtypes = [ctypes.c_void_p]
++    return _runtime
++
++
++class _ManagedBytes:
++    """Owns one managed allocation and exports it through the CUDA array interface."""
++
++    def __init__(self, nbytes: int) -> None:
++        pointer = ctypes.c_void_p()
++        error = _cudart().cudaMallocManaged(ctypes.byref(pointer), nbytes, _CUDA_MEM_ATTACH_GLOBAL)
++        if error:
++            raise RuntimeError(f"cudaMallocManaged({nbytes}) failed with CUDA error {error}")
++        self.pointer = pointer.value
++        self.__cuda_array_interface__ = {
++            "shape": (nbytes,),
++            "typestr": "|u1",
++            "data": (self.pointer, False),
++            "version": 2,
++            "strides": None,
++        }
++
++    def __del__(self) -> None:
++        if _runtime is not None and self.pointer:
++            _runtime.cudaFree(self.pointer)
++
++
++def to_managed(tensor: torch.Tensor) -> torch.Tensor:
++    """A copy of a CUDA tensor in read-mostly managed memory: same device, dtype, shape and bytes."""
++    source = tensor.detach().contiguous()
++    nbytes = source.numel() * source.element_size()
++    host = source.view(-1).view(torch.uint8).cpu().numpy()
++    with torch.cuda.device(source.device):
++        block = _ManagedBytes(nbytes)
++        # written from the host: the pages start in host memory and the card gets copies of what it reads
++        ctypes.memmove(block.pointer, host.ctypes.data, nbytes)
++        location = _MemLocation(_CUDA_MEM_LOCATION_TYPE_DEVICE, source.device.index or 0)
++        error = _cudart().cudaMemAdvise(block.pointer, nbytes, _CUDA_MEM_ADVISE_SET_READ_MOSTLY, location)
++        if error:
++            raise RuntimeError(f"cudaMemAdvise(read-mostly) failed with CUDA error {error}")
++        # a copy on the card right away, while there is room: otherwise every expert faults in at its first use
++        error = _cudart().cudaMemPrefetchAsync(block.pointer, nbytes, location, 0, None)
++        if error:
++            raise RuntimeError(f"cudaMemPrefetchAsync failed with CUDA error {error}")
++        managed = torch.as_tensor(block, device=source.device)
++    return managed.view(source.dtype).view(source.shape)
++
++
++def place(layer: torch.nn.Module, names: tuple[str, ...]) -> None:
++    """Move the named parameters of an MoE layer to managed memory (no-op unless HQ_MOE_MANAGED=1)."""
++    global _placed_bytes, _placed_layers
++    if not ENABLED:
++        return
++    moved = 0
++    for name in names:
++        parameter = getattr(layer, name, None)
++        if not isinstance(parameter, torch.Tensor) or not parameter.is_cuda:
++            continue
++        nbytes = parameter.numel() * parameter.element_size()
++        if nbytes < _MIN_BYTES:
++            continue
++        # the parameter object stays (its loader attributes, the references kernels hold); only its data moves
++        parameter.data = to_managed(parameter.data)
++        moved += nbytes
++    if not moved:
++        return
++    torch.cuda.empty_cache()  # give the ordinary copies back to the driver, not to torch's pool
++    _placed_bytes += moved
++    _placed_layers += 1
++    if _placed_layers == 1 or _placed_layers % 10 == 0:
++        logger.info(
++            "HQ moe-managed: expert weights of %d MoE layers in managed memory, %.2f GiB so far (the host keeps a "
++            "copy; the card holds the experts that fit beside the ordinary allocations)",
++            _placed_layers,
++            _placed_bytes / (1 << 30),
++        )
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 9bf659ac4..52637064b 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -1191,6 +1191,13 @@
+             retire_parameter(layer, "w13_input_scale")
+             retire_parameter(layer, "w2_input_scale")
+ 
++        # HyperQwen (moe-managed): the experts' weights in pageable memory, so the KV cache can take their room
++        from vllm.model_executor.layers.fused_moe import hq_moe_managed
++
++        hq_moe_managed.place(
++            layer, ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
++        )
++
+         self._build_moe_kernel(layer)
+ 
+     def _build_moe_kernel(self, layer: RoutedExperts) -> None:

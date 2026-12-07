@@ -55,7 +55,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 |---|---|
 | the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 2 requests at a time, 4096 tokens each |
-| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc` and 258 in `MODE=mtp`; four 13k-token prompts at once fit in either). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s; see [Long contexts](#long-contexts)) |
+| long prompts | `MML=32768 SEQS=4` in front of either line, and `KVM=1600000000` too in `MODE=mtp` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc` and 258 in `MODE=mtp`; four 13k-token prompts at once fit in either). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
@@ -127,11 +127,38 @@ time (`SEQS=1`) on the 3090, greedy summaries of up to 256 tokens:
 | conc | `MML=327680 SEQS=1 KVM=3600000000` (holds 329k tokens, 0.46 GB of the card stay free) | 200k / 320k | 38.9 / 66.4 s | 175 / 170 tok/s |
 | mtp | `MML=163840 SEQS=1 KVM=2200000000` (holds 170k tokens, 0.75 GB stay free) | 126k / 158k | 24.7 / 31.9 s | 287-297 / 272-278 tok/s |
 
-The prompt is read at about 5,000 tokens per second at every length. The 100k, 126k (mtp), 158k, 200k and 320k
+The prompt is read at about 5,000 tokens per second at every length. The 126k (mtp), 158k, 200k and 320k
 prompts were each sent twice and gave the same answer both times (`qsa-topk-order`), and of three codes planted
 at 10%, 50% and 90% of the text all three came back at 126k and 158k tokens in `MODE=mtp` and at 200k and 320k in
 `MODE=conc`. 320k tokens is what fits on a 24 GB card next to the weights: with an `MML` the cache cannot hold,
 vLLM refuses the boot and prints the largest `MML` it could serve.
+
+**Past 320k tokens, up to the model's 1M: `HQ_MOE_MANAGED=1`.** 16.9 GiB of the 20.2 GiB of weights are the routed
+experts, and a decode step reads 8 of the 256 experts of a layer. With `HQ_MOE_MANAGED=1` in front of the serve
+line the experts live in CUDA managed memory: the host keeps a copy of all of them (16-17 GB more RAM), the card
+holds the ones that fit beside the KV cache, and an expert that is read while it is not on the card is paged in.
+`KVM` can then be larger than what the weights leave free. `MODE=conc`, `--max-num-batched-tokens 4096` at the end
+of the serve line, on the 3090:
+
+| in front of the serve line | experts on the card | prompt tokens | first token after | decode |
+|---|---|---|---|---|
+| `HQ_MOE_MANAGED=1 MML=524288 SEQS=1 KVM=5800000000` (holds 531k tokens) | about 88% | 500k | 246 s | 57-75 tok/s |
+| `HQ_MOE_MANAGED=1 MML=1048576 SEQS=1 KVM=11600000000` (holds 1,064k tokens) | about 56% | 1,000k | 824-827 s | 27-35 tok/s |
+
+Each prompt was sent twice, once with the three planted codes (all three came back, at 500k and at 1M tokens) and
+once for a summary. The paging is the price: a prefill chunk reads every expert of every layer, so the prompt is
+read at 2,030 tokens per second with the 531k cache and at 1,210 with the 1,064k cache, against about 6,000 when
+everything is on the card, and a 26k-token prompt sent to the server that could take 1M decodes at 36 tok/s.
+The output is that of ordinary memory, bit for bit (the 200k-token answer above, and `repeat_check.py` against a
+boot without the knob in both modes). Use it only with a cache that does not fit otherwise: the default caches
+fill the card to its last 100 MiB, so with the knob a few experts page there too (single stream 79-85 tok/s
+instead of 192), and the server takes up to two minutes longer to boot. Measured on Linux; not tried under WSL2.
+
+A larger prefill chunk reads a prompt a little faster. With `--max-num-batched-tokens 4096` at the end of the
+serve line (`serve.sh` passes 1024) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
+prompt in `MODE=mtp` after 0.56-0.60 s instead of 0.67-0.82, and 0.56 GB less of the card stay free (0.66 GB in
+`MODE=mtp`); the NLL of the mixed eval set is 1.5643 against 1.5632. 8192 failed on its first request and was not
+looked into.
 
 Several long prompts at once, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that
 `MODE=conc` takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256
@@ -205,6 +232,7 @@ re-export and may be edited; the hunks may not.
 | moe-share | in a step with at least 17 requests a (token, expert) pair whose expert serves no other token of the batch moves to an expert the batch already reads, if the router gives that expert at least 0.9x the pair's probability. 28-30 of the 64-104 experts a layer reads at 24-96 streams serve one pair, and each costs a full 1.5 MB read: 12% fewer expert weights per layer, 1.6-4.0% more tok/s at 20-96 streams, NLL unchanged on 343k tokens in every kind of text. A request that runs alone or with up to 15 others is routed bit for bit as before | `HQ_MOE_SHARE` (0; serve.sh: `17:0.9`), `HQ_MOE_SHARE_STATS` |
 | gdn-replay-conv-window | fix for gdn-spec-replay: in a step that also carries a prefill, and in every step in eager mode, the conv state of a speculative row stored two of the three tokens of its window, so after a step that accepted both drafts the next token read a stale conv input. In `MODE=mtp` the answer of a request that decoded while another request's prompt was being read began with the right words and turned into confident nonsense. Requests one at a time, `MODE=conc` and `K=1` were not affected | - |
 | qsa-topk-order | fix for stock vLLM: the sparse attention's block selection repeats. Above 2,048 tokens of context the indexer keeps 512 key blocks through vLLM's compiled `persistent_topk`, which is exact but hands out its output slots through an atomic: a row's blocks came out in another order on every call, and another set where scores tie at the 512th place. The rows that select are written again in block order, ties to the lowest blocks (a program per row in a prefill, per row and 1024 blocks in a decode step). Prompts of 2.1k to 26k tokens repeat to the last digit in both modes; nothing changes below the budget | `HQ_QSA_TOPK_ORDER` (1) |
+| moe-managed | the routed experts' weights (16.9 GiB of 20.2) in CUDA managed memory, read-mostly: the host keeps a copy, the card holds what fits, and an expert that is read while it is not on the card is paged in. The KV cache can then be larger than what the weights leave free: 500k tokens of context (first token after 246 s, 57-75 tok/s) and the model's 1M (824-827 s, 27-35 tok/s) on a 24 GB card, where ordinary memory ends at 320k. Same tensors and bytes, so the output is bit-identical. See [Long contexts](#long-contexts) | `HQ_MOE_MANAGED` (0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -576,6 +604,11 @@ moves.
 - A lazily applied rank-1 ring for the int8 GDN state, requantizing the state every few steps instead of every
   step: more accurate, but the prototype kernel was slower alone, the bound on the gain is about 4% at 96 streams,
   it costs 72-108 MB, and the layout change reaches the prefill, replay and KV-grouping code.
+- The KV cache in managed memory, so that the context pages and the weights stay (the first try at more than
+  320k tokens): correct, and 1% slower while everything fits, but past the card's capacity a 400k-token prompt was
+  read at 1,190 tokens per second and decoded at 1 tok/s. The sparse attention picks its 512 blocks all over the
+  context, so about 16% of a step's picks fault, and an evicted KV page is copied out and back. The experts page
+  far more gently (`moe-managed`): a text uses few of them, and the host copy never has to be written back.
 - `moe-fp4-decode` at the 24 routes of an MTP K=2 verify (`HQ_MOE_FP4_MAXR=24`): verify graph 6.37 / 6.62 ms against
   6.04 / 6.40 with Marlin, alternating boots. Duplicate experts across the three tokens share weights through L2
   (their CTAs launch side by side), so an explicit dedup would save little; at one token it reads ~50% of HBM peak
