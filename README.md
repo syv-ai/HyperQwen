@@ -29,7 +29,7 @@
 
 **Two Qwen models on one 24 GB consumer GPU, behind an OpenAI-compatible API with key auth.** On an RTX 3090,
 Qwen3.8-27B decodes 127 tok/s for one user and ~1,035 tok/s over 64 requests, with up to 240k tokens of context;
-Qwen4-35B-A3B decodes 207-226 tok/s for one user and about 2,820 tok/s over 96 requests. Underneath it is vLLM with a patch series and a model-preparation
+Qwen4-35B-A3B decodes 230 tok/s for one user on prose (400 to 650 on code and math) and about 2,820 tok/s over 96 requests. Underneath it is vLLM with a patch series and a model-preparation
 pipeline on top.
 
 ## Models
@@ -53,13 +53,14 @@ pipeline on top.
 </details>
 
 <details open>
-<summary><b>Qwen4-35B-A3B</b> · two modes, its own track on a newer vLLM</summary>
+<summary><b>Qwen4-35B-A3B</b> · three modes, its own track on a newer vLLM</summary>
 
 | Mode | Made for | Start with | On one RTX 3090 at 270 W |
 | --- | --- | --- | --- |
 | **conc** | API backends, pipelines, many requests at once | `MODE=conc` | about 2,820 tok/s over 96 requests (80 at a time before the int4 step) |
-| **mtp** | one user, the fastest single answer | `MODE=mtp` | 207-226 tok/s on prose, 301-320 on math and code |
-| **long prompts** | prompts of tens of thousands of tokens, one request up to 320k (1M with paging) | `MML=32768 SEQS=4` in front of either | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (conc) or 258 tok/s (mtp); 126k tokens: 24 s, then 180 or 290 tok/s; 320k tokens (conc, `MML=327680 SEQS=1 KVM=3600000000`): 66 s, then 170 tok/s; 1M tokens (conc, `HQ_MOE_MANAGED=1 MML=1048576 SEQS=1 KVM=11600000000`): 14 min, then 27-35 tok/s |
+| **mtp** | one user, the fastest single answer | `MODE=mtp` | 230 tok/s on prose, 400-408 on math and code, 589 on HumanEval problems |
+| **dflash** | one user's code, edits and worked math | `MODE=dflash` and a 0.8 GB drafter | 200 tok/s on prose, 393-451 on math and code, 657 on HumanEval problems |
+| **long prompts** | prompts of tens of thousands of tokens, one request up to 320k (1M with paging) | `MML=32768 SEQS=4` in front of `conc` or `mtp` | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (conc) or 260 tok/s (mtp); 126k tokens: 24 s, then 180 or 342 tok/s; 320k tokens (conc, `MML=327680 SEQS=1 KVM=3600000000`): 66 s, then 170 tok/s; 1M tokens (conc, `HQ_MOE_MANAGED=1 MML=1048576 SEQS=1 KVM=11600000000`): 14 min, then 27-35 tok/s |
 
 [Qwen4 quick start](qwen4/README.md#quick-start) · [results, and field reports from other cards](qwen4/README.md#results) ·
 [how it is built](qwen4/README.md#stack)

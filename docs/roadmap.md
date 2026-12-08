@@ -37,7 +37,7 @@ and TP=4; TP=3 and PP=3 are invalid for this model's head count, which is a
 property of the checkpoint rather than a missing feature.
 
 **Qwen4-35B-A3B on one 3090** has its own track in [qwen4/](../qwen4/README.md), on a
-newer vLLM than this pin: about 2,820 tok/s at 96 concurrent streams and 207-226 tok/s single-stream prose with MTP, from int8 dense and NVFP4 expert
+newer vLLM than this pin: about 2,820 tok/s at 96 concurrent streams, and single-stream 230 tok/s on prose and 589 on HumanEval problems with MTP, from int8 dense and NVFP4 expert
 weights and SM86 kernels for the MoE, hyper-connections and small GEMVs. Start at its
 [quick start](../qwen4/README.md#quick-start).
 
