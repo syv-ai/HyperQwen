@@ -20,7 +20,7 @@ What you need:
 - 40 GB of free host memory while it serves: the 20 GB n-gram table and the token embedding stay in host memory.
 - 45 GB of disk for the checkpoint, [syvai/Qwen4-35B-A3B-HyperQwen](https://huggingface.co/syvai/Qwen4-35B-A3B-HyperQwen): the
   converted weights with the MTP layer and the int4 sidecar, 43 GB, one directory for all three modes. The optional
-  DFlash2 drafter is 0.8 GB more, the Docker image 11 GB.
+  DFlash2 drafter is 0.8 GB more, the Docker image 11 GB (a 5 GB download).
 
 ### With Docker
 
@@ -326,7 +326,7 @@ re-export and may be edited; the hunks may not.
 | phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
 | prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
 | hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |
-| w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT` |
+| w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT`, `HQ_HCOLLECT_RE` (the layers it collects, a regex on the layer name: `linear_attn`) |
 | w4-calibration-tp | start collecting at the first corpus prefill, freeze before saving and verify each TP rank. Gather row-parallel inputs and slice full GPTQ weights at load | existing W4 knobs |
 | hc-large-m | HC down/up launch configs above 64 tokens (the down took 70-105 us per call at M = 65..128, now 21) | - |
 | gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
@@ -584,9 +584,12 @@ From the PR #499 field reports:
   windows or more (see `moe-share` under Benchmarks), not by two means over a few hundred.
 - `repeat_check.py`: greedy repeatability. Six prompts of 24 to 1229 tokens, and on a server with a context of 4096
   or more one of 2863 tokens (past the sparse attention's budget), each sent alone 12 times at temperature
-  0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first. `OTHER=3` puts an
-  unrelated request before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change
-  (the scheduler shortcut, the metadata reuse) has to reproduce the saved run to the last digit.
+  0 with top-5 logprobs and 12 times text-only; exit 1 if any run differs from the first, or if the text-only
+  answer is not the one of the logprobs run. Where those two part at tokens that the full head scores within a
+  bf16 step of each other (`TIE`, 0.13) it prints `TIE` and does not count it. `OTHER=3` puts an unrelated request
+  before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change (the scheduler
+  shortcut, the metadata reuse) has to reproduce the saved run to the last digit, as long as both boots read the
+  same Triton cache. Both limits are under "Greedy decoding repeats" below.
 - `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
@@ -628,6 +631,26 @@ tokens. `qsa-topk-order` writes the selection again in block order, ties to the 
 tokens then repeat to the last digit in both modes. It costs ten launches of 3-4 us in a decode step: at 26k tokens of
 context 5.38 against 5.34 ms per step in `MODE=conc` (186 against 187 tok/s), nothing measurable in `MODE=mtp`
 (7.66 against 7.65 ms per verify step) or in the time to the first token, and nothing below the budget.
+
+What repeats is a request on one boot. Two things are outside that.
+
+A boot from another Triton cache can differ in the last bits. An empty cache times FLA's autotuned GDN prefill kernels
+again. `merge_16x16_to_64x64_inverse_kernel` takes 15 to 17 us with 2 warps and with 4, measured in steps of one, so
+either can win (4 warps in five of six empty caches on this 3090), and its sums are added in another order under the
+other count. Each count is as exact as the other (4e-8 to 8e-8 from the fp64 inverse) and repeats itself, but 10 to
+100 of a million bf16 entries come out differently, by four steps at most. The router's top-8 turns that into other
+logprobs (up to 2.8 nats on a low-ranked token) and, in one of `repeat_check.py`'s six prompts, another answer from
+token 29 on. So `COMPARE=` against a run saved on another install tells nothing unless both boots took the same
+choices: keep the cache (`~/.triton`, the `qwen4-cache` volume), or copy the saved boot's `*/*.autotune.json` files,
+in their directories, into the empty cache before the first start. `repeat_check.py` says so when every run repeats
+and only the saved run differs. Three more kernels had taken another configuration in that cache (the chunk state, the
+KKT product, the cumulative sum): swapping each alone changed nothing.
+
+A request with logprobs and the same request without can pick different tokens where the two best ones are tied
+or one bf16 step apart. Logprobs take the full int8 head, which adds each group of 128 products in fp16; a
+text-only greedy request takes the LM-head screen, whose rescore adds them in fp32. Of 4,000 next tokens after
+pieces of this repository's docs, 11 differed: 6 where the full head scores the two tokens the same and 5 where
+they are 0.125 apart, none further. Each of the two requests repeats itself.
 
 Not covered: requests that run at the same time. The kernels pick their tiling by row count and the MoE places a
 row by what else is in the batch, so a request's last bits depend on what it is batched with, and in a step with 17
