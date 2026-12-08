@@ -41,13 +41,13 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 0f2b97b66 (mamba-md-reuse); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 57151f873 (mamba-md-reuse); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/worker/gpu/attn_utils.py b/v1/worker/gpu/attn_utils.py
-index e1720a2ac..bf6f43997 100644
+index e1720a2ac..6f523f7fb 100644
 --- a/v1/worker/gpu/attn_utils.py
 +++ b/v1/worker/gpu/attn_utils.py
-@@ -134,12 +134,87 @@
+@@ -134,12 +134,86 @@
          )
  
  
@@ -74,14 +74,13 @@ index e1720a2ac..bf6f43997 100644
 +    the builders; any other step that runs them clears it first, because it rewrites their buffers.
 +    """
 +
-+    __slots__ = ("key", "saved", "refresh", "num_hits", "num_checked")
++    __slots__ = ("key", "saved", "refresh", "num_checked")
 +
 +    def __init__(self) -> None:
 +        self.key: Any = None
 +        self.saved: dict[int, dict[str, Any]] = {}
 +        # speculative decoding: the builders' accepted-token buffers, restaged on every reuse
 +        self.refresh: list[torch.Tensor] = []
-+        self.num_hits = 0
 +        self.num_checked = 0
 +
 +    def clear(self) -> None:
@@ -135,7 +134,7 @@ index e1720a2ac..bf6f43997 100644
  def get_kv_cache_layer_configs(
      vllm_config: VllmConfig,
  ) -> dict[str, KVCacheLayerConfig]:
-@@ -492,7 +567,26 @@
+@@ -492,7 +566,26 @@
      ubatch_idx: int = 0,
      fast_prefill: FastPrefillBatchMetadata | None = None,
      req_idx: np.ndarray | None = None,
@@ -162,7 +161,7 @@ index e1720a2ac..bf6f43997 100644
      if _HQ_UBT_BATCH:
          _hq_gdn._HQ_PENDING = []
      seq_lens = seq_lens[:num_reqs]
-@@ -522,6 +616,14 @@
+@@ -522,6 +615,14 @@
          groups = groups_with_metadata_builders(attn_groups[i])
          if not groups:
              continue
@@ -177,7 +176,7 @@ index e1720a2ac..bf6f43997 100644
          block_table = block_tables[i]
          slot_mapping = slot_mappings[i]
          # Per-group causal for hybrid drafters (mixed SWA/full attention).
-@@ -599,10 +701,47 @@
+@@ -599,10 +700,45 @@
                  cached_metadata[reuse_key] = metadata
              for layer_name in attn_group.layer_names:
                  attn_metadata[layer_name] = metadata
@@ -192,9 +191,7 @@ index e1720a2ac..bf6f43997 100644
          if _pend:
              torch._foreach_copy_([d for d, _ in _pend], [s for _, s in _pend], non_blocking=True)
 +    if hq_reuse is not None:
-+        if hq_hit:
-+            hq_reuse.num_hits += 1
-+        else:
++        if not hq_hit:
 +            hq_reuse.key = hq_reuse_key
 +            if hq_reuse_key is not None and hq_accepted is not None:
 +                # the buffers the saved metadata reads its accepted-token counts from

@@ -12,36 +12,12 @@ ap.add_argument("--gs", type=int, default=128)
 ap.add_argument("--lm-head", default="int8")
 ap.add_argument("--mtp", default="quant")
 ap.add_argument("--embed", default="nvfp4")
-ap.add_argument("--mtp-experts", default="nvfp4")
 ap.add_argument("--dense", default="int8")
-ap.add_argument("--emul4", action="store_true", help="dense int8 container holding int4 (-7..7) values, MSE clip search")
-ap.add_argument("--lm-emul4", action="store_true")
-ap.add_argument("--keep-experts", type=int, default=0, help="prune routed experts to the K most-routed per layer")
-ap.add_argument("--route-counts", default="", help="per-layer expert routing counts (.npy) for --keep-experts")
-ap.add_argument("--drop-vision", action="store_true", default=True)
 a = ap.parse_args()
 GS = a.gs
 DENSE = re.compile(r"(linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|self_attn\.(q_proj|k_proj|v_proj|o_proj|indexer\.index_qk_proj)"
                    r"|mlp\.shared_expert\.(gate_proj|up_proj|down_proj)|ple\.(key_proj|value_proj)|fc_embedding|fc_hidden)\.weight$")
-def q_emul4(w):
-    """int4 RTN (levels -7..7) per GS group with per-group MSE-optimal clipping, stored in the int8 container."""
-    w = w.float(); o, i = w.shape
-    g = w.view(o, i // GS, GS)
-    amax = g.abs().amax(-1).clamp(min=1e-8)
-    best_s = amax / 7.0; best_e = None
-    for c in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75):
-        sc = amax * c / 7.0
-        e = ((torch.round(g / sc[..., None]).clamp(-7, 7) * sc[..., None] - g) ** 2).sum(-1)
-        if best_e is None:
-            best_e = e; best_s = sc
-        else:
-            m = e < best_e; best_e = torch.where(m, e, best_e); best_s = torch.where(m, sc, best_s)
-    q = (torch.round(g / best_s[..., None]).clamp(-7, 7) * 16).to(torch.int8).view(o, i)
-    return q, (best_s / 16).to(torch.bfloat16)
 def q_int8(w):
-    if a.emul4: return q_emul4(w)
-    return q_int8_plain(w)
-def q_int8_plain(w):
     w = w.float(); o, i = w.shape
     g = w.view(o, i // GS, GS)
     s = g.abs().amax(-1).clamp(min=1e-8) / 127.0
@@ -73,16 +49,6 @@ def q_nvfp4(w, amax=None):
         packed[r:r + step], bs[r:r + step] = _nvfp4_rows(w[r:r + step], s2)
     return packed, bs, s2.reshape(()).float(), torch.tensor(1.0)  # input_scale unused by W4A16
 os.makedirs(a.dst, exist_ok=True)
-KEEP = None
-if a.keep_experts:
-    import numpy as np
-    assert a.route_counts, "--keep-experts needs --route-counts"
-    cnt = np.load(a.route_counts)
-    # per layer: old expert ids kept, in ascending order; new id = position
-    KEEP = [sorted(np.argsort(-cnt[l], kind="stable")[:a.keep_experts].tolist()) for l in range(cnt.shape[0])]
-    REMAP = [{o: n for n, o in enumerate(k)} for k in KEEP]
-EXP = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(.*)$")
-GATE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.gate\.weight$")
 idx = json.load(open(f"{a.src}/model.safetensors.index.json"))
 files = sorted(set(idx["weight_map"].values()))
 qlayers = {}; newmap = {}
@@ -91,28 +57,17 @@ os.makedirs(SHARED, exist_ok=True)
 NGRAM_FILE = "ple-ngram.safetensors"
 ngram_shared = os.path.join(SHARED, NGRAM_FILE)
 ngram = {}  # the 19 GB PLE table: written once, hardlinked into every variant
-for f in ([] if os.environ.get("CONFIG_ONLY") else files):
+for f in files:
     out = {}
     with safe_open(f"{a.src}/{f}", "pt") as sf:
         for k in sf.keys():
-            if a.drop_vision and k.startswith("model.visual"): continue
+            if k.startswith("model.visual"): continue
             if k.startswith("mtp") and a.mtp == "drop": continue
             if ".ple.ple_embedding.ngram_embedding.shard_" in k:
                 if not os.path.exists(ngram_shared): ngram[k] = sf.get_tensor(k)
                 newmap[k] = NGRAM_FILE
                 continue
-            if KEEP is not None:
-                m = EXP.match(k)
-                if m:
-                    l, e = int(m.group(1)), int(m.group(2))
-                    if e not in REMAP[l]: continue
-                    k_new = f"model.language_model.layers.{l}.mlp.experts.{REMAP[l][e]}.{m.group(3)}"
-                    out[k_new] = sf.get_tensor(k); continue
             t = sf.get_tensor(k)
-            if KEEP is not None:
-                m = GATE.match(k)
-                if m:
-                    out[k] = t[KEEP[int(m.group(1))]].contiguous(); continue
             base = k[:-len(".weight")] if k.endswith(".weight") else None
             if DENSE.search(k) and (not k.startswith("mtp") or a.mtp == "quant") and t.dtype == torch.bfloat16:
                 if a.dense == "nvfp4":
@@ -128,7 +83,7 @@ for f in ([] if os.environ.get("CONFIG_ONLY") else files):
                 out[k] = pk; out[b + ".weight_scale"] = bs; out[b + ".weight_scale_2"] = s2.reshape(1)
                 qlayers[b] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
             elif k == "lm_head.weight" and a.lm_head == "int8":
-                q, s = q_emul4(t) if a.lm_emul4 else q_int8_plain(t); out[k] = q; out["lm_head.weight_scale"] = s
+                q, s = q_int8(t); out[k] = q; out["lm_head.weight_scale"] = s
                 qlayers["lm_head"] = {"quant_algo": "INT8_PB_WO", "group_size": GS}
             elif a.mtp == "quant" and k.startswith("mtp.layers.0.mlp.experts.") and t.dim() == 3:
                 # fused [E, out, in] bf16 MTP experts -> per-expert NVFP4 tensors
@@ -145,14 +100,10 @@ for f in ([] if os.environ.get("CONFIG_ONLY") else files):
                     amax = t[e].abs().max()
                     for pn, w in parts.items():
                         b = f"mtp.layers.0.mlp.experts.{e}.{pn}"
-                        if a.mtp_experts == "int8":
-                            q, sc = q_int8(w); out[b + ".weight"] = q; out[b + ".weight_scale"] = sc
-                            continue
                         pk, bs, s2, ins = q_nvfp4(w, amax)
                         out[b + ".weight"] = pk; out[b + ".weight_scale"] = bs
                         out[b + ".weight_scale_2"] = s2; out[b + ".input_scale"] = ins
-                qlayers["mtp.layers.0.mlp.experts"] = ({"quant_algo": "INT8_PB_WO", "group_size": GS} if a.mtp_experts == "int8"
-                                                       else {"quant_algo": "NVFP4", "group_size": 16})
+                qlayers["mtp.layers.0.mlp.experts"] = {"quant_algo": "NVFP4", "group_size": 16}
             else:
                 out[k] = t
     save_file(out, f"{a.dst}/{f}", metadata={"format": "pt"})
@@ -185,9 +136,6 @@ def fix_q(q):
     q[key] = keep
     return q
 cfg = json.load(open(f"{a.dst}/config.json"))
-if KEEP is not None:
-    cfg["text_config"]["num_experts"] = a.keep_experts
-    json.dump(KEEP, open(f"{a.dst}/hq_kept_experts.json", "w"))
 cfg["quantization_config"] = fix_q(cfg["quantization_config"])
 if "config_groups" in cfg["quantization_config"]: del cfg["quantization_config"]["config_groups"]
 json.dump(cfg, open(f"{a.dst}/config.json", "w"), indent=2)

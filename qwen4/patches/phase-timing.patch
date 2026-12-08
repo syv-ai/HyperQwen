@@ -10,7 +10,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: stays
 
---- exported from 4a831902d (phase-timing); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 4286bee76 (phase-timing); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
 index 893bae81f..57c0e0db7 100644
@@ -55,10 +55,10 @@ index cfb98b641..a95bb538a 100644
 +    _hq_phase.install()
 diff --git a/v1/engine/hq_phase.py b/v1/engine/hq_phase.py
 new file mode 100644
-index 000000000..edb7474fb
+index 000000000..f1923e987
 --- /dev/null
 +++ b/v1/engine/hq_phase.py
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,143 @@
 +"""HQ_PHASE=<every>: wall-time per engine phase (perf_counter wrappers, no GIL sampling bias).
 +Prints the mean ms per execute_model call of each wrapped function every <every> steps, to stdout (serve.log)."""
 +import collections
@@ -70,7 +70,6 @@ index 000000000..edb7474fb
 +_N = collections.defaultdict(int)
 +_STEPS = [0]
 +_EVERY = int(os.environ.get("HQ_PHASE", "0") or 0)
-+_DEPTH = [0]
 +
 +TARGETS = [
 +    ("vllm.v1.engine.core", "EngineCore", "step_with_batch_queue"),
@@ -85,7 +84,7 @@ index 000000000..edb7474fb
 +    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "finish_requests"),
 +    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner", "add_requests"),
 +    ("vllm.v1.worker.gpu.model_states.mamba_hybrid", "MambaHybridModelState", "prepare_attn"),
-+    ("vllm.models.qwen4_exp.nvidia.model_state", None, None),  # resolved below: every class's prepare_inputs
++    ("vllm.models.qwen4_exp.nvidia.model_state", None, "prepare_inputs"),  # every class that defines it
 +    ("vllm.v1.worker.gpu.cudagraph_utils", None, "run_fullgraph"),
 +    ("vllm.v1.worker.gpu.sample.sampler", "Sampler", "__call__"),
 +    ("vllm.v1.worker.gpu.attn_utils", None, "build_attn_metadata"),
@@ -179,13 +178,9 @@ index 000000000..edb7474fb
 +        except Exception as e:  # noqa: BLE001
 +            print("HQPHASE skip", mod, e, flush=True)
 +            continue
-+        if cls is None and meth is None:
-+            for k, v in list(vars(m).items()):
-+                if isinstance(v, type) and v.__module__ == m.__name__ and "prepare_inputs" in vars(v):
-+                    _wrap(v, "prepare_inputs", k + ".prepare_inputs")
-+            continue
 +        if cls is None:
-+            # module function: also rebind in modules that imported it by name
++            # a module function (also rebound in the modules that imported it by name), or, where the module
++            # has none of that name, the method of every class of the module that defines it
 +            if not hasattr(m, meth):
 +                for k, v in list(vars(m).items()):
 +                    if isinstance(v, type) and v.__module__ == m.__name__ and meth in vars(v):

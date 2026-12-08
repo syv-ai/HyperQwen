@@ -116,7 +116,7 @@ for i in range(S):
 ref = [score(i, alone[i]) for i in range(S)]
 print(f"{S} prompts of {len(prompts[0])} tokens, {MAXTOK} answer tokens, context {MML}; alone: "
       + ", ".join(f"NLL {m:.3f} (worst {WINDOW}: {w:.2f})" for m, w in ref))
-bad = 0; total = 0; overlapped = 0
+bad = 0; overlapped = 0
 for run in range(RUNS):
     res = [None] * S
     th = [threading.Thread(target=generate, args=(i, res)) for i in range(S)]
@@ -131,12 +131,12 @@ for run in range(RUNS):
         # time this request decoded while another one had not produced a token yet (it was still in its prompt)
         over = max(0.0, min(res[i]["end"], last_first) - res[i]["first"])
         flag = m > ref[i][0] + TOL or w > ref[i][1] + WTOL
-        bad += flag; total += 1; overlapped += over > 0
+        bad += flag; overlapped += over > 0
         print(f"run {run + 1} request {i}: NLL {m:.3f} (alone {ref[i][0]:.3f}), worst {WINDOW}: {w:.2f} (alone {ref[i][1]:.2f}), "
               f"alone answer for {same} of {len(res[i]['ids'])} tokens, decoded {over:.1f} s next to a prompt"
               + ("  <-- CORRUPTED" if flag else ""))
         if flag or os.environ.get("SHOW") == "1":
             show("alone  ", alone[i], *ref[i]); show("overlap", res[i], m, w)
-print(f"overlap check: {bad} of {total} answers flagged ({overlapped} decoded next to another request's prompt)"
+print(f"overlap check: {bad} of {RUNS * S} answers flagged ({overlapped} decoded next to another request's prompt)"
       + ("" if overlapped else "; no request overlapped a prompt: use longer prompts or more streams"))
 sys.exit(1 if bad else 0)

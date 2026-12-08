@@ -12,15 +12,15 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from cbdc624d6 (hc-large-m); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from fed2446fa (hc-large-m); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
-index 5498d08a6..dc0386605 100644
+index 3d794aba8..396ca3755 100644
 --- a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
 +++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
-@@ -161,12 +161,10 @@
+@@ -157,12 +157,10 @@
              wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
-             HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
+             HAS_SCALE=sd is not None, R=R, HC=HC, num_warps=nw)
          return act, inj
 -    if M <= 64:
 -        BLOCK_M = max(16, triton.next_power_of_2(M))
@@ -35,7 +35,7 @@ index 5498d08a6..dc0386605 100644
      m_tiles = triton.cdiv(M, BLOCK_M)
      M_PAD = m_tiles * BLOCK_M
      ws = torch.empty(split * M_PAD * N, dtype=torch.float32, device=xn.device)
-@@ -184,7 +182,7 @@
+@@ -180,7 +178,7 @@
  def up_gate_mix(act, wu, su, xn, HC):
      M, R = act.shape
      H = wu.shape[0] // HC

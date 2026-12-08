@@ -6,10 +6,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: folded into the track's W4 implementation
 
---- exported from ed91e81 (w4-calibration-tp); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from fccda9cd0 (w4-calibration-tp); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/quantization/hq_w4_marlin.py b/model_executor/layers/quantization/hq_w4_marlin.py
-index 07d3d75..25ccd18 100644
+index 07d3d7569..25ccd182c 100644
 --- a/model_executor/layers/quantization/hq_w4_marlin.py
 +++ b/model_executor/layers/quantization/hq_w4_marlin.py
 @@ -71,6 +71,23 @@
@@ -77,10 +77,10 @@ index 07d3d75..25ccd18 100644
          if sc:
              logger.warning("HQ_W4: %s is not in HQ_W4_SIDECAR (or does not match); using round-to-nearest int4", prefix)
 diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
-index 9349232..6b9f67e 100644
+index d8f09816d..54b0356fc 100644
 --- a/model_executor/layers/quantization/hq_w8a16_op.py
 +++ b/model_executor/layers/quantization/hq_w8a16_op.py
-@@ -207,22 +207,65 @@
+@@ -206,22 +206,65 @@
  _HACC: dict = {}
  
  

@@ -17,7 +17,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from ad7a67fae (gdn-state-int8); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 1742579c7 (gdn-state-int8); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/gdn/hq_gdn_state8.py b/model_executor/layers/mamba/gdn/hq_gdn_state8.py
 new file mode 100644
@@ -234,7 +234,7 @@ index 000000000..45b270f48
 +            res.append(f"int8 bv{bv}/nw{nw} {bench(lambda: decode8(q2, a2, b2, A_log, dt_bias, K ** -0.5, hq, hs, o2, ii, bv=bv, nw=nw)):.1f}")
 +        print("  ".join(res))
 diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 6d4c9d4b3..c59248e8a 100644
+index f1637b7f5..fdcf88171 100644
 --- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -822,6 +822,8 @@
@@ -281,7 +281,7 @@ index 6d4c9d4b3..c59248e8a 100644
          self,
 @@ -1078,6 +1089,15 @@
              self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
-             and not _HQ_GDN_REPLAY
+             and not self._hq_replay_on()
          )
 +        if _HQ_STATE8 and (
 +            self.speculative_config is not None

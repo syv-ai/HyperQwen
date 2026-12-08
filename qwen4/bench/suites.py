@@ -51,16 +51,15 @@ def metric():
     return v
 
 
-def chat_ids(user_msg, prefix=""):
-    ids = post("/tokenize", {"model": "qwen4", "messages": [{"role": "user", "content": user_msg}],
-                             "add_generation_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})["tokens"]
-    if prefix:
-        ids = ids + post("/tokenize", {"model": "qwen4", "prompt": prefix, "add_special_tokens": False})["tokens"]
-    return ids
+def chat_ids(user_msg, tail=()):
+    """the token ids of a chat prompt, then `tail`: tokens the answer starts with"""
+    return post("/tokenize", {"model": "qwen4", "messages": [{"role": "user", "content": user_msg}],
+                              "add_generation_prompt": True,
+                              "chat_template_kwargs": {"enable_thinking": False}})["tokens"] + list(tail)
 
 
-def generate(ids):
-    b = {"model": "qwen4", "prompt": ids, "max_tokens": MAXT, "temperature": 0.0, "stream": True,
+def generate(ids, max_tokens=MAXT):
+    b = {"model": "qwen4", "prompt": ids, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
          "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
     t0 = time.perf_counter()
     r = urllib.request.urlopen(urllib.request.Request(URL + "/v1/completions", json.dumps(b).encode(),
@@ -189,9 +188,10 @@ else:
 
 def make_prompts():
     if SUITE == "humaneval":
+        fence = post("/tokenize", {"model": "qwen4", "prompt": "```python\n", "add_special_tokens": False})["tokens"]
         return [chat_ids("Complete the following Python function. Output ONLY valid Python code "
                          "(either the full function or its body) inside a ```python code block, with no explanations.\n\n"
-                         f"```python\n{r['prompt']}```", "```python\n") for r in rows]
+                         f"```python\n{r['prompt']}```", fence) for r in rows]
     return [chat_ids("Solve the following grade-school math problem concisely step by step. "
                      "End your response with the final numeric answer on the last line in the exact format: "
                      f"#### <number>\n\nProblem: {r['question']}") for r in rows]
@@ -205,17 +205,12 @@ WAIT_S = float(os.environ.get("WAIT_S", "600"))    # the most a run spends on re
 
 def canary():
     """ms to the first token of a short request: the host's health, whatever the drafter"""
-    global MAXT
-    keep, MAXT = MAXT, 24
-    try:
-        _, n, n1, t0, t1, t2 = generate(CANARY)
-    finally:
-        MAXT = keep
+    _, _, _, t0, t1, _ = generate(CANARY, 24)
     return (t1 - t0) * 1e3
 
 
 def one(i):
-    r, ids = rows[i], prompts[i]
+    ids = prompts[i]
     m0 = metric()
     text, n, n1, t0, t1, t2 = generate(ids)
     m1 = metric()

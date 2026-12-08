@@ -14,7 +14,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from bf8a6617b (w4-gdn); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 48a6edbed (w4-gdn); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/quantization/hq_w4_marlin.py b/model_executor/layers/quantization/hq_w4_marlin.py
 new file mode 100644
@@ -129,10 +129,10 @@ index 000000000..07d3d7569
 +    return apply_gptq_marlin_linear(x, layer._hq_w4q, layer._hq_w4s, layer._hq_w4zp, get_marlin_workspace(x.device),
 +                                    WTYPE, N, K)
 diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
-index 9c8a2eb2c..aa08e609e 100644
+index 1e153bb9a..adf13b0c9 100644
 --- a/model_executor/layers/quantization/hq_w8a16_op.py
 +++ b/model_executor/layers/quantization/hq_w8a16_op.py
-@@ -132,9 +132,37 @@
+@@ -131,9 +131,37 @@
      return bn, split, 4, 3
  
  

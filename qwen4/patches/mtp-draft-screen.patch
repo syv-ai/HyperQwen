@@ -13,13 +13,13 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 7c6e9eabb (mtp-draft-screen); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 0b3e2b8a7 (mtp-draft-screen); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
-index 0d066c69e..082a14fb1 100644
+index 0d066c69e..4de562375 100644
 --- a/models/qwen4_exp/nvidia/mtp.py
 +++ b/models/qwen4_exp/nvidia/mtp.py
-@@ -516,10 +516,25 @@
+@@ -516,16 +516,29 @@
          self._hq_vocab_s = sc[ids].contiguous().to(dev)
          self._hq_vocab_ids = ids.to(dev)
          del w, sc
@@ -34,14 +34,23 @@ index 0d066c69e..082a14fb1 100644
      def compute_logits(
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
+-        if getattr(self, "_hq_vocab_q", None) is not None:
 +        scr = getattr(self, "_hq_vocab_screen", None)
 +        if scr is not None:
 +            from vllm.model_executor.layers.quantization.hq_lm_screen import MAXM
 +            hs = hidden_states.contiguous()
 +            small = torch.cat([scr(hs[i:i + MAXM], 1, hs.dtype) for i in range(0, hs.shape[0], MAXM)])
-+            out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
-+            out[:, self._hq_vocab_ids] = small
-+            return out
-         if getattr(self, "_hq_vocab_q", None) is not None:
++        elif getattr(self, "_hq_vocab_q", None) is not None:
              small = torch.ops.vllm.hq_w8a16(hidden_states, self._hq_vocab_q, self._hq_vocab_s)
-             out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
+-            out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
+-            out[:, self._hq_vocab_ids] = small
+-            return out
+-        return self.logits_processor(self.lm_head, hidden_states)
++        else:
++            return self.logits_processor(self.lm_head, hidden_states)
++        out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
++        out[:, self._hq_vocab_ids] = small
++        return out
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         def remap_weight_names():

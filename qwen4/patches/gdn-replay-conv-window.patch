@@ -49,10 +49,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed with gdn-spec-replay
 
---- exported from 1a5576c76 (gdn-replay-conv-window); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from d144c4487 (gdn-replay-conv-window); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 9713b7e6e..4f41823bf 100644
+index 070aa7ee6..18c9f5962 100644
 --- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -2328,7 +2328,12 @@
