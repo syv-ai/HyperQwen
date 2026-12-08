@@ -37,3 +37,4 @@ qsa-topk-order.patch
 moe-managed.patch
 lm-head-screen-tp.patch
 gdn-replay-no-prefix-cache.patch
+dflash2-drafter.patch

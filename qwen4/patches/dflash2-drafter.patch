@@ -1,0 +1,157 @@
+Qwen4 hands a DFlash drafter the hidden states it reads, and "dflash" joins the drafter methods Qwen4 accepts.
+With that, vLLM's own DFlash speculator serves RadixArk/Qwen4-35B-A3B-Dflash2 (Apache-2.0, 0.8 GB) next to the
+target. serve.sh has it as MODE=dflash.
+
+vLLM's layer id L stands for the hidden state after L layers. In Qwen4 that state is four hyper-connection
+streams with a combine still pending between two layers, so there is no single tensor to hand out. The tap is
+the one stream that layer L's attention reads from it (after the PLE addition, in the layer that has one), which
+the layer computes anyway: a layer whose index is in aux_hidden_state_layers appends it to a list, and the model
+returns the list beside the sample states. The DFlash2 drafter reads layers 20, 24, 28, 32 and 36. Without a
+drafter the tuple is empty, no layer taps, and the forward returns what it returned before. The taps are on
+Qwen4ExpForConditionalGeneration, the class of the released checkpoints, which has the rest of vLLM's
+hidden-state interface from Qwen3.5. The text-only Qwen4ExpForCausalLM does not have it, and no checkpoint here
+uses that class, so it takes no drafter of this kind.
+
+Measured on the 3090 at 270 W, 2026-12-08, one request at a time, greedy, seven drafts in every step, against
+the MTP head with two drafts in every step on the same day:
+  al_eval.py prose / math / code              176-177 / 448 / 387 tok/s against 233 / 331-332 / 344-345
+  board.py essay / quicksort / JSON / edit    223.3 / 470.2 / 443.5 / 702.2 against 303.3 / 357.8 / 381.9 / 391.1
+  HumanEval-164, 512 tokens, thinking off     152 solved, 658.5 tok/s (mean of the problems' rates) against 149, 386.2
+  GSM8K-200                                   196 right, 528.4 tok/s against 193, 369.0
+A step takes about 7.5 ms and 0.42 ms more per draft token: the drafter writes all its tokens in one pass, so a
+draft token costs a row to verify. It is the faster drafter where most drafts are kept and the slower one on
+prose, where the MTP head's two drafts cost less than the drafter's pass.
+
+Checks with the drafter: arithmetic QA 65/65, repeat_check.py passes (every prompt 12 times, tokens and top-5
+logprobs identical), overlap_check.py flags 0 of 6 answers, no traceback.
+
+Kind: own
+What: hidden-state taps on Qwen4 for a DFlash drafter, and "dflash" in Qwen4's drafter gate
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM serves DFlash drafters on Qwen4
+
+--- exported from 4832c7ed3 (dflash2-drafter); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/models/config.py b/model_executor/models/config.py
+index 8504abce7..02a8b2493 100644
+--- a/model_executor/models/config.py
++++ b/model_executor/models/config.py
+@@ -1666,14 +1666,17 @@
+                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
+             )
+         spec_config = vllm_config.speculative_config
++        # HyperQwen (dflash2-drafter): "dflash", for a DFlash drafter that reads
++        # the hidden-state taps of models/qwen4_exp/nvidia/model.py
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
+             "ngram",
+             "ngram_gpu",
++            "dflash",
+         }:
+             raise NotImplementedError(
+                 "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "checkpoint, linear n-gram proposers and DFlash drafters"
+             )
+ 
+ 
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index f9ec6c0e4..9fcaa9a1d 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -377,6 +377,7 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        tap: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -410,6 +411,9 @@
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if tap is not None:
++            # HyperQwen (dflash2-drafter): the one-stream state this layer's attention reads
++            tap.append(block_input)
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -509,6 +513,8 @@
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
+         self.vocab_size = config.vocab_size
++        # HyperQwen (dflash2-drafter): layers whose attention input a drafter reads (set_aux_hidden_state_layers)
++        self.aux_hidden_state_layers: tuple[int, ...] = ()
+         self._qsa_layer_ids = frozenset(
+             layer_idx
+             for layer_idx, layer_type in enumerate(config.layer_types)
+@@ -667,6 +673,7 @@
+             hidden_states = intermediate_tensors["hidden_states"]
+ 
+         full_num_tokens = positions.shape[-1]
++        aux_hidden_states: list[torch.Tensor] = []
+         block_output = None
+         injection = None
+         last_layer = None
+@@ -696,6 +703,11 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                tap=(
++                    aux_hidden_states
++                    if layer_idx in self.aux_hidden_state_layers
++                    else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -763,6 +775,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -850,6 +864,27 @@
+     return out
+ 
+ 
++# HyperQwen (dflash2-drafter): hidden-state taps for a DFlash drafter. vLLM's layer id L stands for the hidden state
++# after L layers. Between two layers that state is four hyper-connection streams with a pending combine; the tap is
++# the one stream that layer L's attention reads from it (after the PLE addition, in the layer that has one), which
++# the layer computes anyway. The DFlash2 drafter of RadixArk/Qwen4-35B-A3B-Dflash2 reads layers 20, 24, 28, 32, 36.
++# On Qwen4ExpForConditionalGeneration, the class of the released checkpoints, which has the rest of vLLM's
++# hidden-state interface from Qwen3.5; the text-only Qwen4ExpForCausalLM does not, and takes no drafter of this kind.
++def _hq_set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++    inner = self.language_model.model
++    layers = tuple(sorted(set(int(i) for i in layers)))
++    if layers and not (0 <= layers[0] and layers[-1] < len(inner.layers)):
++        raise ValueError(
++            f"aux hidden state layers {layers} outside 0..{len(inner.layers) - 1}"
++        )
++    inner.aux_hidden_state_layers = layers
++
++
++def _hq_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
++    n = len(self.language_model.model.layers)
++    return (2, n // 2, n - 3)
++
++
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
+@@ -1123,6 +1158,10 @@
+     SupportsReplaySSM,
+ ):
+     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
++    # HyperQwen (dflash2-drafter): hidden-state taps for a DFlash drafter
++    supports_eagle3 = True
++    set_aux_hidden_state_layers = _hq_set_aux_hidden_state_layers
++    get_eagle3_default_aux_hidden_state_layers = _hq_default_aux_hidden_state_layers
+     get_kv_cache_groups = classmethod(_hq_kv_cache_groups)
+     get_packed_hybrid_block_size = classmethod(_hq_packed_block_size)
+ 
