@@ -58,12 +58,14 @@ def _nvfp4_rows(w, s2):
     idx = (mag[..., None] - E2M1).abs().argmin(-1)
     code = (idx | ((x < 0).to(torch.long) << 3)).to(torch.uint8).view(o, i)
     return code[:, 0::2] | (code[:, 1::2] << 4), bs
-def q_nvfp4(w):
+def q_nvfp4(w, amax=None):
     """ModelOpt NVFP4: per-16 e4m3 block scale times global fp32 scale_2; two e2m1 per byte, even col low nibble.
+    amax: the maximum that sets scale_2 (default: w's own). The gate and up halves of an expert pass their common
+    maximum: vLLM fuses them into w13 and keeps one scale_2, gate's.
     Rows go in chunks of ~1M elements: the nearest-level search makes float32 temporaries 8x the weight, which for
     the 248k x 2048 embedding was ~38 GB (OOM in a 34 GB container, #499 review). Same bytes as one pass."""
     o, i = w.shape
-    s2 = w.abs().max().float().clamp(min=1e-8) / (6.0 * 448.0)
+    s2 = (w.abs().max() if amax is None else amax).float().clamp(min=1e-8) / (6.0 * 448.0)
     step = max(1, (1 << 20) // i)
     packed = torch.empty(o, i // 2, dtype=torch.uint8)
     bs = torch.empty(o, i // 16, dtype=torch.float8_e4m3fn)
@@ -137,12 +139,16 @@ for f in ([] if os.environ.get("CONFIG_ONLY") else files):
                         parts = {"gate_proj": t[e, :half], "up_proj": t[e, half:]}
                     else:
                         parts = {"down_proj": t[e]}
+                    # one scale_2 per fused tensor. With one per half, vLLM scaled every up_proj by gate's scale_2
+                    # (0.36x to 3.06x of its own over the 256 experts) and logged "w1_weight_scale_2 must match
+                    # w3_weight_scale_2" (PR #499)
+                    amax = t[e].abs().max()
                     for pn, w in parts.items():
                         b = f"mtp.layers.0.mlp.experts.{e}.{pn}"
                         if a.mtp_experts == "int8":
                             q, sc = q_int8(w); out[b + ".weight"] = q; out[b + ".weight_scale"] = sc
                             continue
-                        pk, bs, s2, ins = q_nvfp4(w)
+                        pk, bs, s2, ins = q_nvfp4(w, amax)
                         out[b + ".weight"] = pk; out[b + ".weight_scale"] = bs
                         out[b + ".weight_scale_2"] = s2; out[b + ".input_scale"] = ins
                 qlayers["mtp.layers.0.mlp.experts"] = ({"quant_algo": "INT8_PB_WO", "group_size": GS} if a.mtp_experts == "int8"
