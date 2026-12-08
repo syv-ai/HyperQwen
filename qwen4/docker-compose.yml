@@ -16,12 +16,12 @@
 services:
   qwen4:
     # Built by .github/workflows/docker-image.yml on every push to main. Where the tag cannot be pulled, `up`
-    # builds the same image from qwen4/Dockerfile under this name (`up --build` always does).
+    # builds the same image from qwen4/Dockerfile under this name (`up --build` always does). That is what
+    # Compose does for a service with `image` and `build` and no `pull_policy`, so none is set here.
     image: ghcr.io/syv-ai/hyperqwen-qwen4:latest
     build:
       context: ..
       dockerfile: qwen4/Dockerfile
-    pull_policy: missing
     ipc: host
     env_file:
       - path: .env

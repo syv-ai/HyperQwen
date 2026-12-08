@@ -22,7 +22,8 @@
 #   ghcr.io/syv-ai/hyperqwen-qwen4:sha-<7>     immutable, one per commit
 #
 # Its gate is qwen4/apply.sh (the base diff and qwen4/patches/series against
-# the nightly wheel) and the track's CPU tests, run by the Dockerfile.
+# the nightly wheel) and the track's CPU tests, run by the Dockerfile. The job
+# also puts qwen4/docker-compose.yml through Compose's own parser.
 
 name: docker image
 
@@ -105,6 +106,22 @@ jobs:
           df -h /
 
       - uses: actions/checkout@v4
+
+      # qwen4/docker-compose.yml through Compose's own parser: at its defaults, with the variables the quick
+      # start names, and with a qwen4/.env. A file that does not resolve fails the job; what it resolves to is
+      # in the log. No container starts: a runner has no GPU to reserve.
+      - name: Compose file resolves
+        run: |
+          docker compose version
+          docker compose -f qwen4/docker-compose.yml config
+          MODE=mtp PORT=8001 BIND=0.0.0.0 GPU_COUNT=all MODELS_DIR=/tmp/models VLLM_API_KEY=example K=4 \
+            docker compose -f qwen4/docker-compose.yml config
+          # qwen4/.env: a knob the file lists under `environment` and one it does not both reach the container
+          printf 'SEQS=4\nHQ_PROMPT_LOGPROBS_CHUNK=64\n' > qwen4/.env
+          docker compose -f qwen4/docker-compose.yml config | tee "$RUNNER_TEMP/resolved.yaml"
+          grep -q 'SEQS' "$RUNNER_TEMP/resolved.yaml"
+          grep -q 'HQ_PROMPT_LOGPROBS_CHUNK' "$RUNNER_TEMP/resolved.yaml"
+          rm qwen4/.env
 
       - uses: docker/setup-buildx-action@v3
 

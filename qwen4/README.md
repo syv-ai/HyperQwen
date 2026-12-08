@@ -40,7 +40,7 @@ replaces the container. The first `up` gets the image, fetches the checkpoint in
 kernels into a volume; a later start does none of the three.
 
 The image is `ghcr.io/syv-ai/hyperqwen-qwen4`, built from `qwen4/Dockerfile` by CI on every push to `main`. Where
-it cannot be pulled, compose builds it. Without compose:
+it cannot be pulled, compose builds it (`up -d --build` builds it in any case). Without compose:
 
 ```bash
 docker build -f qwen4/Dockerfile -t hyperqwen-qwen4 .
@@ -62,10 +62,10 @@ revisions, compiled its kernels with the image's own toolkit (11 minutes to the 
 tokens and logprobs of the venv install's saved runs (`repeat_check.py` with `COMPARE=`) and QA 65/65. Rates were
 the venv's within 3%: 96 streams 2790 tok/s against 2838-2844 the same day, one stream 192, `MODE=mtp` prose /
 math / code 229 / 388 / 402 against 230 / 397 / 406. That box is itself a container and cannot run a Docker
-daemon, so the image ran there unpacked, under [udocker](https://github.com/indigo-dc/udocker). `docker build` runs
-in CI on every pull request; `docker run --gpus all` and compose are what we have not run ourselves. A tester ran
-the same package list under Docker Desktop with the WSL2 backend
-([On other cards and shared cards](#on-other-cards-and-shared-cards)).
+daemon, so the image ran there unpacked, under [udocker](https://github.com/indigo-dc/udocker). CI builds the
+image and resolves the compose file (`docker compose config`) on every pull request; `docker run --gpus all` and
+`docker compose up` are what we have not run ourselves. A tester ran the same package list under Docker Desktop
+with the WSL2 backend ([On other cards and shared cards](#on-other-cards-and-shared-cards)).
 
 ### In a venv
 
