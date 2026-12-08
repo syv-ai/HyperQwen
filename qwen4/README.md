@@ -7,7 +7,8 @@
 **On an RTX 3090 at 270 W: about 2,820 tok/s over 96 concurrent requests, and for one user 230 tok/s on prose, 400 on math and code and 589 on HumanEval problems (657 with the DFlash2 drafter).**
 
 A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `docker/requirements.txt`, so this
-directory carries its own base, patch series, converter, launcher and benchmarks. Nothing here touches `patches/`.
+directory carries its own base, patch series, converter, launcher, image and benchmarks. Nothing here touches
+`patches/`.
 
 ## Quick start
 
@@ -15,13 +16,61 @@ What you need:
 
 - One 24 GB NVIDIA card. The numbers on this page are from an RTX 3090; the RTX 3090 Ti, 4090 and 5090 run the
   same recipe (field reports below).
-- Linux, or WSL2, with a driver for CUDA 13 (tested: 615) and a CUDA toolkit whose `nvcc` is on `PATH`: the
-  first boot compiles one module with it.
-- [uv](https://docs.astral.sh/uv/), `git` and GNU `patch`.
+- Linux, or WSL2, with a driver for CUDA 13 (tested: 615).
 - 40 GB of free host memory while it serves: the 20 GB n-gram table and the token embedding stay in host memory.
-- 110 GB of disk for the whole path: 44 GB for the download, 21 GB for each of the two converted checkpoints
-  and 20 GB for the n-gram table they share. The download can go once both are converted, unless you want the
-  int4 step below. The optional DFlash2 drafter is 0.8 GB more.
+- 45 GB of disk for the checkpoint, [syvai/Qwen4-35B-A3B-HyperQwen](https://huggingface.co/syvai/Qwen4-35B-A3B-HyperQwen): the
+  converted weights with the MTP layer and the int4 sidecar, 43 GB, one directory for all three modes. The optional
+  DFlash2 drafter is 0.8 GB more, the Docker image 11 GB.
+
+### With Docker
+
+The host needs Docker with the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+and nothing else:
+
+```bash
+git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
+docker compose -f qwen4/docker-compose.yml up -d        # MODE=conc: many requests at once
+docker compose -f qwen4/docker-compose.yml logs -f
+```
+
+`MODE=mtp` in front of the `up` line serves one user with the fastest single answer, `MODE=dflash` the fastest in
+code, edits and worked math (it fetches the drafter too). A card runs one mode at a time: `up` with another `MODE`
+replaces the container. The first `up` gets the image, fetches the checkpoint into `./models` and compiles the
+kernels into a volume; a later start does none of the three.
+
+The image is `ghcr.io/syv-ai/hyperqwen-qwen4`, built from `qwen4/Dockerfile` by CI on every push to `main`. Where
+it cannot be pulled, compose builds it. Without compose:
+
+```bash
+docker build -f qwen4/Dockerfile -t hyperqwen-qwen4 .
+docker run --gpus all --ipc host -p 127.0.0.1:8000:8000 -v "$PWD/models:/models" -v hyperqwen-qwen4-cache:/cache \
+  -e MODE=mtp hyperqwen-qwen4
+```
+
+The knobs of the table below are environment variables of the container. With compose they go in front of the
+`up` line, as `MODE` does, or into `qwen4/.env`; a variable that the compose file does not list under
+`environment` reaches the container only from `qwen4/.env`. With `docker run` each is `-e NAME=value`. Arguments
+for `vllm serve` follow `serve` after the image name (`... hyperqwen-qwen4 serve --max-num-batched-tokens 4096`).
+With `MODEL=/models/<directory>` the container serves a checkpoint of your own from the mounted directory and
+fetches nothing.
+
+**How this was tested** (2026-12-08). The Dockerfile's steps ran one by one on the 3090 box, and what they made was
+started there from its entrypoint in all three modes. It fetched the checkpoint and the drafter at their pinned
+revisions, compiled its kernels with the image's own toolkit (11 minutes to the first `/health` in `MODE=mtp`, 8 in
+`MODE=dflash`, 4 in `MODE=conc`; a later start takes 3 and fetches and compiles nothing), and in each mode gave the
+tokens and logprobs of the venv install's saved runs (`repeat_check.py` with `COMPARE=`) and QA 65/65. Rates were
+the venv's within 3%: 96 streams 2790 tok/s against 2838-2844 the same day, one stream 192, `MODE=mtp` prose /
+math / code 229 / 388 / 402 against 230 / 397 / 406. That box is itself a container and cannot run a Docker
+daemon, so the image ran there unpacked, under [udocker](https://github.com/indigo-dc/udocker). `docker build` runs
+in CI on every pull request; `docker run --gpus all` and compose are what we have not run ourselves. A tester ran
+the same package list under Docker Desktop with the WSL2 backend
+([On other cards and shared cards](#on-other-cards-and-shared-cards)).
+
+### In a venv
+
+Besides the list above: a CUDA toolkit whose `nvcc` is on `PATH` (the first boot compiles one module with it),
+[uv](https://docs.astral.sh/uv/), `git` and GNU `patch`.
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
@@ -30,19 +79,22 @@ git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
 VENV=$PWD/venv-qwen4 bash qwen4/install.sh
 source venv-qwen4/bin/activate
 
-# 2. download the NVFP4 release and convert it (on the CPU, a few minutes per checkpoint)
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
-python qwen4/scripts/convert_q4.py models/Qwen4-35B-A3B-NVFP4 models/q4-sm86-v2  --mtp drop  --lm-head int8 --embed nvfp4 --dense int8
-python qwen4/scripts/convert_q4.py models/Qwen4-35B-A3B-NVFP4 models/q4-sm86-v2m --mtp quant --lm-head int8 --embed nvfp4 --dense int8
+# 2. the checkpoint
+hf download syvai/Qwen4-35B-A3B-HyperQwen --local-dir models/Qwen4-35B-A3B-HyperQwen
 
 # 3. serve one of the modes (a card runs one at a time)
-MODE=conc MODEL=$PWD/models/q4-sm86-v2  bash qwen4/serve.sh    # many requests at once
-MODE=mtp  MODEL=$PWD/models/q4-sm86-v2m bash qwen4/serve.sh    # one user, the fastest single answer
+MODE=conc MODEL=$PWD/models/Qwen4-35B-A3B-HyperQwen bash qwen4/serve.sh    # many requests at once
+MODE=mtp  MODEL=$PWD/models/Qwen4-35B-A3B-HyperQwen bash qwen4/serve.sh    # one user, the fastest single answer
 
 # optional: the DFlash2 drafter, faster than the model's own MTP head on code, edits and worked math
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
-MODE=dflash MODEL=$PWD/models/q4-sm86-v2 DRAFT=$PWD/models/Qwen4-35B-A3B-Dflash2 bash qwen4/serve.sh
+MODE=dflash MODEL=$PWD/models/Qwen4-35B-A3B-HyperQwen DRAFT=$PWD/models/Qwen4-35B-A3B-Dflash2 bash qwen4/serve.sh
 ```
+
+Both installs keep the checkpoint in `./models` under the same name, so one download serves either. To make the
+checkpoint yourself from the NVFP4 release, see [Checkpoint](#checkpoint).
+
+### Using it
 
 The server listens on `127.0.0.1:8000` once it logs `Application startup complete.`, and `[qwen4 warm-up] done`
 follows when the first-use kernels are compiled (on our 3090 box two minutes to the first line and 5 s more to the second; the first boot of a fresh install compiles the kernels and takes 7 to 8 minutes and half a minute). It is `vllm serve`'s OpenAI API with the model name
@@ -57,22 +109,23 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 
 | you want | start it with |
 |---|---|
-| the most tokens per second over many requests | `MODE=conc`: up to 80 requests at a time with a context of 2048 tokens each, 96 after the int4 step below |
+| the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time, each with up to 2048 tokens of context (80 with a checkpoint that has no int4 sidecar). The KV cache holds 121k tokens: when the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 657 tok/s against 589), slower on prose (200 against 230) |
 | long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 180 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
-| to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end; as shipped it listens on 127.0.0.1 without a key |
+| to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
 
 Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
 under [Serving](#serving).
 
-**The int4 step.** The two GDN projections of every layer can run in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](#results) has the numbers with and without it). It needs a GPTQ sidecar, made once from a calibration run over text of your own: the three commands are under [Checkpoint](#checkpoint), and `serve.sh` uses the sidecar as soon as it is in the checkpoint directory. The sidecar behind the numbers on this page is not published yet.
+**The int4 sidecar.** The checkpoint carries `w4_gptq.safetensors`, which puts the two GDN projections of every layer in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](#results) has the numbers with and without it). `serve.sh` uses the sidecar when it is in the checkpoint directory. A checkpoint you convert yourself has none until you make one from a calibration run over text of your own: the three commands are under [Checkpoint](#checkpoint).
 
 **Updating.** The patches are applied to the venv's vLLM, and `apply.sh` refuses a venv that carries another
 series. After a `git pull` that changes `qwen4/patches/`, make the venv again (remove `venv-qwen4`, rerun
-`install.sh`); the converted checkpoints stay as they are unless the converter changed.
+`install.sh`), or with Docker `docker compose -f qwen4/docker-compose.yml pull` (`build` where the image is built
+locally) and `up -d` again. The checkpoint stays as it is unless the converter changed.
 
 **If the first boot fails**, see [On other cards and shared cards](#on-other-cards-and-shared-cards): an old
 system `nvcc`, a card that other processes use and a memory-capped container are the cases reviewers ran into.
@@ -96,7 +149,7 @@ every MTP number on this page measures, and `MODE=conc` were not affected. With 
 `bench/overlap_check.py` flags none of 48 answers (2 and 4 prompts of 1k to 13k tokens at once, 29 of them from
 a request that decoded next to another one's prompt); before it, that request was flagged in 3 runs of 3.
 
-Without the int4 GDN projections (no GPTQ sidecar, what the quick start serves before the int4 step), on the full
+Without the int4 GDN projections (no GPTQ sidecar: what a checkpoint you converted yourself serves until you make one), on the full
 series: 64 streams 2661 tok/s, 48: 2260, 24: 1576, single stream 173, MTP prose 212 / math 290 / code 300 (two
 drafts in every step, the MTP weights of before 2026-12-07), QA 65/65
 in both modes. 80 streams gave 2525 tok/s with 24 preemptions: its 2.0 GB of KV cache hold 93k tokens, so 80
@@ -311,8 +364,17 @@ torch.compile cache key, so changing one recompiles instead of loading a graph t
 
 ## Checkpoint
 
+[syvai/Qwen4-35B-A3B-HyperQwen](https://huggingface.co/syvai/Qwen4-35B-A3B-HyperQwen) is what the quick start downloads:
+the `-v2m` conversion below of the NVFP4 release at revision `b5e5f103`, with the int4 sidecar of this section in
+it. It serves all three modes. Only `MODE=mtp` reads the MTP layer, and every other tensor has the bytes it has in `-v2`: on the 3090, `MODE=conc` and `MODE=dflash` answer from it with the tokens and logprobs they give from `-v2` (`repeat_check.py` with `COMPARE=`), with the same KV cache and at the same speed (96 streams 2838 tok/s against 2844 in the same session).
+
+The rest of this section is how to make it yourself, which takes 110 GB of disk on the way: 44 GB for the
+download, 21 GB for each of the two converted checkpoints and 20 GB for the n-gram table they share. The commands
+make both conversions, as we did. `-v2m` alone serves every mode; `-v2` is the same without the MTP layer, 0.5 GB
+smaller, and serves `conc` and `dflash`.
+
 From [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (NVFP4 routed experts, bf16
-everything else, about 40 GB with the 19 GB PLE n-gram table):
+everything else, about 40 GB with the 19 GB PLE n-gram table), on the CPU, a few minutes per checkpoint:
 
     python qwen4/scripts/convert_q4.py SRC /models/q4-sm86-v2  --mtp drop  --lm-head int8 --embed nvfp4 --dense int8
     python qwen4/scripts/convert_q4.py SRC /models/q4-sm86-v2m --mtp quant --lm-head int8 --embed nvfp4 --dense int8
@@ -360,8 +422,9 @@ int8 projections, and with the sidecar found they would already be int4.
 Our corpus is 182 text files, 311,366 tokens, of the same mix as the eval set but different texts: chunks of 14
 Project Gutenberg books, random Wikipedia articles in eight languages, Python sources and Markdown docs. The mix
 is not critical: a sidecar calibrated on agentic and Italian text measured no better than a generic one on a
-3090 Ti (PR #499). Neither the sidecar nor the two text sets are published yet, so the int4 and NLL numbers on
-this page reproduce in kind, not to the digit: compare variants on your own files, with the same `WIN`.
+3090 Ti (PR #499). The sidecar behind the numbers on this page is the one in the published checkpoint. The two
+text sets are not published, so the NLL numbers reproduce in kind, not to the digit: compare variants on your own
+files, with the same `WIN`.
 
 The sidecar is 1 GB (int8 holding -7..7, plus scales). GPTQ uses act-order and static per-32 scales chosen by an
 MSE-optimal clip, from the bf16 weights; it cuts the activation-weighted output error of round-to-nearest 2-4x on
@@ -369,9 +432,11 @@ in_proj and 4-10x on out_proj, whose inputs have strong outlier channels.
 
 ## Serving
 
-    MODE=conc MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh     # throughput: 96 seqs x 2k, KV 2.6 GB (121k tokens)
-    MODE=mtp  MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh     # single stream: MTP head, 1 to 8 drafts a step
-    MODE=dflash MODEL=/models/q4-sm86-v2 DRAFT=/models/Qwen4-35B-A3B-Dflash2 bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
+    MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 seqs x 2k, KV 2.6 GB (121k tokens)
+    MODE=mtp  MODEL=<checkpoint> bash qwen4/serve.sh     # single stream: MTP head, 1 to 8 drafts a step
+    MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
+
+`<checkpoint>` is the published directory or a `-v2m` conversion; a `-v2` conversion serves `conc` and `dflash`.
 
 What the recipe sets, and why:
 
@@ -434,7 +499,7 @@ What the recipe sets, and why:
   The graphs of the eight counts take 10 s and 0.61 GiB at boot (one count: 6 s and 0.46 GiB).
   With the MTP weights of before 2026-12-07 a third draft did not pay (2026-12-06, alternating boots: K=2 prose
   208-225 / math 293-306 / code 317-320, K=3 209-210 / 291-305 / 307-318).
-- DFlash: `MODE=dflash` serves the `MODE=conc` checkpoint (the MTP layer is not used) with the bf16 GDN state,
+- DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,
   `HQ_GDN_REPLAY=1` and the drafter named by `DRAFT`. The drafter runs on vLLM's FLASH_ATTN backend with a bf16
   cache of its own, which the speculative config has to say (`attention_backend`, `kv_cache_dtype`): the target's
   cache is fp8 on the sparse-attention backend.
@@ -474,6 +539,7 @@ From the PR #499 field reports:
   wheel's `nvidia/cu13` has neither that header nor `libcudart` for the link. The Docker Desktop report built on
   `nvidia/cuda:13.0.3-base-ubuntu24.04` with `cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcurand-dev-13-0
   build-essential patch`, ran `qwen4/install.sh` at build time and kept `HOME` on a volume for the compiled kernels.
+  `qwen4/Dockerfile` is that recipe.
 - WSL2: loading the checkpoint from a Windows drive (`/mnt/<drive>`) fills the WSL page cache and starved a 32 GB
   host; `autoMemoryReclaim=dropCache` in `.wslconfig` helped (same report).
 - SM90, SM10x and SM12x: with the int8 GDN state the GDN prefill runs on the Triton kernel, not FlashInfer's

@@ -57,7 +57,7 @@ pipeline on top.
 
 | Mode | Made for | Start with | On one RTX 3090 at 270 W |
 | --- | --- | --- | --- |
-| **conc** | API backends, pipelines, many requests at once | `MODE=conc` | about 2,820 tok/s over 96 requests (80 at a time before the int4 step) |
+| **conc** | API backends, pipelines, many requests at once | `MODE=conc` | about 2,820 tok/s over 96 requests |
 | **mtp** | one user, the fastest single answer | `MODE=mtp` | 230 tok/s on prose, 400-408 on math and code, 589 on HumanEval problems |
 | **dflash** | one user's code, edits and worked math | `MODE=dflash` and a 0.8 GB drafter | 200 tok/s on prose, 393-451 on math and code, 657 on HumanEval problems |
 | **long prompts** | prompts of tens of thousands of tokens, one request up to 320k (1M with paging) | `MML=32768 SEQS=4` in front of `conc` or `mtp` | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (conc) or 260 tok/s (mtp); 126k tokens: 24 s, then 180 or 342 tok/s; 320k tokens (conc, `MML=327680 SEQS=1 KVM=3600000000`): 66 s, then 170 tok/s; 1M tokens (conc, `HQ_MOE_MANAGED=1 MML=1048576 SEQS=1 KVM=11600000000`): 14 min, then 27-35 tok/s |
@@ -105,20 +105,20 @@ The model needs one card with 24 GB or more, or two cards together: on 16 GB or 
 [Full quickstart](docs/quickstart.md) · [Bare-metal venv](docs/install.md) ·
 [Native Debian 13](docs/debian-13-native.md) · [Docker details and WSL2](docs/docker.md)
 
-### Qwen4-35B-A3B · venv
+### Qwen4-35B-A3B · Docker
 
-Not in the image: it installs next to it, into a venv of its own.
+An image of its own: Qwen4 needs a newer vLLM than the one above.
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
-VENV=$PWD/venv-qwen4 bash qwen4/install.sh && source venv-qwen4/bin/activate
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir models/Qwen4-35B-A3B-NVFP4
-python qwen4/scripts/convert_q4.py models/Qwen4-35B-A3B-NVFP4 models/q4-sm86-v2 --mtp drop --lm-head int8 --embed nvfp4 --dense int8
-MODE=conc MODEL=$PWD/models/q4-sm86-v2 bash qwen4/serve.sh
+
+docker compose -f qwen4/docker-compose.yml up -d             # API backend, many concurrent requests
+MODE=mtp docker compose -f qwen4/docker-compose.yml up -d    # one user, the fastest single answer
 ```
 
-That serves `qwen4` on `127.0.0.1:8000`. What it needs, the single-stream mode, long prompts and how to
-expose it: [Qwen4 quick start](qwen4/README.md#quick-start).
+First start gets the image and the checkpoint (43 GB, once, into `./models`), then serves `qwen4` on
+`127.0.0.1:8000`. One GPU runs one mode at a time. What it needs, the third mode, long prompts, how to expose it
+and the install into a venv: [Qwen4 quick start](qwen4/README.md#quick-start).
 
 ## Hardware
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B on one 24 GB SM86 card with the measured recipe (qwen4/README.md).
 #
-#   MODE=conc   MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
-#   MODE=mtp    MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
-#   MODE=dflash MODEL=/models/q4-sm86-v2 DRAFT=/models/Qwen4-35B-A3B-Dflash2 bash qwen4/serve.sh
-#                                                               # single stream, code and structured text: DFlash2, 1 to 7
+#   MODE=conc   MODEL=<checkpoint> bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
+#   MODE=mtp    MODEL=<checkpoint> bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
+#   MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh
+#                                                        # single stream, code and structured text: DFlash2, 1 to 7
+#
+# MODEL is a converted checkpoint's directory. The published one (syvai/Qwen4-35B-A3B-HyperQwen) and a conversion
+# with `--mtp quant` serve every mode; a conversion without the MTP layer serves conc and dflash.
 #
 # Knobs: PORT (8000), K (the most draft tokens of a step: 8 in mtp, 7 in dflash), ADAPT (what one more draft token
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
@@ -125,7 +128,7 @@ case "$MODE" in
   dflash)
     # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
     # target's hidden states (dflash2-drafter), and the target verifies the step's draft count of them in one step.
-    # MODEL is the MODE=conc checkpoint: the MTP head is not used. The drafter keeps its own bf16 KV cache of the
+    # The checkpoint's MTP layer, if it has one, is not used. The drafter keeps its own bf16 KV cache of the
     # last 2048 tokens on vLLM's FLASH_ATTN backend (the target's is fp8 sparse attention).
     export HQ_GDN_REPLAY=1
     DRAFT=${DRAFT:?MODE=dflash needs DRAFT=<directory of the DFlash2 drafter>}
