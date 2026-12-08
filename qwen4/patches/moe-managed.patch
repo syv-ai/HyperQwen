@@ -60,14 +60,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 8c83578a3 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 5d8297926 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_managed.py b/model_executor/layers/fused_moe/hq_moe_managed.py
 new file mode 100644
-index 000000000..227bd9c63
+index 000000000..36aac9956
 --- /dev/null
 +++ b/model_executor/layers/fused_moe/hq_moe_managed.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,151 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""HyperQwen (moe-managed): the routed experts' weights in CUDA managed memory, so the KV cache can take their room.
 +
@@ -84,7 +84,8 @@ index 000000000..227bd9c63
 +costs about half a millisecond, and a prefill chunk reads every expert of every layer. On an RTX 3090, one request:
 +a 500k-token prompt starts to answer after 246 s and decodes at 57-75 tok/s, a 1M-token prompt after 825 s and at
 +27-35 tok/s (ordinary memory, 320k tokens: 66 s, 170 tok/s). It is for contexts that do not fit otherwise: with a
-+cache that leaves no room to spare the driver already pages. Off by default; tried on Linux only.
++cache that leaves no room to spare the driver already pages. Off by default; Linux only: under WSL2 and on
++Windows the driver does not page managed memory in on demand, and the mode stops at load with a message.
 +"""
 +
 +import ctypes
@@ -101,7 +102,9 @@ index 000000000..227bd9c63
 +_CUDA_MEM_ATTACH_GLOBAL = 1
 +_CUDA_MEM_ADVISE_SET_READ_MOSTLY = 1
 +_CUDA_MEM_LOCATION_TYPE_DEVICE = 1
++_CUDA_DEV_ATTR_CONCURRENT_MANAGED_ACCESS = 89
 +_runtime = None
++_checked_devices: set[int] = set()
 +_placed_bytes = 0
 +_placed_layers = 0
 +
@@ -122,7 +125,26 @@ index 000000000..227bd9c63
 +            ctypes.c_void_p, ctypes.c_size_t, _MemLocation, ctypes.c_uint, ctypes.c_void_p
 +        ]
 +        _runtime.cudaFree.argtypes = [ctypes.c_void_p]
++        _runtime.cudaDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
 +    return _runtime
++
++
++def _require_paging(device: int) -> None:
++    """The card has to page managed memory in on demand. A driver without concurrent managed access cannot (WSL2
++    and Windows): there the prefetch below fails with CUDA error 101, which says nothing about the cause."""
++    if device in _checked_devices:
++        return
++    value = ctypes.c_int(-1)
++    error = _cudart().cudaDeviceGetAttribute(
++        ctypes.byref(value), _CUDA_DEV_ATTR_CONCURRENT_MANAGED_ACCESS, device
++    )
++    if not error and value.value == 0:
++        raise RuntimeError(
++            "HQ_MOE_MANAGED=1 needs a driver that pages managed memory in on demand, and this one reports "
++            "cudaDevAttrConcurrentManagedAccess = 0 (as under WSL2 and on Windows). Unset HQ_MOE_MANAGED: the "
++            "context is then limited to what fits beside the weights."
++        )
++    _checked_devices.add(device)
 +
 +
 +class _ManagedBytes:
@@ -153,6 +175,7 @@ index 000000000..227bd9c63
 +    nbytes = source.numel() * source.element_size()
 +    host = source.view(-1).view(torch.uint8).cpu().numpy()
 +    with torch.cuda.device(source.device):
++        _require_paging(source.device.index or 0)
 +        block = _ManagedBytes(nbytes)
 +        # written from the host: the pages start in host memory and the card gets copies of what it reads
 +        ctypes.memmove(block.pointer, host.ctypes.data, nbytes)

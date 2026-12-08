@@ -152,7 +152,17 @@ everything is on the card, and a 26k-token prompt sent to the server that could 
 The output is that of ordinary memory, bit for bit (the 200k-token answer above, and `repeat_check.py` against a
 boot without the knob in both modes). Use it only with a cache that does not fit otherwise: the default caches
 fill the card to its last 100 MiB, so with the knob a few experts page there too (single stream 79-85 tok/s
-instead of 192), and the server takes up to two minutes longer to boot. Measured on Linux; not tried under WSL2.
+instead of 192), and the server takes up to two minutes longer to boot. Linux only: under WSL2 the driver does
+not page managed memory in on demand (`cudaDevAttrConcurrentManagedAccess` is 0), and the server stops at load
+with a message that says so (PR #499 report, where it first stopped with `cudaMemPrefetchAsync failed with CUDA
+error 101`).
+
+A second RTX 3090 confirmed it at `022088e` (PR #499: 350 W, driver 610, Docker, 153 GiB of host memory): 432k
+prompt tokens with the 531k cache start to answer after 358 s and decode at 55 tok/s, 858k with the 1,064k cache
+after 720 s and at 24 tok/s (rates over 21 tokens), and the three planted codes came back at both lengths. The
+host's copy of the experts was not counted against the container's memory limit there: the host's free memory
+fell by 55 GiB while the container showed 42 GiB of its 46 GiB limit, and a 60 GiB host that also ran other
+services went into swap during the boot. Size the host by its free memory.
 
 A larger prefill chunk reads a prompt a little faster. With `--max-num-batched-tokens 4096` at the end of the
 serve line (`serve.sh` passes 1024) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
