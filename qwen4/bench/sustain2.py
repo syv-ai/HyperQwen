@@ -6,6 +6,7 @@ N = int(sys.argv[1]); D = float(sys.argv[2]) if len(sys.argv) > 2 else 90; OUT =
 TOPICS = ["a lighthouse", "the sea at night", "a city in winter", "an old library", "a train journey", "a mountain village",
           "a summer storm", "a market at dawn", "a forgotten garden", "a ship's captain", "a jazz club", "a desert crossing"]
 import os
+URL = "http://127.0.0.1:" + os.environ.get("PORT", "8000") + "/v1/chat/completions"
 MODE = os.environ.get("MODE", "prose")
 SPREAD = os.environ.get("SPREAD", "0") == "1"
 CODE = ["a priority queue", "an LRU cache", "a JSON tokenizer", "a trie", "Dijkstra shortest paths", "a rate limiter", "a matrix class", "an interval tree"]
@@ -21,7 +22,7 @@ async def worker(s, wid, t_end):
              "top_p": 0.8, "top_k": 20, "stream": True, "ignore_eos": True, "chat_template_kwargs": {"enable_thinking": False},
              "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
         prev = 0; sent = time.time()
-        async with s.post("http://127.0.0.1:8000/v1/chat/completions", json=b) as r:
+        async with s.post(URL, json=b) as r:
             async for line in r.content:
                 if line.startswith(b"data: {"):
                     d = json.loads(line[6:])

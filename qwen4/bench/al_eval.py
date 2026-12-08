@@ -1,5 +1,6 @@
 """Acceptance length (tokens per verify step) and single-stream tok/s per prompt category, from /metrics deltas."""
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
+URL = "http://127.0.0.1:" + os.environ.get("PORT", "8000")
 TEMP = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
 THINK = len(sys.argv) > 2 and sys.argv[2] == "think"
 CATS = {
@@ -13,7 +14,7 @@ CATS = {
           "Implement a binary search tree in Python with insert, delete and in-order traversal methods."],
 }
 def metric():
-    t = urllib.request.urlopen("http://127.0.0.1:8000/metrics").read().decode()
+    t = urllib.request.urlopen(URL + "/metrics").read().decode()
     v = {}
     for line in t.splitlines():
         for k in ("spec_decode_num_drafts_total", "spec_decode_num_accepted_tokens_total"):
@@ -22,10 +23,10 @@ def metric():
 for cat, ps in CATS.items():
     m0 = metric(); toks = 0; dt = 0
     for p in ps:
-        b = {"model": "qwen4", "messages": [{"role": "user", "content": p}], "max_tokens": int(__import__("os").environ.get("MAXT","400")), "temperature": TEMP,
+        b = {"model": "qwen4", "messages": [{"role": "user", "content": p}], "max_tokens": int(os.environ.get("MAXT","400")), "temperature": TEMP,
              "top_p": 0.8 if TEMP else 1.0, "top_k": 20 if TEMP else -1, "chat_template_kwargs": {"enable_thinking": THINK}}
         t0 = time.time()
-        r = json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8000/v1/chat/completions",
+        r = json.load(urllib.request.urlopen(urllib.request.Request(URL + "/v1/chat/completions",
             json.dumps(b).encode(), {"Content-Type": "application/json"})))
         dt += time.time() - t0; toks += r["usage"]["completion_tokens"]
     m1 = metric()
