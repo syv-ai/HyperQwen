@@ -105,11 +105,11 @@ Field reports from the PR #499 review, each with this track's recipe at `serve.s
 
 | card | 48 / 96 streams | single stream | MTP K=2 prose / math / code | notes |
 |---|---|---|---|---|
-| RTX 4090 (SM89, 450 W), `ea0b869` | 48: 2651-2659 tok/s | 173 | 204-213 / 291-298 / 297-303 | of the custom kernels only `moe-fp4-decode` is active |
-| RTX 5090 (SM120, 600 W), `8154f26` | 48: 4269-4328 tok/s | 263 | 292-297 / 410-412 / 415-417 | needed `--moe-backend marlin` (now the default here); found the int8-state prefill bug fixed by `gdn-state-int8-prefill` |
-| RTX 3090 Ti (SM86, 350 W, Ryzen 5950X), `b58a21e` | 96: 3521 tok/s, no preemption | 213 (207 at 55k context) | 266 / 387 / 376 | the reporter's host runs gpu-unlock, a third-party kernel module that lifts the GeForce tensor-core rate cap (not part of this track, not tested here); prefill 8.5k tok/s at 1k, 7.9k at 55k; llama.cpp (UD-IQ4_XS) on the same card: 127 single, 142 / 209 / 204 with MTP |
-| RTX 3090 (SM86, 350 W, WSL2 on Windows 11, the card also drives the desktop), `ebe6be3` | - | - | 193-206 / 277-281 / 291-297 (AL 1.73 / 2.53-2.56 / 2.51-2.52) | 5-10% under this page's MTP numbers despite the higher power limit; the reporter suspects WSL2 and the display, not isolated. Startup 610 s with the shards on NTFS through `/mnt`. Found FlashInfer's first-boot build using an older system `nvcc` (see the notes below) |
-| 2x RTX A4000 (TP2, eager), `b58a21e` and `7e23fbb` | - | - | - | NLL on the default docs at 8192 context 1.639-1.643; int8 vs bf16 GDN state 1.6387 vs 1.6399 (ranges overlap). int4 vs int8 GDN projections (int8 state, 8 slots, no MTP): 18.1 vs 19.0 tok/s at 1 client and 127 vs 131 at 8, NLL 1.650 vs 1.639, 410 MiB less per GPU. On that setup the int4 projections buy memory, not speed |
+| RTX 4090 (SM89, 450 W), `ea0b869` and `022088e` | 48: 2651-2659 tok/s, at `022088e` 2894-2983 | 173 | 204-213 / 291-298 / 297-303, at `022088e` 207 / 294 / 293 | of the custom kernels only `moe-fp4-decode` is active. At `022088e` `repeat_check.py` passes in both modes, and `overlap_check.py 13000 4 3` in `MODE=mtp` flags 0 of 12 answers, 9 of which decoded while another prompt was being read |
+| RTX 5090 (SM120, 600 W), `8154f26` and `022088e` | 48: 4269-4328 tok/s, at `022088e` 4437-4497; 96: 6093; 128: 7312 (`SEQS=128 KVM=4000000000`) | 263 | 292-297 / 410-412 / 415-417, at `022088e` 299 / 408 / 425 | needed `--moe-backend marlin` (now the default here); found the int8-state prefill bug fixed by `gdn-state-int8-prefill` (NLL 3.20, at `022088e` 1.851). `moe-share` against `HQ_MOE_SHARE=0` on alternating boots: +2.2% at 48 streams, +2.0% at 64, +3.1% at 80, +2.9% at 96, +1.6% at 128, every run with sharing above every run without. `repeat_check.py` passes in both modes, QA 65/65 also with 32 and 64 questions at a time |
+| RTX 3090 Ti (SM86, 350 W, Ryzen 5950X), `b58a21e` and `1f4affd` | 96: 3521 tok/s, no preemption | 213 (207 at 55k context) | 266 / 387 / 376 | the reporter's host runs gpu-unlock, a third-party kernel module that lifts the GeForce tensor-core rate cap (not part of this track, not tested here); prefill 8.5k tok/s at 1k, 7.9k at 55k; llama.cpp (UD-IQ4_XS) on the same card: 127 single, 142 / 209 / 204 with MTP. At `1f4affd`, with the vision tower served (a local change to `serve.sh`) and `MODE=mtp SEQS=8 MML=122880 KVM=1700000000 HQ_LM_SCREEN=0`: 22 A4 pages as images (47k tokens), a 100k-token prompt, eight 14k-token prompts at once, tool calls and `json_schema` output work, `overlap_check.py` flags 0 of 12 answers at 4 streams and 0 of 24 at 8, peak 23,784 of 24,564 MiB. Found the prefix-cache corruption (`gdn-replay-no-prefix-cache`) and the MTP experts' scale (see [Checkpoint](#checkpoint)) |
+| RTX 3090 (SM86, 350 W, WSL2 on Windows 11, the card also drives the desktop), `ebe6be3` and `022088e` | at `022088e` 48: 2464 tok/s, 80: 2752 | - | 193-206 / 277-281 / 291-297 (AL 1.73 / 2.53-2.56 / 2.51-2.52), at `022088e` 210-223 / 307-309 / 318-319 | 5-10% under this page's MTP numbers despite the higher power limit; the reporter suspects WSL2 and the display, not isolated. Startup 610 s with the shards on NTFS through `/mnt`. Found FlashInfer's first-boot build using an older system `nvcc` (see the notes below); at `022088e` the first boot gets through on its own with Ubuntu's `nvcc` 12.4 first on `PATH` (ready after 581 s), `repeat_check.py` passes in both modes and `overlap_check.py` flags 0 of 6 answers. The same commit also runs under Docker Desktop (WSL2 backend) from an image the reporter built, ready after 713 s on a cold cache, with the same MTP rates |
+| 2x RTX A4000 (TP2), `b58a21e`, `7e23fbb` and `022088e` | 24: 1315-1322 tok/s | - | 177 / 248 / 252 (AL 1.71 / 2.54 / 2.49) | Eager at the first two commits: NLL on the default docs at 8192 context 1.639-1.643; int8 vs bf16 GDN state 1.6387 vs 1.6399 (ranges overlap). int4 vs int8 GDN projections (int8 state, 8 slots, no MTP): 18.1 vs 19.0 tok/s at 1 client and 127 vs 131 at 8, NLL 1.650 vs 1.639, 410 MiB less per GPU. On that setup the int4 projections buy memory, not speed. At `022088e` (`MML=4096`, MTP K=2): found that the LM-head screen returned one rank's shard of the vocabulary (QA 17/65 one question at a time in `MODE=conc`, 14/65 in `MODE=mtp`) and fixed it in PR #500 (`lm-head-screen-tp`: 65/65 in both, `repeat_check.py` 14 of 14 in both). The stream and MTP columns are from that run, the MTP one with the reconverted MTP experts |
 
 The 3090 Ti numbers are above this page's 3090 numbers for three reasons that are not the software: 350 W against
 this box's 270 W cap, faster memory, and the host-side tensor-core unlock, which this track has not been measured
@@ -234,6 +234,7 @@ re-export and may be edited; the hunks may not.
 | gdn-replay-conv-window | fix for gdn-spec-replay: in a step that also carries a prefill, and in every step in eager mode, the conv state of a speculative row stored two of the three tokens of its window, so after a step that accepted both drafts the next token read a stale conv input. In `MODE=mtp` the answer of a request that decoded while another request's prompt was being read began with the right words and turned into confident nonsense. Requests one at a time, `MODE=conc` and `K=1` were not affected | - |
 | qsa-topk-order | fix for stock vLLM: the sparse attention's block selection repeats. Above 2,048 tokens of context the indexer keeps 512 key blocks through vLLM's compiled `persistent_topk`, which is exact but hands out its output slots through an atomic: a row's blocks came out in another order on every call, and another set where scores tie at the 512th place. The rows that select are written again in block order, ties to the lowest blocks (a program per row in a prefill, per row and 1024 blocks in a decode step). Prompts of 2.1k to 26k tokens repeat to the last digit in both modes; nothing changes below the budget | `HQ_QSA_TOPK_ORDER` (1) |
 | moe-managed | the routed experts' weights (16.9 GiB of 20.2) in CUDA managed memory, read-mostly: the host keeps a copy, the card holds what fits, and an expert that is read while it is not on the card is paged in. The KV cache can then be larger than what the weights leave free: 500k tokens of context (first token after 246 s, 57-75 tok/s) and the model's 1M (824-827 s, 27-35 tok/s) on a 24 GB card, where ordinary memory ends at 320k. Same tensors and bytes, so the output is bit-identical. See [Long contexts](#long-contexts) | `HQ_MOE_MANAGED` (0) |
+| gdn-replay-no-prefix-cache | fix for gdn-spec-replay: `--enable-prefix-caching` together with `HQ_GDN_REPLAY=1` and a drafter is refused at boot. The prefix cache's block migration assumes one state block per draft token and does not carry the replay ring, so a migrated request's answer came back corrupted (3 of 12 and 1 of 12 answers flagged in two PR #499 reports). `serve.sh` never passed the flag | none |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -260,6 +261,15 @@ Dense linears and the LM head become int8 weight-only (ModelOpt `INT8_PB_WO`, gr
 the routed experts stay NVFP4. `-v2m` keeps the MTP layer, quantized the same way. The PLE n-gram table is written
 once to `_shared/` next to the outputs and hard-linked into each. NVFP4 for the dense layers was rejected
 (NLL 2.10 to 2.39), and so was int4 (1.67 to 1.94-2.03 on prose).
+
+**Convert `-v2m` again if it was made before 2026-12-08** (the `--mtp quant` line; `-v2` has no MTP layer and
+stays). The converter gave the gate half and the up half of each MTP expert its own NVFP4 `scale_2`. vLLM fuses
+the two halves into one tensor and keeps one `scale_2`, gate's, so the up half of every MTP expert was read at
+0.36 to 3.06 times its scale, and the server logged `w1_weight_scale_2 must match w3_weight_scale_2` at boot. The
+halves now share one scale, from their common maximum. Only the drafts were affected, since the target verifies
+every token, and they were hardly worse for it: on two RTX A4000, medians of six measurements, prose / math / code
+decoded at 177 / 248 / 247 tok/s before and 177 / 248 / 252 after, 254 of the 256 pairs had two scales before and
+none after, and the warning was gone (PR #499; the 3090 Ti report found it).
 
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
@@ -340,6 +350,11 @@ What the recipe sets, and why:
   K=3's extra acceptance is spent on the longer verify and the third draft step. K=2 stays.
 - MTP: `HQ_GDN_REPLAY=1` makes K=2 affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
   that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
+- `--no-enable-prefix-caching` in both modes. The int8 GDN state (conc) and the GDN replay (mtp) each keep a
+  request's state in a form the prefix cache's block migration does not carry, and each refuses
+  `--enable-prefix-caching` at boot. With the replay it used to boot and return corrupted answers
+  (`gdn-replay-no-prefix-cache`). A fix that makes the migration carry the replay ring was posted on PR #499 (a
+  cached 40k-token prefix then answers after 0.4 s, not 7.5 s); it is not in this series yet.
 
 ### On other cards and shared cards
 
@@ -360,6 +375,11 @@ From the PR #499 field reports:
   `nvcc` the torch wheel ships (`site-packages/nvidia/cu13`); the system toolkit still supplies `libcudart` for the
   link. The wheel's directory is not a whole toolkit: pointing `CUDA_HOME` at it on a machine without one fails at
   the link (`cannot find -lcudart`). After a failed build, remove `~/.cache/flashinfer/*/*/cached_ops/sampling`.
+- A container image needs the CUDA 13 `libcurand-dev` beside `nvcc` and `cudart-dev`. Without it the first boot
+  stops in the same build with `sampling.cuh:21:10: fatal error: curand.h: No such file or directory`: the torch
+  wheel's `nvidia/cu13` has neither that header nor `libcudart` for the link. The Docker Desktop report built on
+  `nvidia/cuda:13.0.3-base-ubuntu24.04` with `cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcurand-dev-13-0
+  build-essential patch`, ran `qwen4/install.sh` at build time and kept `HOME` on a volume for the compiled kernels.
 - WSL2: loading the checkpoint from a Windows drive (`/mnt/<drive>`) fills the WSL page cache and starved a 32 GB
   host; `autoMemoryReclaim=dropCache` in `.wslconfig` helped (same report).
 - SM90, SM10x and SM12x: with the int8 GDN state the GDN prefill runs on the Triton kernel, not FlashInfer's
