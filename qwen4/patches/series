@@ -36,7 +36,7 @@ gdn-replay-conv-window.patch
 qsa-topk-order.patch
 moe-managed.patch
 lm-head-screen-tp.patch
-gdn-replay-no-prefix-cache.patch
+gdn-replay-prefix-cache.patch
 dflash2-drafter.patch
 spec-adapt-k.patch
 gdn-null-state-scatter.patch
