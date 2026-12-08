@@ -2,10 +2,14 @@
 # Serve Qwen4-35B-A3B on one 24 GB SM86 card with the measured recipe (qwen4/README.md).
 #
 #   MODE=conc   MODEL=/models/q4-sm86-v2  bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
-#   MODE=mtp    MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh   # single stream: MTP K=2, pruned draft head
+#   MODE=mtp    MODEL=/models/q4-sm86-v2m bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
+#   MODE=dflash MODEL=/models/q4-sm86-v2 DRAFT=/models/Qwen4-35B-A3B-Dflash2 bash qwen4/serve.sh
+#                                                               # single stream, code and structured text: DFlash2, 1 to 7
 #
-# Knobs: PORT (8000), K (MTP draft tokens, 2), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it),
-# TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
+# Knobs: PORT (8000), K (the most draft tokens of a step: 8 in mtp, 7 in dflash), ADAPT (what one more draft token
+# costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
+# then 2 in mtp), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
+# directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step); extra
 # arguments go to `vllm serve`.
 set -euo pipefail
@@ -37,8 +41,9 @@ STATE8=0
 [ "$MODE" = conc ] && STATE8=${HQ_GDN_STATE_INT8:-1}
 export HQ_GDN_STATE_INT8=$STATE8
 # KV layout and grouping (kv-grouping): GDN layers in pairs, attention blocks packed to the GDN pair's page
-# (192 tokens for the bf16 state, 112 for int8)
+# (112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft count, see adapt below)
 export VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=${HQ_GDN_GROUP:-2}
+ATTN_BLOCK_GIVEN=${HQ_ATTN_BLOCK:-}
 export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$([ "$STATE8" = 1 ] && echo 112 || echo 192)}
 # the QSA indexer's prefill workspace is not memory-profiled; the 512 MB default OOMs next to a full KV cache
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
@@ -78,6 +83,26 @@ warm() {
   # $$ stays the server's pid: `exec vllm serve` below replaces this shell
   ( PORT="${PORT:-8000}" python3 "$HERE/scripts/warmup.py" "$1" $$ & )
 }
+# mtp and dflash: how many tokens a step drafts follows how the request's last drafts were accepted (spec-adapt-k):
+# few on prose, where the target keeps 1.3 of eight MTP drafts, up to K on code and copies, where it keeps 4.7.
+# ADAPT is what one more draft token costs relative to a step without drafts; it becomes HQ_SPEC_ADAPT, whose
+# r[:kmin[:alpha]] form it also takes (an HQ_SPEC_ADAPT of the environment is used when ADAPT is not given).
+# ADAPT=0 drafts K tokens in every step.
+adapt() {  # ADAPT's default, K's default with it, K's default without it, attention layers in the KV cache
+  ADAPT=${ADAPT:-${HQ_SPEC_ADAPT:-$1}}
+  ADAPT=${ADAPT// /}
+  case "${ADAPT%%:*}" in *[!0.]*) ;; *) ADAPT=0 ;; esac   # a cost of 0, however it is written, is off
+  if [ "$ADAPT" = 0 ]; then K=${K:-$3}; else K=${K:-$2}; fi
+  case "$K" in
+    ''|0*|*[!0-9]*) echo "K=$K: K is the most draft tokens of a step, a whole number from 1 up" >&2; exit 2 ;;
+  esac
+  export HQ_SPEC_ADAPT=$ADAPT
+  # Every KV group takes pages of the largest group's size, the GDN pair's: 2,195,456 bytes and 116,736 more per
+  # draft token of the replay ring. The attention block is the most tokens that fit in that page, in steps of 16,
+  # at 544 bytes per token and layer: 192 tokens at K=2, 256 at K=8. With 192 at K=8 a quarter of every attention
+  # page would stay empty.
+  [ -n "$ATTN_BLOCK_GIVEN" ] || export HQ_ATTN_BLOCK=$(( (2195456 + 116736 * K) / (544 * $4) / 16 * 16 ))
+}
 case "$MODE" in
   conc)
     # KV bytes and sequences per (int8 state, int4 GDN projections); the int4 weights leave 0.6 GB more for KV
@@ -91,10 +116,25 @@ case "$MODE" in
       --kv-cache-memory "${KVM:-$kvm}" "$@" ;;
   mtp)
     export HQ_GDN_REPLAY=1 HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
+    adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
     warm "${SEQS:-2}"
     exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \
       --kv-cache-memory "${KVM:-700000000}" \
-      --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${K:-2}}" \
+      --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" \
       --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}' "$@" ;;
-  *) echo "MODE must be conc or mtp" >&2; exit 2 ;;
+  dflash)
+    # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
+    # target's hidden states (dflash2-drafter), and the target verifies the step's draft count of them in one step.
+    # MODEL is the MODE=conc checkpoint: the MTP head is not used. The drafter keeps its own bf16 KV cache of the
+    # last 2048 tokens on vLLM's FLASH_ATTN backend (the target's is fp8 sparse attention).
+    export HQ_GDN_REPLAY=1
+    DRAFT=${DRAFT:?MODE=dflash needs DRAFT=<directory of the DFlash2 drafter>}
+    draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
+    adapt 0.065 7 7 20
+    warm "${SEQS:-2}"
+    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \
+      --kv-cache-memory "${KVM:-700000000}" \
+      --speculative-config "{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$K,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" \
+      --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}' "$@" ;;
+  *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
 esac
