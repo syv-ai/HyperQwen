@@ -71,6 +71,8 @@ throughput from output tokens divided by the full request duration.
 
 
 The container image (same stack, frozen) and an independent WSL2 reproduction with its memory caveats.
+This page is about the Qwen3.8-27B image. The Qwen4 track needs a newer vLLM and has an image and a compose file
+of its own (`qwen4/Dockerfile`, `qwen4/docker-compose.yml`): [Qwen4 quick start](../qwen4/README.md#quick-start).
 
 [← back to the main README](../README.md)
 

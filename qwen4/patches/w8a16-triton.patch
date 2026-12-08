@@ -1,0 +1,232 @@
+Weight-only int8 dense GEMM for SM86 (`torch.ops.vllm.hq_w8a16`) replaces the Marlin W8A16 path for the
+INT8 per-channel/group dense linears (not the LM head). At M <= 16 it is a split-K GEMV where the last CTA reduces,
+using a per-weight semaphore, so a decode-step linear is one launch. At larger M it is a tl.dot GEMM. On a 3090
+the GDN in_proj_qkvz (12288 x 2048) runs at about 770 GB/s at M=1, and all dense int8 at about 80% of DRAM bandwidth.
+`HQ_W8_TRITON=0` restores Marlin.
+
+Kind: feature
+What: Triton int8 weight-only dense GEMM/GEMV for SM86 decode (`HQ_W8_TRITON`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from bcc8f0a3e (w8a16-triton); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
+new file mode 100644
+index 000000000..9c8a2eb2c
+--- /dev/null
++++ b/model_executor/layers/quantization/hq_w8a16_op.py
+@@ -0,0 +1,172 @@
++"""SM86 W8A16 GEMM (int8 weight [N, K], bf16 group scale [N, K // G]) as torch.ops.vllm.hq_w8a16.
++
++fp16 tensor-core MMA with fp16 accumulation inside each K-group (activations pre-scaled by 1/128 so
++partial sums stay in range), fp32 accumulation across groups. Split-K via fp32 atomics.
++"""
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++@triton.jit
++def _hq_w8_kernel(x_ptr, w_ptr, s_ptr, y_ptr, ws_ptr, M, N, K, stride_x, stride_y,
++                  G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                  SPLIT_K: tl.constexpr, K_PER: tl.constexpr):
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_g = tl.arange(0, G)
++    NG = K // G
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    k0 = pid_k * K_PER
++    for kk in range(0, K_PER, G):
++        k = k0 + kk
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + (k + offs_g)[None, :],
++                    mask=offs_m[:, None] < M, other=0.0)
++        xh = (x.to(tl.float32) * (1.0 / 128.0)).to(tl.float16)
++        w = tl.load(w_ptr + offs_n[:, None] * K + (k + offs_g)[None, :], mask=offs_n[:, None] < N, other=0)
++        s = tl.load(s_ptr + offs_n * NG + k // G, mask=offs_n < N, other=0.0).to(tl.float32)
++        part = tl.dot(xh, tl.trans(w.to(tl.float16)), out_dtype=tl.float16).to(tl.float32)
++        acc += part * (s * 128.0)[None, :]
++    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++    if SPLIT_K == 1:
++        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
++    else:
++        tl.atomic_add(ws_ptr + offs_m[:, None] * N + offs_n[None, :], acc, mask=mask, sem="relaxed")
++
++
++@triton.jit
++def _hq_w8_sema_kernel(x_ptr, w_ptr, s_ptr, y_ptr, ws_ptr, cnt_ptr, M, N, K, stride_x, stride_y,
++                       G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                       SPLIT_K: tl.constexpr, K_PER: tl.constexpr):
++    """Small-M split-K: fp32 partials to ws[split, BLOCK_M, N]; the last CTA of each N tile reduces."""
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    offs_g = tl.arange(0, G)
++    NG = K // G
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    k0 = pid_k * K_PER
++    for kk in range(0, K_PER, G):
++        k = k0 + kk
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + (k + offs_g)[None, :],
++                    mask=offs_m[:, None] < M, other=0.0)
++        xh = (x.to(tl.float32) * (1.0 / 128.0)).to(tl.float16)
++        w = tl.load(w_ptr + offs_n[:, None] * K + (k + offs_g)[None, :], mask=offs_n[:, None] < N, other=0)
++        s = tl.load(s_ptr + offs_n * NG + k // G, mask=offs_n < N, other=0.0).to(tl.float32)
++        part = tl.dot(xh, tl.trans(w.to(tl.float16)), out_dtype=tl.float16).to(tl.float32)
++        acc += part * (s * 128.0)[None, :]
++    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++    tl.store(ws_ptr + (pid_k * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], acc, mask=mask)
++    old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
++    if old == SPLIT_K - 1:
++        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++        for sk in tl.static_range(SPLIT_K):
++            acc += tl.load(ws_ptr + (sk * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], mask=mask,
++                           other=0.0, cache_modifier=".cg")
++        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
++        tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
++
++
++@triton.jit
++def _hq_cast_kernel(ws_ptr, y_ptr, N, stride_y, BLOCK: tl.constexpr):
++    m = tl.program_id(0)
++    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    v = tl.load(ws_ptr + m * N + offs, mask=offs < N)
++    tl.store(y_ptr + m * stride_y + offs, v.to(y_ptr.dtype.element_ty), mask=offs < N)
++
++
++# tuned on RTX 3090 at M=48..64: (BLOCK_N, SPLIT_K, num_warps, num_stages)
++_TUNED = {
++    (12288, 2048): (128, 8, 4, 2),
++    (8192, 2048): (128, 1, 4, 3),
++    (2048, 4096): (128, 4, 4, 3),
++    (1024, 2048): (128, 8, 4, 3),
++    (2048, 512): (32, 1, 4, 4),
++}
++
++
++# tuned on RTX 3090 at M=1..4 with the semaphore split-K kernel: (BLOCK_N, SPLIT_K, num_warps, num_stages)
++_SMALL = {
++    (12288, 2048): (32, 1, 4, 2),
++    (9856, 2048): (64, 1, 4, 3),
++    (9216, 2048): (64, 1, 4, 3),
++    (8192, 2048): (64, 1, 4, 3),
++    (2048, 4096): (32, 4, 4, 2),
++    (2048, 2048): (32, 4, 4, 2),
++    (1024, 2048): (32, 4, 4, 3),
++    (65562, 2048): (32, 1, 4, 2),
++}
++_SEMA = os.environ.get("HQ_W8_SEMA", "1") == "1"
++_COUNTERS: dict = {}
++
++
++def _counter(wq: torch.Tensor, n: int) -> torch.Tensor:
++    key = (wq.data_ptr(), wq.device.index)
++    c = _COUNTERS.get(key)
++    if c is None or c.numel() < n:
++        c = torch.zeros(max(n, 64), dtype=torch.int32, device=wq.device)
++        _COUNTERS[key] = c
++    return c
++
++
++def _cfg(M: int, N: int, K: int, G: int):
++    if M > 64:
++        return 128, 1, 4, 3
++    if M > 16 and (N, K) in _TUNED:
++        return _TUNED[(N, K)]
++    if M <= 16:
++        # latency-bound: split-K would add a memset + cast launch per GEMM
++        return 32, 1, 4, 3
++    bn = 32 if K <= 512 else 128
++    blocks = triton.cdiv(N, bn)
++    split = 1
++    while blocks * split < 128 and split < 8 and K % (split * 2 * G) == 0 and K // (split * 2) >= 256:
++        split *= 2
++    return bn, split, 4, 3
++
++
++def _impl(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    if x.stride(1) != 1:
++        x = x.contiguous()
++    M, K = x.shape
++    N = wq.shape[0]
++    G = K // scale.shape[1]
++    if M <= 16 and _SEMA and (N, K) in _SMALL:
++        bn, split, nw, ns = _SMALL[(N, K)]
++        y = torch.empty(M, N, dtype=x.dtype, device=x.device)
++        nt = triton.cdiv(N, bn)
++        if split == 1:
++            _hq_w8_kernel[(nt, 1, 1)](x, wq, scale, y, y, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=16,
++                                      BLOCK_N=bn, SPLIT_K=1, K_PER=K, num_warps=nw, num_stages=ns)
++            return y
++        ws = torch.empty(split * 16 * N, dtype=torch.float32, device=x.device)
++        _hq_w8_sema_kernel[(nt, split)](x, wq, scale, y, ws, _counter(wq, nt), M, N, K, x.stride(0), y.stride(0),
++                                        G=G, BLOCK_M=16, BLOCK_N=bn, SPLIT_K=split, K_PER=K // split,
++                                        num_warps=nw, num_stages=ns)
++        return y
++    bn, split, nw, ns = _cfg(M, N, K, G)
++    BLOCK_M = 16 if M <= 16 else (32 if M <= 32 else 64)
++    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
++    ws = y
++    if split > 1:
++        ws = torch.zeros(M, N, dtype=torch.float32, device=x.device)
++    grid = (triton.cdiv(N, bn), split, triton.cdiv(M, BLOCK_M))
++    _hq_w8_kernel[grid](x, wq, scale, y, ws, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=BLOCK_M,
++                        BLOCK_N=bn, SPLIT_K=split, K_PER=K // split, num_warps=nw, num_stages=ns)
++    if split > 1:
++        _hq_cast_kernel[(M, triton.cdiv(N, 1024))](ws, y, N, y.stride(0), BLOCK=1024, num_warps=4)
++    return y
++
++
++def _fake(x: torch.Tensor, wq: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    return x.new_empty(x.shape[0], wq.shape[0])
++
++
++direct_register_custom_op("hq_w8a16", _impl, mutates_args=[], fake_impl=_fake)
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 99064c90e..1be5f3c04 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3370,6 +3370,22 @@
+                 assert isinstance(self.kernel, MarlinLinearKernel)
+                 self.kernel.w_zp_name = "w_zp"
+             return
++        if (
++            self.spec.weight == kInt8Static
++            and self.akey is None
++            and type(layer).__name__ != "ParallelLMHead"
++            and __import__("os").environ.get("HQ_W8_TRITON", "1") == "1"
++            and torch.cuda.get_device_capability() == (8, 6)
++        ):
++            from . import hq_w8a16_op  # noqa: F401  registers torch.ops.vllm.hq_w8a16
++            self.wkey.process(layer, WEIGHT)
++            n = layer.weight.shape[0]
++            w8 = layer.weight.data.view(torch.uint8).view(n, -1)
++            w8.bitwise_xor_(0x80)
++            layer._hq_wq = w8.view(torch.int8)
++            layer._hq_ws = layer.weight_scale.data.contiguous()
++            layer._hq_w8 = True
++            return
+         self.fmt.pre_process(layer)
+         self.wkey.process(layer, WEIGHT)
+         if self.akey:
+@@ -3418,6 +3434,12 @@
+         )
+ 
+     def apply(self, layer, x, bias=None):
++        if getattr(layer, "_hq_w8", False):
++            shp = x.shape
++            y = torch.ops.vllm.hq_w8a16(x.reshape(-1, shp[-1]), layer._hq_wq, layer._hq_ws)
++            if bias is not None:
++                y = y + bias
++            return y.reshape(*shp[:-1], y.shape[-1])
+         return self.fmt.apply(
+             layer,
+             x,

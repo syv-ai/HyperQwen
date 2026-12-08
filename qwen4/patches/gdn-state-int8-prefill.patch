@@ -1,0 +1,83 @@
+With HQ_GDN_STATE_INT8=1 (gdn-state-int8) the mamba cache holds each GDN state as int8 plus fp32 scales. The Triton
+prefill branch dequantizes it (gather8), but the FlashInfer GDN prefill, which vLLM picks by itself on Hopper,
+SM10x and SM12x with CUDA 13, gathered the initial states with the stock gather and so read the int8 rows as if they
+were bf16. Decode and a prompt's first prefill chunk were unaffected (no initial state, and the final state is
+quantized by scatter8 on every path), so short prompts looked fine; the second and later chunks of a prompt longer
+than --max-num-batched-tokens started from garbage. Reported from an RTX 5090 on PR #499: eval_nll.py 3.19-3.21 at a
+2047-token window (two chunks) against 1.85 with the bf16 state, 1.97 vs 1.98 at one chunk.
+
+Two changes:
+- _resolve_gdn_prefill_backend: with the int8 state, "auto" resolves to the Triton prefill. That is the
+  configuration the int8 state was qualified on (SM86/SM89 never select FlashInfer), and the reporter measured it
+  on the 5090 with gdn_prefill_backend=triton: 1.853 at two chunks, 1.979 at one, the bf16 numbers.
+- _forward_flashinfer_prefill dequantizes through gather8 when the state is int8, so an explicit
+  gdn_prefill_backend=flashinfer is no longer wrong by construction. gather8 returns what the stock gather returns
+  from a bf16 cache (same shape and dtype, zero rows without an initial state; checked against it on SM86), but the
+  FlashInfer kernel does not run on SM86, so this path is not measured on hardware yet and stays opt-in.
+
+Nothing changes on SM86/SM89 or with the bf16 state.
+
+Kind: fix
+What: int8 GDN state with the FlashInfer GDN prefill backend (SM90, SM10x, SM12x): `auto` resolves to Triton, an explicit `flashinfer` dequantizes
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed with gdn-state-int8
+
+--- exported from 063f74c08 (gdn-state-int8-prefill); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index c59248e8a..9713b7e6e 100644
+--- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -479,6 +479,14 @@
+         supports_flashinfer = head_v_dim == 128
+ 
+     if backend in ["flashinfer", "auto"] and supports_flashinfer:
++        # HyperQwen (gdn-state-int8-prefill): with HQ_GDN_STATE_INT8=1 "auto" stays on the Triton prefill, which is
++        # the path the int8 state was qualified on. FlashInfer's prefill with the int8 state is opt-in.
++        if backend == "auto" and os.environ.get("HQ_GDN_STATE_INT8", "0") == "1":
++            logger.info_once(
++                "HQ_GDN_STATE_INT8=1: using the Triton GDN prefill kernel; FlashInfer's is opt-in with "
++                "--additional-config '{\"gdn_prefill_backend\": \"flashinfer\"}'"
++            )
++            return backend, "triton"
+         return backend, "flashinfer"
+     if backend == "cutedsl" and supports_cutedsl:
+         return backend, "cutedsl"
+@@ -2662,6 +2670,7 @@
+                         conv_state=conv_state,
+                         conv_input=conv_input_non_spec,
+                         output=prefill_out,
++                        ssm_scale=self_kv_cache[-1] if _HQ_STATE8 else None,
+                     )
+                 )
+                 prefill_in_place = prefill_out is not None
+@@ -2818,6 +2827,7 @@
+         conv_state: torch.Tensor,
+         conv_input: torch.Tensor | None,
+         output: torch.Tensor | None,
++        ssm_scale: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """FlashInfer chunked prefill of the batch's prefill rows.
+ 
+@@ -2829,9 +2839,17 @@
+         state_indices = attn_metadata.prefill_state_indices
+         assert has_initial_state is not None
+         assert state_indices is not None
+-        initial_state = gather_initial_states(
+-            ssm_state, state_indices, has_initial_state
+-        )
++        if ssm_scale is not None:
++            # HyperQwen (gdn-state-int8-prefill): the cache holds int8 states with fp32 scales. The stock gather
++            # read them as if they were bf16, so a prompt's second and later prefill chunks started from garbage.
++            from .hq_gdn_state8 import gather8
++
++            assert attn_metadata.flashinfer_checkpoint_plan is None  # checkpoints are bf16 rows of the cache
++            initial_state = gather8(ssm_state, ssm_scale, state_indices, has_initial_state)
++        else:
++            initial_state = gather_initial_states(
++                ssm_state, state_indices, has_initial_state
++            )
+         # The total bounds every sequence's length, and it is known on the host.
+         use_cp: Literal["auto"] | bool = (
+             "auto"

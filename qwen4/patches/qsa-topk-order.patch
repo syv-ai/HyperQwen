@@ -1,0 +1,440 @@
+Above 2,048 tokens of context the same request, sent alone, did not return the same result twice, in either
+mode. repeat_check.py did not see it: its prompts stopped at 1,229 tokens. Scoring one prompt three times
+(prompt_logprobs, MODE=conc, MML=32768):
+
+  prompt tokens   positions that differ from the first run   NLL of the three runs
+  2,048           0                                           1.99691 x3
+  2,100           51 (all from position 2,049 on)             1.97422  1.97199  1.97460
+  4,096           2,041-2,043                                 1.83976  1.83515  1.83359
+  13,000          10,942-10,943, by up to 12 nats             1.64430  1.64958  1.64474
+
+A greedy answer to the 13k prompt left the first run's after 6 to 41 tokens, and the first generated token's
+logprob was -0.10, -0.40, -0.64, -0.59, -0.19 in five runs. The answers score alike (overlap_check.py's scoring):
+this was repeatability, not corruption.
+
+Position 2,049 is where QSA starts to select: with more than 512 complete key blocks (4 tokens each) the indexer
+scores them and keeps 512. The selection is vLLM's compiled persistent_topk, the path of cards below SM90 and of
+the RTX 50 series. Measured on the 3090 against torch.topk for the shapes of a prefill and a decode step (1-1024
+rows, 576-8192 columns): its values are those of torch.topk in every row, so it is exact. But a row's 512 blocks
+come out in the same order in 0 or 1 of 1024 rows over four calls (every output slot is taken from an atomic
+counter), and where blocks tie at the 512th score the set differs too, in 41 to 946 of 1024 rows with scores
+quantized to 1/1024 down to 1/8 (the same counter hands out the last places). In serving both happen. The sparse
+attention adds its keys in the order it is given, so another order changes last bits, and the router's top-8 or
+the next selection turns those into another expert or key. And ties are real: over one 2.1k and one 13k prompt,
+17 of 109,980 selecting rows had more than one block at the 512th score (the scores come from e4m3 keys; no row
+had fewer than 512 blocks above zero). With the op's output only sorted, 2.1k and 4.1k prompts repeated and the
+13k prompt repeated up to position 10,257 and differed from there on.
+
+order_selection (hq_qsa_topk_order.py) writes the selection again from what the op picked: every block above
+the k-th score, then of the blocks equal to it the ones with the lowest block ids, in ascending block order. The
+k-th score is the lowest score the op picked and the number of ties to take is 512 minus the picks above it, so
+the result depends on the scores alone. vLLM's score merge for ROCm fills ties in position order as well. One
+launch, two kernels:
+- prefill (a thousand rows): a program per row walks the row's blocks once in tiles of 1024, carrying the
+  number of blocks kept and of ties left.
+- decode (a few rows, the step waits for the longest chain): a program per row and tile. It counts what the
+  tiles before it keep (4096 blocks per iteration) and places its own, so no program depends on another. The op
+  writes into a scratch buffer there, since the programs of a row read its picks while others write.
+Rows that take every visible block are copied as the op wrote them. The self-test compares both kernels with a
+stable sort for 1-1024 rows of 576-32768 columns, scores without ties, with relu zeros and quantized to 1/8 and
+1/64, and garbage past the visible blocks: 7,952 selecting rows, 5,263 of them with a tie, no mismatch, four
+calls identical.
+
+Only the persistent_topk path is touched (cooperative_topk and gvr_2 on SM90/SM100 are not: untested here).
+No launch when the context cannot exceed the budget: the indexer passes max_model_len + speculative tokens, and
+at 2048 (serve.sh's default for MODE=conc) persistent_topk writes into the output as before. HQ_QSA_TOPK_ORDER=0
+turns it off.
+
+After, MML=32768 (three runs each, positions that differ from the first):
+
+  MODE=conc   2,100: 0   13,000: 0 (NLL 1.64760 x3)   26,000: 0 (NLL 1.27769 x3; without the patch 1.27464, 1.27857)
+  MODE=mtp    13,000: 0 (NLL 1.64414 x3)
+
+Greedy answers of 160 tokens to a 13k prompt: 3 of 3 runs identical in tokens and logprobs in both modes (MTP:
+the same 76 verify steps and 84 accepted drafts every run), to a 3.5k prompt in MODE=mtp 3 of 3; scoring an
+answer twice gives the same NLL to the last digit. repeat_check.py gets a prompt of 2,863 tokens on servers with
+a context of 4096 or more: 1 distinct result in 3 runs, with and without logprobs, in both modes.
+overlap_check.py with 2 x 13k prompts in MODE=mtp: no answer flagged, and the two runs score identically.
+Below the budget nothing changes: repeat_check.py reproduces the tokens and logprobs saved before the patch in
+MODE=conc (context 2048, no launch) and in MODE=mtp (context 4096, the rows are copied), QA 65/65, MTP prose 224
+/ math 305 / code 315 tok/s.
+
+Cost, in a CUDA graph on the 3090 per launch (one per QSA layer, 10 a step): 3.6-3.8 us for rows with 26k tokens
+of context, 3.0 us at 13k, 2.4 us at 2.4k, 1.0 us for a row that does not select; persistent_topk itself takes
+7-9 us there. A prefill of 1024 rows: 44 us at 13k and 79 us at 32k with the eager launch, next to 77 and 117 us
+for the op, in a chunk of about 190 ms.
+End to end, one request with a 26k-token prompt, alternating boots with and without (HQ_QSA_TOPK_ORDER=0), four
+runs each: MODE=conc 5.378-5.380 ms per decode step against 5.344 (186 against 187 tok/s), which is the ten
+launches; MODE=mtp 7.650 and 7.667 ms per verify step against 7.640 and 7.649, inside the spread of the runs. The
+time to the first token does not move (4.77-4.82 s and 4.95-5.00 s). Without the patch the MTP answers to that
+prompt differ from run to run and decode at 255 to 287 tok/s depending on how many drafts the text accepts; with
+it the one answer runs at 257-259.
+
+Kind: fix
+What: QSA's block selection repeats: after vLLM's `persistent_topk` the rows that select 512 of more blocks are written again in block order, ties at the 512th score to the lowest blocks. The op hands out its output slots through an atomic, so above 2,048 tokens of context identical requests differed from run to run (`HQ_QSA_TOPK_ORDER`, 0 = off; no launch at a context of 2048)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM's persistent_topk writes its selection in a fixed order
+
+--- exported from d2ae38712 (qsa-topk-order); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/hq_qsa_topk_order.py b/models/qwen4_exp/nvidia/ops/hq_qsa_topk_order.py
+new file mode 100644
+index 000000000..487b5f8bc
+--- /dev/null
++++ b/models/qwen4_exp/nvidia/ops/hq_qsa_topk_order.py
+@@ -0,0 +1,295 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (qsa-topk-order): a QSA block selection that repeats.
++
++vLLM's compiled `persistent_topk` is exact as a set of values, but it takes every output slot from an atomic
++counter. The blocks a row selects come out in the order its threads arrive, and of the blocks whose score
++equals the k-th the ones that arrive first are taken. The sparse attention then adds the same keys in another
++order on every call (other last bits, and a different expert or key a few layers later), or attends to another
++block altogether. Below the budget (2,048 tokens of context) every block is taken in block order and nothing
++varies; above it two identical requests differed from the first selecting position on.
++
++`order_selection` writes the selection again from what the op picked: every block above the k-th score, then of
++the blocks equal to it the ones with the lowest block ids (as vLLM's Triton selection for AMD breaks ties), in
++ascending block order. The result depends on the scores alone. One launch. A prefill has a thousand rows and
++runs a program per row that walks the row's blocks once. A decode step has a few rows and waits for the longest
++chain, so there a program handles 1024 blocks of a row: it counts what the tiles before it keep and places its
++own. Rows that take every visible block are copied.
++
++    python -m vllm.models.qwen4_exp.nvidia.ops.hq_qsa_topk_order     # self-test against a stable sort
++"""
++
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++ENABLED = os.environ.get("HQ_QSA_TOPK_ORDER", "1") == "1"
++_TILE = 1024
++_COUNT_TILE = 4096
++# Most complete blocks a query can see (from max_model_len): no launch when that is within the budget.
++_max_blocks = 1 << 30
++
++
++def set_max_seq_len(max_seq_len: int, compress_ratio: int) -> None:
++    global _max_blocks
++    _max_blocks = max_seq_len // compress_ratio
++
++
++def selects(width: int, block_topk: int) -> bool:
++    """Whether a row of `width` score columns can hold more visible blocks than the budget."""
++    return ENABLED and min(width, _max_blocks) > block_topk
++
++
++@triton.jit
++def _kth_and_room(logits_row, picked, visible, K: tl.constexpr):
++    """The k-th score (the lowest the op picked: it picked every block above it) and how many of the blocks
++    equal to it are taken."""
++    in_row = (picked >= 0) & (picked < visible)
++    top = tl.load(logits_row + picked, mask=in_row, other=float("inf"))
++    kth = tl.min(top, axis=0)
++    return kth, K - tl.sum((top > kth).to(tl.int32), axis=0)
++
++
++@triton.jit(do_not_specialize=["num_columns"])
++def _order_rows_kernel(
++    logits_ptr,
++    visible_ptr,
++    picked_ptr,
++    out_ptr,
++    stride_logits_row,
++    stride_picked_row,
++    stride_out_row,
++    num_columns,
++    K: tl.constexpr,
++    TILE: tl.constexpr,
++):
++    """A program per row: the row's blocks once, in tiles of TILE."""
++    row = tl.program_id(0)
++    visible = tl.minimum(tl.load(visible_ptr + row), num_columns)
++    slots = tl.arange(0, K)
++    out_row = out_ptr + row.to(tl.int64) * stride_out_row
++    logits_row = logits_ptr + row.to(tl.int64) * stride_logits_row
++    picked = tl.load(picked_ptr + row.to(tl.int64) * stride_picked_row + slots)
++    # A row that takes every visible block: as the op wrote it (block order, -1 padded).
++    takes_all = visible <= K
++    tl.store(out_row + slots, picked, mask=(slots < K) & takes_all)
++    if takes_all:
++        return
++    kth, room = _kth_and_room(logits_row, picked, visible, K)
++    written = room * 0
++    cols = tl.arange(0, TILE)
++    for start in tl.range(0, visible, TILE):
++        column = start + cols
++        live = column < visible
++        score = tl.load(logits_row + column, mask=live, other=float("-inf"))
++        tied = (live & (score == kth)).to(tl.int32)
++        keep = (live & (score > kth)) | ((tied != 0) & (tl.cumsum(tied, 0) - tied < room))
++        keep_i = keep.to(tl.int32)
++        slot = written + tl.cumsum(keep_i, 0) - keep_i
++        tl.store(out_row + slot, column, mask=keep & (slot < K))
++        room -= tl.sum(tied, axis=0)
++        written += tl.sum(keep_i, axis=0)
++    # Unreachable with an exact op and finite scores; -1 is "no block" to the attention.
++    tl.store(out_row + slots, tl.full((K,), -1, tl.int32), mask=slots >= written)
++
++
++@triton.jit(do_not_specialize=["num_columns"])
++def _order_tiles_kernel(
++    logits_ptr,
++    visible_ptr,
++    picked_ptr,
++    out_ptr,
++    stride_logits_row,
++    stride_picked_row,
++    stride_out_row,
++    num_columns,
++    K: tl.constexpr,
++    TILE: tl.constexpr,
++    COUNT_TILE: tl.constexpr,
++):
++    """A program per row and TILE blocks: no chain over the row."""
++    row = tl.program_id(0)
++    tile = tl.program_id(1)
++    start = tile * TILE
++    visible = tl.minimum(tl.load(visible_ptr + row), num_columns)
++    slots = tl.arange(0, K)
++    out_row = out_ptr + row.to(tl.int64) * stride_out_row
++    logits_row = logits_ptr + row.to(tl.int64) * stride_logits_row
++    picked = tl.load(picked_ptr + row.to(tl.int64) * stride_picked_row + slots)
++    takes_all = visible <= K
++    tl.store(out_row + slots, picked, mask=(slots < K) & takes_all & (tile == 0))
++    if takes_all | (start >= visible):
++        return
++    kth, room = _kth_and_room(logits_row, picked, visible, K)
++    # What the tiles before this one keep: every block above the k-th score and the first `room` equal to it.
++    above = room * 0
++    equal = room * 0
++    count_cols = tl.arange(0, COUNT_TILE)
++    for first in tl.range(0, start, COUNT_TILE):
++        column = first + count_cols
++        live = column < start
++        score = tl.load(logits_row + column, mask=live, other=float("-inf"))
++        above += tl.sum((score > kth).to(tl.int32), axis=0)
++        equal += tl.sum((live & (score == kth)).to(tl.int32), axis=0)
++    base = above + tl.minimum(equal, room)
++    room -= equal
++    column = start + tl.arange(0, TILE)
++    live = column < visible
++    score = tl.load(logits_row + column, mask=live, other=float("-inf"))
++    tied = (live & (score == kth)).to(tl.int32)
++    keep = (live & (score > kth)) | ((tied != 0) & (tl.cumsum(tied, 0) - tied < room))
++    keep_i = keep.to(tl.int32)
++    slot = base + tl.cumsum(keep_i, 0) - keep_i
++    tl.store(out_row + slot, column, mask=keep & (slot < K))
++    if start + TILE >= visible:
++        written = base + tl.sum(keep_i, axis=0)
++        tl.store(out_row + slots, tl.full((K,), -1, tl.int32), mask=slots >= written)
++
++
++def order_selection(
++    logits: torch.Tensor,
++    visible_blocks: torch.Tensor,
++    picked: torch.Tensor,
++    block_indices: torch.Tensor,
++    block_topk: int,
++    per_tile: bool,
++) -> None:
++    """Write to `block_indices` the selection of each row in block order, ties to the lowest blocks.
++
++    Args:
++        logits: fp32 scores `[rows, width]`, valid in a row's first `visible_blocks` columns.
++        visible_blocks: int32 `[rows]`.
++        picked: int32 `[rows, block_topk]`, an exact top-k of each row in any order (the op's output). Not
++            `block_indices`: with `per_tile` the programs of a row read it while others write.
++        block_indices: int32 `[rows, block_topk]`, the output.
++        block_topk: the budget in blocks.
++        per_tile: a program per row and 1024 blocks (few rows, decode) instead of one per row (prefill).
++    """
++    rows, width = logits.shape
++    assert logits.dtype == torch.float32 and logits.stride(1) == 1
++    assert visible_blocks.dtype == torch.int32 and visible_blocks.shape == (rows,)
++    for t in (picked, block_indices):
++        assert t.dtype == torch.int32 and t.shape == (rows, block_topk) and t.stride(1) == 1
++    assert picked.data_ptr() != block_indices.data_ptr()
++    if rows == 0:
++        return
++    args = (
++        logits,
++        visible_blocks,
++        picked,
++        block_indices,
++        logits.stride(0),
++        picked.stride(0),
++        block_indices.stride(0),
++        width,
++    )
++    if per_tile:
++        _order_tiles_kernel[(rows, triton.cdiv(width, _TILE))](
++            *args, K=block_topk, TILE=_TILE, COUNT_TILE=_COUNT_TILE, num_warps=4
++        )
++    else:
++        _order_rows_kernel[(rows,)](*args, K=block_topk, TILE=_TILE, num_warps=4)
++
++
++def _reference(logits, visible, picked, k):
++    """Score descending, ties to the lowest block (stable sort), the row in ascending block order."""
++    rows, width = logits.shape
++    col = torch.arange(width, device=logits.device)[None, :]
++    masked = torch.where(col < visible[:, None], logits, torch.full_like(logits, float("-inf")))
++    idx = torch.sort(masked, dim=1, descending=True, stable=True).indices[:, :k]
++    ref = torch.sort(idx, dim=1).values.to(torch.int32)
++    return torch.where((visible > k)[:, None], ref, picked)
++
++
++def _selftest() -> None:
++    import time
++
++    import vllm._custom_ops  # noqa: F401  registers torch.ops._C
++
++    dev = "cuda"
++    torch.manual_seed(0)
++    k = 512
++    bad = 0
++    cases = 0
++    selecting = 0
++    tie_rows = 0
++    for rows, width, lo, hi, kind in (
++        (1, 576, 513, 576, "random"),
++        (4, 8288, 0, 8288, "random"),
++        (96, 8288, 400, 8288, "relu"),
++        (1024, 576, 500, 576, "random"),
++        (1024, 576, 500, 576, "relu"),
++        (1024, 1024, 0, 1024, "q8"),
++        (1024, 1088, 513, 1088, "relu"),
++        (1024, 2048, 1, 2048, "q64"),
++        (1024, 3264, 2600, 3250, "random"),
++        (1024, 3264, 2600, 3250, "q8"),
++        (1024, 3264, 2600, 3250, "zeros"),
++        (700, 4160, 513, 4160, "relu4"),
++        (64, 32768, 20000, 32768, "q64"),
++    ):
++        logits = torch.randn(rows, width, device=dev)
++        if kind == "relu":
++            logits = torch.relu(logits)
++        elif kind == "relu4":  # like the indexer: four heads, relu each; few blocks above zero
++            logits = torch.relu(torch.randn(rows, width, 4, device=dev) - 1.5).sum(-1)
++        elif kind == "zeros":
++            logits = torch.zeros_like(logits)
++        elif kind.startswith("q"):
++            q = float(kind[1:])
++            logits = torch.round(logits * q) / q
++        visible = torch.randint(lo, hi + 1, (rows,), device=dev, dtype=torch.int32)
++        col = torch.arange(width, device=dev)[None, :]
++        # what a row holds past its visible blocks is not initialized in serving
++        logits = torch.where(col < visible[:, None], logits, torch.full_like(logits, 1e9))
++        outs = []
++        for call in range(4):
++            picked = torch.full((rows, k), -7, dtype=torch.int32, device=dev)
++            out = torch.full((rows, k), -9, dtype=torch.int32, device=dev)
++            ws = torch.empty(1 << 20, dtype=torch.uint8, device=dev)
++            torch.ops._C.persistent_topk(logits, visible, picked, ws, k, width)
++            order_selection(logits, visible, picked, out, k, per_tile=call % 2 == 1)  # both kernels, twice
++            outs.append(out)
++        ref = _reference(logits, visible, picked, k)
++        sel = visible > k
++        kth = torch.gather(logits, 1, ref.clamp(0, width - 1).long()).min(1).values
++        seen = col < visible[:, None]
++        ties = sel & (((logits >= kth[:, None]) & seen).sum(1) > k)
++        wrong = int((outs[0] != ref).any(1).sum())
++        varies = sum(int((o != outs[0]).any(1).sum()) for o in outs[1:])
++        cases += 1
++        selecting += int(sel.sum())
++        tie_rows += int(ties.sum())
++        bad += wrong + varies
++        print(f"{kind:7s} rows {rows:5d} width {width:6d} visible {lo}-{hi}: {int(sel.sum())} selecting rows, "
++              f"{int(ties.sum())} with a tie at the k-th score, {wrong} rows differ from the stable sort, "
++              f"{varies} differ between calls")
++    for rows, width in ((1, 8288), (4, 8288), (96, 8288), (1024, 576), (1024, 3264), (1024, 8192)):
++        logits = torch.relu(torch.randn(rows, width, device=dev))
++        visible = torch.full((rows,), width, dtype=torch.int32, device=dev)
++        picked = torch.empty((rows, k), dtype=torch.int32, device=dev)
++        out = torch.empty((rows, k), dtype=torch.int32, device=dev)
++        ws = torch.empty(1 << 20, dtype=torch.uint8, device=dev)
++        torch.ops._C.persistent_topk(logits, visible, picked, ws, k, width)
++        t = []
++        for fn in (lambda: torch.ops._C.persistent_topk(logits, visible, picked, ws, k, width),
++                   lambda: order_selection(logits, visible, picked, out, k, per_tile=False),
++                   lambda: order_selection(logits, visible, picked, out, k, per_tile=True)):
++            for _ in range(20):
++                fn()
++            torch.cuda.synchronize()
++            t0 = time.perf_counter()
++            for _ in range(200):
++                fn()
++            torch.cuda.synchronize()
++            t.append((time.perf_counter() - t0) / 200 * 1e6)
++        print(f"timing rows {rows:5d} width {width:5d} (eager, with the launch): persistent_topk {t[0]:6.1f} us, "
++              f"order per row {t[1]:6.1f} us, per tile {t[2]:6.1f} us")
++    print(f"{'PASS' if bad == 0 else 'FAIL'}: {cases} cases, {selecting} selecting rows, {tie_rows} with a tie, "
++          f"{bad} mismatches")
++    raise SystemExit(0 if bad == 0 else 1)
++
++
++if __name__ == "__main__":
++    _selftest()
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1cedf8..22b43b672 100644
+--- a/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -13,6 +13,8 @@
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+ from vllm.utils.math_utils import round_up
+ 
++from . import hq_qsa_topk_order
++
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+ 
+@@ -600,14 +602,25 @@
+         if use_cooperative_topk
+         else torch.ops._C.persistent_topk
+     )
++    # HyperQwen (qsa-topk-order): persistent_topk writes a row's blocks in the order its threads arrive and
++    # breaks ties at the k-th score the same way; where a row can select, its blocks are written again in
++    # block order from what the op picked.
++    hq_order = not use_cooperative_topk and hq_qsa_topk_order.selects(
++        logits.shape[1], block_topk
++    )
++    picked = torch.empty_like(block_indices) if hq_order else block_indices
+     topk_op(
+         logits,
+         visible_blocks,
+-        block_indices,
++        picked,
+         topk_workspace,
+         block_topk,
+         logits.shape[1],
+     )
++    if hq_order:
++        hq_qsa_topk_order.order_selection(
++            logits, visible_blocks, picked, block_indices, block_topk, per_tile=not prefill
++        )
+ 
+ 
+ def qsa_select_paged_decode(
+diff --git a/models/qwen4_exp/nvidia/qsa_indexer.py b/models/qwen4_exp/nvidia/qsa_indexer.py
+index 2973edb4f..769be6b86 100644
+--- a/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -118,6 +118,14 @@
+         self.index_head_dim = int(config.indexer_head_dim)
+         self.token_topk = int(config.indexer_budget)
+         self.compress_ratio = int(config.indexer_compress_ratio)
++        # HyperQwen (qsa-topk-order): no ordering launch when the context cannot exceed the budget
++        from .ops import hq_qsa_topk_order
++
++        hq_qsa_topk_order.set_max_seq_len(
++            vllm_config.model_config.max_model_len
++            + (getattr(vllm_config.speculative_config, "num_speculative_tokens", None) or 0),
++            self.compress_ratio,
++        )
+         from .ops.qsa_indexer import (
+             QSA_TOPK_BACKENDS,
+             init_gvr2,

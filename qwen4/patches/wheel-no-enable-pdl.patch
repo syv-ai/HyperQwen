@@ -1,0 +1,24 @@
+PR #71659 passes `enable_pdl` to `torch.ops._C.fused_gdn_decode_post_conv_mtp`. The compiled op in the
+0.35.0rc1.dev241 nightly wheel predates that argument, so every MTP decode step raised a schema error.
+Programmatic dependent launch is SM90+ only, so on SM86 dropping the argument changes nothing.
+
+Kind: local
+What: drop the `enable_pdl` argument the nightly wheel's compiled GDN MTP op does not take
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the wheel is built from a tree that carries #71659
+
+--- exported from a030145fb (wheel-no-enable-pdl); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/_custom_ops.py b/_custom_ops.py
+index 2a6995213..2ddc5fae4 100644
+--- a/_custom_ops.py
++++ b/_custom_ops.py
+@@ -3032,7 +3032,6 @@
+         scale,
+         norm_eps,
+         output_gate_activation,
+-        enable_pdl,
+     )
+     return out
+ 

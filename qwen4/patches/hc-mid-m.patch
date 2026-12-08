@@ -1,0 +1,164 @@
+The int8 hyper-connection kernels (hc-sm86) above 16 tokens ran the down projection as an unpipelined split-K
+GEMM plus a separate reduce launch, and the up projection with a full [64, 256] activation tile in registers and four
+16-column dots. From 17 to 128 tokens (the concurrency regime) they now use a software-pipelined split-K down whose
+last CTA per tile reduces and applies SiLU / inject (no reduce launch), and an up that accumulates the four streams'
+gates over R in 64-wide pipelined steps. Launch configs from a sweep on a 3090. Prefill (> 128 tokens) and <= 16
+tokens keep the existing kernels.
+
+On a 3090 per HC site, down + up: M=32 24.5 -> 19.5 us, M=64 27.8 -> 21.5, M=96 41.7 -> 32.0, M=128 42.2 -> 33.6.
+96-sequence decode (81 HC sites per step): graph replay 31.1-31.7 -> 30.3-31.0 ms, 2725-2730 -> 2783-2795 tok/s.
+
+Kind: feature
+What: pipelined HC down/up kernels for 17..128 tokens (`HQ_HC_MID`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 7b0476375 (hc-mid-m); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+index dc0386605..06fde013b 100644
+--- a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
++++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+@@ -103,6 +103,97 @@
+         tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
+ 
+ 
++@triton.jit
++def _down_mid_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, cnt_ptr, act_ptr, inj_ptr, M, N, stride_x, stride_w,
++                  K_: tl.constexpr, SPLIT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
++                  BLOCK_K: tl.constexpr, GS: tl.constexpr, R: tl.constexpr, HC: tl.constexpr,
++                  STAGES: tl.constexpr):
++    """17..128 tokens: pipelined split-K, the last CTA of each (M, N) tile reduces and applies silu / inject."""
++    pid_n = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    pid_m = tl.program_id(2)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    K_PER: tl.constexpr = K_ // SPLIT
++    NG: tl.constexpr = K_ // GS
++    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++    for kk in tl.range(pid_k * K_PER, (pid_k + 1) * K_PER, BLOCK_K, num_stages=STAGES):
++        offs_k = kk + tl.arange(0, BLOCK_K)
++        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :], mask=offs_m[:, None] < M, other=0.0)
++        w = tl.load(w_ptr + offs_n[:, None] * stride_w + offs_k[None, :], mask=offs_n[:, None] < N, other=0)
++        if BLOCK_K <= GS:
++            s = tl.load(s_ptr + offs_n * NG + kk // GS, mask=offs_n < N, other=0.0)
++            acc += tl.dot(x, tl.trans(w.to(x.dtype))) * s[None, :]
++        else:
++            # several scale groups in this K tile: scale the weight before the dot
++            gi = (offs_k // GS)
++            s2 = tl.load(s_ptr + offs_n[:, None] * NG + gi[None, :], mask=offs_n[:, None] < N, other=0.0)
++            acc += tl.dot(x, tl.trans((w.to(tl.float32) * s2).to(x.dtype)))
++    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
++    if SPLIT == 1:
++        red = acc
++    else:
++        tile = pid_m * tl.num_programs(0) + pid_n
++        base = ws_ptr + tile.to(tl.int64) * SPLIT * BLOCK_M * BLOCK_N
++        lm = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
++        tl.store(base + pid_k * BLOCK_M * BLOCK_N + lm, acc)
++        old = tl.atomic_add(cnt_ptr + tile, 1, sem="acq_rel", scope="gpu")
++        if old != SPLIT - 1:
++            return
++        red = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
++        for sk in tl.static_range(SPLIT):
++            red += tl.load(base + sk * BLOCK_M * BLOCK_N + lm, cache_modifier=".cg")
++        tl.atomic_xchg(cnt_ptr + tile, 0, sem="relaxed", scope="gpu")
++    red = red.to(tl.bfloat16).to(tl.float32)
++    a = red / HC
++    a = a * tl.sigmoid(a)
++    tl.store(act_ptr + offs_m[:, None] * R + offs_n[None, :], a.to(tl.bfloat16), mask=mask & (offs_n[None, :] < R))
++    tl.store(inj_ptr + offs_m[:, None] * HC + (offs_n[None, :] - R), red.to(tl.bfloat16),
++             mask=mask & (offs_n[None, :] >= R) & (offs_n[None, :] < R + HC))
++
++
++@triton.jit
++def _mixs(g, s: tl.constexpr, scale_ptr, x_ptr, offs_m, offs_d, mm, stride_x, H: tl.constexpr):
++    rows = s * H + offs_d
++    g = (g * tl.load(scale_ptr + rows)[None, :]).to(tl.bfloat16).to(tl.float32)
++    x = tl.load(x_ptr + offs_m[:, None] * stride_x + rows[None, :], mask=mm, other=0.0).to(tl.float32)
++    return tl.sigmoid(g) * x
++
++
++@triton.jit
++def _up_mid_kernel(a_ptr, w_ptr, scale_ptr, x_ptr, out_ptr, M, stride_x, stride_out,
++                H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr, BLOCK_M: tl.constexpr,
++                BLOCK_D: tl.constexpr, BLOCK_R: tl.constexpr, STAGES: tl.constexpr):
++    """17..128 tokens: the four streams' gates accumulate over R in BLOCK_R steps (pipelined), then mix."""
++    tl.static_assert(HC == 4)
++    pid_d = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
++    mm = offs_m[:, None] < M
++    g0 = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++    g1 = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++    g2 = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++    g3 = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
++    for r0 in tl.range(0, R, BLOCK_R, num_stages=STAGES):
++        offs_r = r0 + tl.arange(0, BLOCK_R)
++        a = tl.load(a_ptr + offs_m[:, None] * R + offs_r[None, :], mask=mm, other=0.0)
++        w0 = tl.load(w_ptr + (0 * H + offs_d)[:, None] * R + offs_r[None, :])
++        w1 = tl.load(w_ptr + (1 * H + offs_d)[:, None] * R + offs_r[None, :])
++        w2 = tl.load(w_ptr + (2 * H + offs_d)[:, None] * R + offs_r[None, :])
++        w3 = tl.load(w_ptr + (3 * H + offs_d)[:, None] * R + offs_r[None, :])
++        g0 = tl.dot(a, tl.trans(w0.to(a.dtype)), g0)
++        g1 = tl.dot(a, tl.trans(w1.to(a.dtype)), g1)
++        g2 = tl.dot(a, tl.trans(w2.to(a.dtype)), g2)
++        g3 = tl.dot(a, tl.trans(w3.to(a.dtype)), g3)
++    out = _mixs(g0, 0, scale_ptr, x_ptr, offs_m, offs_d, mm, stride_x, H)
++    out += _mixs(g1, 1, scale_ptr, x_ptr, offs_m, offs_d, mm, stride_x, H)
++    out += _mixs(g2, 2, scale_ptr, x_ptr, offs_m, offs_d, mm, stride_x, H)
++    out += _mixs(g3, 3, scale_ptr, x_ptr, offs_m, offs_d, mm, stride_x, H)
++    out /= HC
++    tl.store(out_ptr + offs_m[:, None] * stride_out + offs_d[None, :], out.to(tl.bfloat16), mask=mm)
++
++
+ @triton.jit
+ def _up_mix_kernel(a_ptr, w_ptr, scale_ptr, x_ptr, out_ptr, M, stride_x, stride_out,
+                    H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr, BLOCK_M: tl.constexpr,
+@@ -135,6 +226,11 @@
+ # M <= 16 configs: down (split, BLOCK_N, BLOCK_K, warps), up (BLOCK_D, warps)
+ DOWN_SMALL = [32, 32, 128, 4]
+ UP_SMALL = [8, 1]
++# 17..128 tokens (hc-mid-m): down (BLOCK_M, BLOCK_N, BLOCK_K, split, stages, warps) by max M, up (BLOCK_M, BLOCK_D,
++# BLOCK_R, stages, warps). On a 3090 at M = 96: down 23.0 -> 17.7 us, up 18.7 -> 14.3 us.
++MID_M = 128 if _os.environ.get("HQ_HC_MID", "1") == "1" else 0
++DOWN_MID = ((32, (32, 32, 128, 8, 3, 8)), (64, (32, 64, 128, 8, 2, 4)), (128, (32, 64, 128, 4, 3, 4)))
++UP_MID = (32, 64, 64, 3, 8)
+ _COUNTERS: dict = {}
+ 
+ 
+@@ -161,6 +257,16 @@
+             wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
+             HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
+         return act, inj
++    if M <= MID_M and sd is not None and (K // DOWN_GS) * DOWN_GS == K:
++        bm, bn, bk, split, st, nw = next(c for m, c in DOWN_MID if M <= m)
++        mt, nt = triton.cdiv(M, bm), triton.cdiv(N, bn)
++        ws = torch.empty(mt * nt * split * bm * bn, dtype=torch.float32, device=xn.device)
++        act = torch.empty(M, R, dtype=torch.bfloat16, device=xn.device)
++        inj = torch.empty(M, HC, dtype=torch.bfloat16, device=xn.device)
++        _down_mid_kernel[(nt, split, mt)](xn, wd, sd, ws, _counter(wd, mt * nt), act, inj, M, N, xn.stride(0),
++                                          wd.stride(0), K_=K, SPLIT=split, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
++                                          GS=DOWN_GS, R=R, HC=HC, STAGES=st, num_warps=nw)
++        return act, inj
+     # 64-row tiles with split-K 16 at every M: the old M > 64 config (split 4, 64-wide N tiles) launched 40 CTAs
+     # at M = 65..128 and took 70-105 us per call on a 3090 instead of 21 (hc-large-m)
+     BLOCK_M = min(64, max(16, triton.next_power_of_2(M)))
+@@ -182,6 +288,14 @@
+ def up_gate_mix(act, wu, su, xn, HC):
+     M, R = act.shape
+     H = wu.shape[0] // HC
++    if 16 < M <= MID_M and su is not None and HC == 4:
++        bm, bd, br, st, nw = UP_MID
++        H = wu.shape[0] // HC
++        out = torch.empty(M, H, dtype=torch.bfloat16, device=act.device)
++        _up_mid_kernel[(H // bd, triton.cdiv(M, bm))](act, wu, su, xn, out, M, xn.stride(0), out.stride(0), H=H, R=R,
++                                                      HC=HC, BLOCK_M=bm, BLOCK_D=bd, BLOCK_R=br, STAGES=st,
++                                                      num_warps=nw)
++        return out
+     bd = 16  # 32 above M = 64 was 5-20% slower (hc-large-m)
+     nw = 4
+     if M <= 16:

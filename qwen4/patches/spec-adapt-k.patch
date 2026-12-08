@@ -1,0 +1,360 @@
+The number of tokens a step drafts follows how the request's own drafts fared. HQ_SPEC_ADAPT=r[:kmin[:alpha]],
+off by default; serve.sh sets it in MODE=mtp and MODE=dflash.
+
+A drafted token costs the same whether the target keeps it or not, and what it yields depends on the text. Of
+eight tokens that Qwen4's MTP head drafts in a step the target keeps 4.7 on code and 1.3 on prose (recorded on
+the 3090: 40 texts, 6,680 positions), so every fixed count is wrong for one of the two. With two drafts in every
+step prose decodes at 231-233 tok/s and code at 344-346, with four at 198-199 and 407-411.
+
+The controller (v1/core/sched/hq_spec_adapt.py) keeps, per request and draft position, a running estimate of how
+often that draft is accepted when the one before it was, and drafts the count with the most expected tokens per
+unit of step time: 1 + q1 + q1 q2 + ... tokens for 1 + r k steps without drafts. A position past the count is
+not observed, so after three steps that kept every draft the next step drafts one more, the one after it two
+more. A request's state belongs to the request and starts the same every time, so a request that runs alone
+drafts the same counts on every run and its steps have the same rows: greedy answers repeat to the last bit, as
+with a fixed count. Requests that share a step share its count, the best one for their sum.
+
+It rides on vLLM's per-step count of dynamic speculative decoding: the scheduler asks the controller in
+schedule() and tells it every step's verified and accepted drafts in update_from_output(). Every count of the
+range gets its CUDA graphs at every batch size: the target's verify step of 1 + k rows
+(VllmConfig.get_decode_cudagraph_query_lens) and the autoregressive speculator's k passes. With HQ_SPEC_ADAPT
+unset, empty or 0 nothing changes, and neither without a drafter, with one draft token, for a diffusion model
+or where no drafts are verified (prefill_context_kv_only). It is refused at boot next to
+num_speculative_tokens_per_batch_size, which sets the count too, and with data parallelism, where vLLM turns its
+own per-step count off because the ranks would draft different counts. A request's state is dropped once no
+step was scheduled with it for 256 steps.
+
+The constants come from a replay of the recorded acceptance through the module itself, with a step time of
+6.0 + 0.72 k ms for the MTP head: r = 0.15 gives 359.7 tok/s pooled over the 40 texts against 341.8 for the best
+single count (K=4), and against the best fixed count of each kind of text -0.3% (prose), +2.7% (mixed), -2.1%
+(math), +1.3% (code) and -1.6% (JSON, edits). On texts that change kind on the way it is +2.4% against each
+text's best fixed count. With the DFlash2 drafter (7.47 + 0.42 k ms, 10 texts) r = 0.065 gives 292.9 against
+280.5 (K=4).
+
+Measured on the 3090 at 270 W, 2026-12-08, one request at a time, greedy, same day and checkpoint.
+MODE=mtp, 1 to 8 drafts by acceptance, against two drafts in every step:
+  al_eval.py prose / math / code              230-231 / 400 / 408 tok/s against 233 / 331-332 / 344-345
+  board.py essay / quicksort / JSON / edit    288.6 / 424.2 / 465.0 / 625.9 against 303.3 / 357.8 / 381.9 / 391.1
+  HumanEval-164, 512 tokens, thinking off     151 solved, 588.6 tok/s (mean of the problems' rates) against 149, 386.2
+  GSM8K-200                                   194 right, 471.6 tok/s against 193, 369.0
+MODE=dflash, 1 to 7 drafts by acceptance, against seven drafts in every step:
+  al_eval.py prose / math / code              200-201 / 447-451 / 393-395 tok/s against 176-177 / 448 / 387
+  board.py essay / quicksort / JSON / edit    234.1 / 437.8 / 442.1 / 700.9 against 223.3 / 470.2 / 443.5 / 702.2
+  HumanEval-164                               152 solved, 656.9 tok/s against 152, 658.5
+  GSM8K-200                                   196 right, 523.7 tok/s against 196, 528.4
+One prompt does not compare cleanly across counts: a step with other rows differs in its last bits, and the
+answers part ways after some tokens (three of repeat_check.py's seven prompts within 48 tokens), so the essay
+and the quicksort above need not be the same text on both sides. Prose is where the rule gives something up: it
+starts a request at more drafts than prose keeps and needs a few steps to come down. The replay puts that at
+0.3% over ten prose texts and at up to 4.3% on a single one.
+
+Checks in both modes: repeat_check.py passes (every prompt 12 times, tokens and top-5 logprobs identical, the
+2,863-token prompt included), overlap_check.py flags 0 of 6 answers, arithmetic QA 65/65, no traceback.
+qwen4/bench/test_spec_adapt.py runs the rule on the CPU. At boot the graphs of the eight counts take 10 s and
+0.61 GiB in MODE=mtp, against 6 s and 0.46 GiB for one count.
+
+Kind: own
+What: the number of draft tokens of a step follows the acceptance of the last steps
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM picks the draft count of a step from measured acceptance
+
+--- exported from aaa9701be (spec-adapt-k); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/config/vllm.py b/config/vllm.py
+index 99de6a0b7..f1441ea3a 100644
+--- a/config/vllm.py
++++ b/config/vllm.py
+@@ -794,6 +794,13 @@
+         max_num_seqs = self.scheduler_config.max_num_seqs
+         speculative_config = self.speculative_config
+         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
++        if speculative_config is not None and num_new_sampled_tokens > 0:
++            # HyperQwen (spec-adapt-k): a step drafts any count of the range, at any batch size
++            from vllm.v1.core.sched.hq_spec_adapt import adapt_range
++
++            hq_counts = adapt_range(self)
++            if hq_counts is not None:
++                return {k + num_new_sampled_tokens: max_num_seqs for k in hq_counts}
+         if (
+             speculative_config is None
+             or not speculative_config.uses_dynamic_speculative_decoding()
+diff --git a/v1/core/sched/hq_spec_adapt.py b/v1/core/sched/hq_spec_adapt.py
+new file mode 100644
+index 000000000..9dcf2f460
+--- /dev/null
++++ b/v1/core/sched/hq_spec_adapt.py
+@@ -0,0 +1,164 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (spec-adapt-k): how many tokens to draft in a step, from how the request's last drafts fared.
++
++A drafted token costs the same whether the target accepts it or not: one more row to verify and, with an
++autoregressive drafter, one more pass of the drafter. What it yields depends on the text. Of eight tokens that
++Qwen4's MTP head drafts in a step the target keeps 4.7 on code and 1.3 on prose, so a fixed number of drafts
++is wrong for one of the two.
++
++The controller keeps, per request and draft position j, a running estimate q[j] of how often that draft is
++accepted when the one before it was. A step that drafts k tokens then yields 1 + q1 + q1 q2 + ... + q1..qk tokens
++on average and costs 1 + r k steps without drafts, and the k with the best ratio is drafted. A position beyond
++that k is not observed, so after three steps in a row that accepted all their drafts the next step drafts one
++more, the one after it two more, and so on while every draft keeps being accepted.
++
++The state belongs to the request and starts the same for every request, so a request that runs alone drafts the
++same counts each time it is sent and its steps have the same rows: greedy answers repeat to the last bit, as
++with a fixed count. Requests that share a step share its count, the best one for their sum; a request that is
++still reading its prompt counts in that sum with its starting values.
++
++HQ_SPEC_ADAPT=r[:kmin[:alpha]] turns it on. r is the cost of one more draft token relative to a step without
++drafts (0.15 for the MTP head, where it is a verify row and a head pass; 0.065 for DFlash2, where it is a
++verify row), kmin the fewest drafts (1), alpha the weight of the newest observation (0.1). The most drafts is
++num_speculative_tokens. Unset, empty or 0 is off, and so is a server without a drafter or with one draft token.
++It is refused next to num_speculative_tokens_per_batch_size, which sets the count by batch size, and with data
++parallelism, whose ranks have to draft the same count.
++"""
++import math
++import os
++
++# A draft position's acceptance before the request has shown any, and how many observations that guess is worth.
++# Optimistic: a request starts with many drafts and drops to few within a few steps of prose, which costs less
++# than starting low on code, where every step at a low count gives up tokens.
++PRIOR = 0.8
++PRIOR_N = 4
++# A request's state goes once no step was scheduled with it for this many steps (looked at every so many steps):
++# it has ended, or it has waited long enough to start again.
++FORGET_STEPS = 256
++
++
++def _parse(spec: str, kmax: int) -> tuple[float, int, float] | None:
++    """r, kmin and alpha of HQ_SPEC_ADAPT=r[:kmin[:alpha]], or None where it says off (empty, or r = 0)."""
++    spec = spec.strip()
++    if not spec:
++        return None
++    parts = spec.split(":")
++    try:
++        r = float(parts[0])
++        kmin = int(parts[1]) if len(parts) > 1 and parts[1].strip() else 1
++        alpha = float(parts[2]) if len(parts) > 2 and parts[2].strip() else 0.1
++        ok = len(parts) <= 3 and 0 <= r < math.inf and kmin >= 1 and 0 < alpha <= 1
++    except ValueError:
++        ok = False
++    if not ok:
++        raise ValueError(
++            f"HQ_SPEC_ADAPT={spec!r}: want r[:kmin[:alpha]] with a finite r > 0 (0 is off), kmin >= 1 and "
++            "0 < alpha <= 1"
++        )
++    return (r, min(kmin, kmax), alpha) if r > 0 else None
++
++
++def adapt_params(vllm_config) -> tuple[int, float, int, float] | None:
++    """The most drafts of a step, r, kmin and alpha when this server's draft count follows acceptance; None when
++    it stays as configured: HQ_SPEC_ADAPT unset or 0, no drafter, a drafter with one draft token or with no
++    drafts to verify, a diffusion model."""
++    spec_config = vllm_config.speculative_config
++    if spec_config is None or getattr(vllm_config.model_config, "is_diffusion", False):
++        return None
++    kmax = vllm_config.num_speculative_tokens
++    params = _parse(os.environ.get("HQ_SPEC_ADAPT", ""), kmax)
++    if params is None or kmax <= 1 or getattr(spec_config, "prefill_context_kv_only", False):
++        return None
++    if spec_config.uses_dynamic_speculative_decoding():
++        raise ValueError(
++            "HQ_SPEC_ADAPT and num_speculative_tokens_per_batch_size both set the draft count of a step: give "
++            "one of them"
++        )
++    if vllm_config.parallel_config.data_parallel_size > 1:
++        raise ValueError(
++            "HQ_SPEC_ADAPT does not work with data parallelism: its ranks have to draft the same count"
++        )
++    return (kmax, *params)
++
++
++def adapt_range(vllm_config) -> range | None:
++    """The draft counts a step can have under HQ_SPEC_ADAPT, or None when the count stays as configured. Every
++    one of them needs its CUDA graphs: the target's verify step of 1 + k rows and an autoregressive drafter's k
++    passes."""
++    params = adapt_params(vllm_config)
++    return None if params is None else range(params[2], params[0] + 1)
++
++
++def controller(vllm_config) -> "SpecAdaptK | None":
++    """The scheduler's controller, or None when the count stays as configured."""
++    params = adapt_params(vllm_config)
++    return None if params is None else SpecAdaptK(*params)
++
++
++class _Request:
++    __slots__ = ("q", "n", "all_accepted", "step")
++
++    def __init__(self, kmax: int) -> None:
++        self.q = [1.0] + [PRIOR] * kmax  # q[j]: draft j accepted, given that draft j - 1 was
++        self.n = [0] * (kmax + 1)        # how often draft j was seen
++        self.all_accepted = 0            # the last steps that kept every draft
++        self.step = 0                    # the last step that was scheduled with it
++
++
++class SpecAdaptK:
++    def __init__(self, kmax: int, r: float, kmin: int = 1, alpha: float = 0.1) -> None:
++        self.kmax, self.r, self.kmin, self.alpha = kmax, r, min(kmin, kmax), alpha
++        self.requests: dict[str, _Request] = {}
++        self.step = 0
++
++    def _best(self, states: list[_Request], kmin: int, kmax: int) -> int:
++        """The count with the most tokens per unit of time for these requests."""
++        best, best_value = kmin, 0.0
++        survive = [1.0] * len(states)
++        tokens = float(len(states))
++        for k in range(1, kmax + 1):
++            for i, s in enumerate(states):
++                survive[i] *= s.q[k]
++                tokens += survive[i]
++            value = tokens / (1.0 + self.r * k)
++            if k >= kmin and value > best_value:
++                best, best_value = k, value
++        return best
++
++    def observe(self, request_id: str, drafted: int, accepted: int) -> None:
++        """One request's verified step: `accepted` of its `drafted` tokens were kept."""
++        s = self.requests.get(request_id)
++        if s is None or drafted <= 0:
++            return
++        drafted = min(drafted, self.kmax)
++        accepted = min(accepted, drafted)
++        # drafts 1..accepted were accepted; draft accepted + 1, if there was one, was rejected; the ones
++        # behind it say nothing about themselves
++        for j in range(1, min(accepted + 1, drafted) + 1):
++            # the mean of what was seen, with the prior counting as PRIOR_N observations, until the newest
++            # observation would weigh less than alpha: a position seen a few times moves fast
++            weight = max(self.alpha, 1.0 / (s.n[j] + PRIOR_N + 1))
++            s.q[j] += weight * ((1.0 if j <= accepted else 0.0) - s.q[j])
++            s.n[j] += 1
++        s.all_accepted = s.all_accepted + 1 if accepted == drafted else 0
++
++    def choose(self, limit: int, request_ids) -> int:
++        """The number of tokens to draft in the step being scheduled for these requests, at most `limit`."""
++        self.step += 1
++        states = []
++        for r in request_ids:
++            s = self.requests.get(r)
++            if s is None:
++                s = self.requests[r] = _Request(self.kmax)
++            s.step = self.step
++            states.append(s)
++        if self.step % FORGET_STEPS == 0:  # requests that ended: their ids do not come back
++            keep = self.step - FORGET_STEPS
++            self.requests = {r: s for r, s in self.requests.items() if s.step > keep}
++        kmax = min(self.kmax, limit)
++        if kmax <= 1 or not states:
++            return kmax
++        best = self._best(states, min(self.kmin, kmax), kmax)
++        # the drafts behind `best` are not seen: look at one more, two more, ... while every draft is kept
++        run = min(s.all_accepted for s in states)
++        return min(kmax, best + run - 2) if run >= 3 else best
+diff --git a/v1/core/sched/scheduler.py b/v1/core/sched/scheduler.py
+index 3c3dd916d..3f69ae1b7 100644
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -374,6 +374,23 @@
+                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                 vllm_num_speculative_tokens=self.num_spec_tokens,
+             )
++        # HyperQwen (spec-adapt-k): the draft count of a step follows the acceptance of the last steps. It rides on
++        # the per-step count of dynamic speculative decoding, with a schedule that allows every batch size the
++        # configured count (hq_spec_adapt refuses HQ_SPEC_ADAPT next to a schedule of the user's).
++        from vllm.v1.core.sched.hq_spec_adapt import controller as hq_spec_adapt
++
++        self._hq_spec_adapt = hq_spec_adapt(vllm_config)
++        if self._hq_spec_adapt is not None:
++            self.dynamic_sd_lookup = [0] + [self._hq_spec_adapt.kmax] * (
++                self.scheduler_config.max_num_seqs
++            )
++            logger.info(
++                "HQ_SPEC_ADAPT: %d to %d draft tokens per step by acceptance (r %g, alpha %g)",
++                self._hq_spec_adapt.kmin,
++                self._hq_spec_adapt.kmax,
++                self._hq_spec_adapt.r,
++                self._hq_spec_adapt.alpha,
++            )
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+@@ -1787,6 +1804,11 @@
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
++            if self._hq_spec_adapt is not None:
++                # HyperQwen (spec-adapt-k)
++                num_spec_tokens_to_schedule = self._hq_spec_adapt.choose(
++                    num_spec_tokens_to_schedule, num_scheduled_tokens
++                )
+ 
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+@@ -2530,6 +2552,9 @@
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
++                if self._hq_spec_adapt is not None and not output_is_stale:
++                    # HyperQwen (spec-adapt-k): the drafts this step verified and how many of them it kept
++                    self._hq_spec_adapt.observe(req_id, num_verified, num_accepted)
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+                 # tokens). A stale rejection count predates the preemption
+diff --git a/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py b/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+index 933346143..a4743c75a 100644
+--- a/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
++++ b/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+@@ -6,6 +6,7 @@
+ import torch
+ 
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.v1.core.sched.hq_spec_adapt import adapt_range
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.worker.gpu.block_table import BlockTables
+@@ -61,10 +62,16 @@
+         if specialize_spec_tokens:
+             speculative_config = self.vllm_config.speculative_config
+             assert speculative_config is not None
+-            dense_schedule = build_dynamic_sd_schedule_lookup(
+-                speculative_config.num_speculative_tokens_per_batch_size,
+-                vllm_max_batch_size=self.max_num_reqs,
+-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
++            # HyperQwen (spec-adapt-k): every count of the range, whatever the batch size
++            hq_counts = adapt_range(self.vllm_config)
++            dense_schedule = (
++                list(hq_counts)
++                if hq_counts is not None
++                else build_dynamic_sd_schedule_lookup(
++                    speculative_config.num_speculative_tokens_per_batch_size,
++                    vllm_max_batch_size=self.max_num_reqs,
++                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
++                )
+             )
+             self._capture_descs = {
+                 mode: [
+diff --git a/v1/worker/gpu/spec_decode/autoregressive/speculator.py b/v1/worker/gpu/spec_decode/autoregressive/speculator.py
+index f1e9fd013..5636be92a 100644
+--- a/v1/worker/gpu/spec_decode/autoregressive/speculator.py
++++ b/v1/worker/gpu/spec_decode/autoregressive/speculator.py
+@@ -7,6 +7,7 @@
+ 
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.v1.core.sched.hq_spec_adapt import adapt_range
+ from vllm.logger import init_logger
+ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+@@ -159,8 +160,12 @@
+             self.attn_groups,
+             self.kv_cache_config,
+             progress_bar_desc="Capturing decode CUDA graphs",
++            # HyperQwen (spec-adapt-k): also when the draft count follows acceptance
+             specialize_spec_tokens=self.supports_decode_metadata_update
+-            and self.speculative_config.uses_dynamic_speculative_decoding(),
++            and (
++                self.speculative_config.uses_dynamic_speculative_decoding()
++                or adapt_range(self.vllm_config) is not None
++            ),
+         )
+         self.on_multi_step_decode_end(self.max_num_reqs)
+ 

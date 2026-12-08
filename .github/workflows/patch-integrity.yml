@@ -21,6 +21,8 @@ jobs:
         run: python bench/test_model_verification.py
       - name: Check the Qwen4 launcher profile
         run: bash bench/test_qwen4_profile.sh
+      - name: Check Qwen4 W4 calibration against a token-limited collector fixture
+        run: python bench/test_qwen4_w4_calibrate.py
       - name: Check request metrics with and without speculative decoding
         run: python bench/test_request_metrics.py
       - name: Check Turing auto-TP uses CUDA-visible devices

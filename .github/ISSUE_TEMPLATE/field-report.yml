@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        The protocol is in the README under
-        [Field tests](https://github.com/syv-ai/HyperQwen#field-tests-wanted).
+        The protocol is in
+        [docs/field-tests.md](https://github.com/syv-ai/HyperQwen/blob/main/docs/field-tests.md).
         Short version: start the server, run the harness **twice**, keep the
         second run, then check quality. Anything less than the full protocol is
         still worth posting — fill in what you have and say what you skipped.
@@ -84,7 +84,7 @@ body:
         Replace `mycard` with any label for this run, such as `rtx3090-250w`;
         it names the result file, not a model. Use your Compose service name
         if it is not `single`. Download the GSM8K data first using the
-        [README commands](https://github.com/syv-ai/HyperQwen#field-tests-wanted).
+        [field-test commands](https://github.com/syv-ai/HyperQwen/blob/main/docs/field-tests.md).
         A fast server that emits garbage is worth nothing, and a quantization
         or kernel bug on new hardware shows up here first. Every shipped config
         reads 95.0-96.5% on this harness.

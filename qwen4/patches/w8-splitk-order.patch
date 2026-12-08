@@ -1,0 +1,262 @@
+Greedy decoding was not repeatable: the same request at temperature 0, sent alone to an idle server, came back
+with different text from run to run. One of qa_eval.py's questions was answered 350 in 34 of 40 runs and 310 in 6
+(the 64/65 that showed up now and then), 200-token continuations of two prompts came out different in each of 8
+runs, and the first token's top-5 logprobs took 20 to 40 distinct values in 40 runs, tail tokens moving by about
+1 nat.
+
+Two causes; this is the one in our code (the other is moe-align-order). hq_w8a16 at 17..64 rows took, for the
+weights _MID left to it, the generic kernel with split-K over fp32 atomics. The partial sums of an output element
+are then added in the order the CTAs reach the atomic, and when two orders round differently in fp32 the bf16
+result differs by one unit in the last place. It happens where all the splits of a tile run at the same time: the
+narrow weights (the shared expert's 1024x2048 gate_up, the QSA's 2048x4096 o_proj: 8-16 tiles x 4-8 splits on
+82 SMs). Standalone, of 200 identical calls up to 200 differed from the first at 17..64 rows for 1024x2048,
+2048x4096, 2048x2048 and 4096x1024, none for the wide weights, whose splits run one after the other. One flipped
+bit in one layer is enough to change the output: MoE routing (top-8 of 256) and the sparse attention's key
+selection pick a different expert or key a few layers later.
+
+Found with a per-module checksum trace of identical one-token requests in eager mode: for a 24-token prompt the
+only modules whose output changed for an identical input were these two linears.
+
+Split-K above 16 rows is now two launches without atomics: _hq_w8_part_kernel stores the fp32 partials in a
+[split, M, N] workspace and _hq_w8_reduce_kernel adds them in split order. That is one launch less than before
+(zero-fill, GEMM with atomics, cast) and it also replaces the semaphore tile kernel that gemm-mid-m used above
+64 rows, which it beats. _hq_w8_kernel is the no-split kernel only. Up to 16 rows nothing changes (the in-launch
+semaphore reduce was already in split order).
+
+_MID is re-swept for 17..256 rows with the card at its power cap: each config replays its CUDA graph (8 layers'
+weights, L2-cold) for 0.35 s and the last 0.2 s are timed. The sweeps so far timed a few milliseconds per
+config on a cold card, and that ranks them differently: hot, the wide weights want 2 pipeline stages, not 3, and
+128-wide tiles. us per call, before -> after, old and new file timed alternately:
+
+  rows                               24            32            48            64            96            128
+  1024x2048  expert gate_up     8.6 ->  7.8   8.5 ->  8.1  10.6 -> 10.6  11.1 -> 11.1  16.3 -> 14.8   18.2 -> 15.9
+  2048x4096  QSA o_proj        20.4 -> 19.5  20.5 -> 20.3  28.7 -> 27.1  30.0 -> 28.5  45.0 -> 40.6   46.2 -> 45.8
+  2048x512   expert down        5.4 ->  5.7   5.7 ->  5.6   6.2 ->  6.2   6.4 ->  6.4   8.0 ->  8.1    9.0 ->  8.9
+  9856x2048  QSA qkv           38.7 -> 36.0  40.8 -> 36.8  46.6 -> 47.3  48.7 -> 49.4  93.9 -> 78.3   96.8 -> 84.4
+  10240x2048 PLE kv            39.1 -> 36.9  40.2 -> 37.4  64.8 -> 48.6  69.7 -> 50.5  97.9 -> 81.9   99.6 -> 88.9
+  12288x2048 GDN qkvz (int8)   52.7 -> 48.7  53.6 -> 49.0  75.8 -> 67.4  87.4 -> 69.8 128.2 -> 112.9 134.2 -> 118.1
+
+Per decode step at 96 rows with the int4 GDN projections (40 gate_up, 10 o_proj, 10 qkv, 1 kv) that is about
+0.28 ms of 30.5 ms.
+
+Checked: 200 identical calls bit-identical for 10 shapes x 22 row counts (1..300), relative error against an fp32
+reference below 3e-3 as before.
+
+End to end, with moe-align-order: on a default boot (CUDA graphs, async scheduling, the side streams) 40 of 40
+identical requests return the same top-5 logprobs for 24-, 45- and 56-token prompts, also with other requests in
+between; the QA question above is answered 350 in 40 of 40 runs; 500-token continuations of two prompts are
+identical in 8 of 8 runs; over 12 runs the logprob spread is 0 at the prefill and at every decode position (24-,
+56- and 528-token prompts). QA 65/65 three times in a row, NLL on the default docs 1.8465 (1.8487 before, within
+the old run-to-run noise). 96 closed-loop streams 2740 tok/s with a pure-decode step of 32.5 ms (32.8 ms an hour
+earlier in the same session with the semaphore reduce), 48 streams 2244 tok/s.
+
+Kind: fix
+What: int8 GEMM split-K without atomics: fp32 partials, then a fixed-order reduce kernel. The atomics made greedy decoding differ from run to run at 17-64 rows; the 17-256 row configs are re-swept on a hot card
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed with w8a16-triton
+
+--- exported from ea941e9c2 (w8-splitk-order); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
+index 6b9f67e0e..8fa199623 100644
+--- a/model_executor/layers/quantization/hq_w8a16_op.py
++++ b/model_executor/layers/quantization/hq_w8a16_op.py
+@@ -1,7 +1,12 @@
+ """SM86 W8A16 GEMM (int8 weight [N, K], bf16 group scale [N, K // G]) as torch.ops.vllm.hq_w8a16.
+ 
+ fp16 tensor-core MMA with fp16 accumulation inside each K-group (activations pre-scaled by 1/128 so
+-partial sums stay in range), fp32 accumulation across groups. Split-K via fp32 atomics.
++partial sums stay in range), fp32 accumulation across groups.
++
++Split-K never adds through atomics: the order of the additions, and now and then one bf16 rounding, would change
++from call to call. Up to 16 rows the splits of an N tile store fp32 partials and the last CTA of the tile (a
++semaphore counts them) adds them in split order, in the same launch. Above 16 rows the partials go to a
++[split, M, N] workspace and a second kernel adds them in split order.
+ """
+ import os
+ 
+@@ -12,20 +17,17 @@
+ 
+ 
+ @triton.jit
+-def _hq_w8_kernel(x_ptr, w_ptr, s_ptr, y_ptr, ws_ptr, M, N, K, stride_x, stride_y,
+-                  G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+-                  SPLIT_K: tl.constexpr, K_PER: tl.constexpr):
++def _hq_w8_kernel(x_ptr, w_ptr, s_ptr, y_ptr, M, N, K, stride_x, stride_y,
++                  G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, K_PER: tl.constexpr):
++    """No split: grid (N tiles, 1, M tiles), K_PER = K."""
+     pid_n = tl.program_id(0)
+-    pid_k = tl.program_id(1)
+     pid_m = tl.program_id(2)
+     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     offs_g = tl.arange(0, G)
+     NG = K // G
+     acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+-    k0 = pid_k * K_PER
+-    for kk in range(0, K_PER, G):
+-        k = k0 + kk
++    for k in range(0, K_PER, G):
+         x = tl.load(x_ptr + offs_m[:, None] * stride_x + (k + offs_g)[None, :],
+                     mask=offs_m[:, None] < M, other=0.0)
+         xh = (x.to(tl.float32) * (1.0 / 128.0)).to(tl.float16)
+@@ -34,10 +36,7 @@
+         part = tl.dot(xh, tl.trans(w.to(tl.float16)), out_dtype=tl.float16).to(tl.float32)
+         acc += part * (s * 128.0)[None, :]
+     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+-    if SPLIT_K == 1:
+-        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
+-    else:
+-        tl.atomic_add(ws_ptr + offs_m[:, None] * N + offs_n[None, :], acc, mask=mask, sem="relaxed")
++    tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
+ 
+ 
+ @triton.jit
+@@ -75,10 +74,9 @@
+ 
+ 
+ @triton.jit
+-def _hq_w8_sema_m_kernel(x_ptr, w_ptr, s_ptr, y_ptr, ws_ptr, cnt_ptr, M, N, K, stride_x, stride_y,
+-                         G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+-                         SPLIT_K: tl.constexpr, K_PER: tl.constexpr):
+-    """Split-K over (M, N) tiles: fp32 partials to ws[tile, split, BLOCK_M, BLOCK_N]; the last CTA of a tile reduces."""
++def _hq_w8_part_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, M, N, K, stride_x,
++                       G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, K_PER: tl.constexpr):
++    """Split-K, first launch: grid (N tiles, splits, M tiles), fp32 partials to ws[split, M, N]."""
+     pid_n = tl.program_id(0)
+     pid_k = tl.program_id(1)
+     pid_m = tl.program_id(2)
+@@ -98,28 +96,21 @@
+         part = tl.dot(xh, tl.trans(w.to(tl.float16)), out_dtype=tl.float16).to(tl.float32)
+         acc += part * (s * 128.0)[None, :]
+     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+-    tile = pid_m * tl.num_programs(0) + pid_n
+-    wsb = ws_ptr + tile.to(tl.int64) * (SPLIT_K * BLOCK_M * BLOCK_N)
+-    lm = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+-    tl.store(wsb + pid_k * BLOCK_M * BLOCK_N + lm, acc)
+-    old = tl.atomic_add(cnt_ptr + tile, 1, sem="acq_rel", scope="gpu")
+-    if old == SPLIT_K - 1:
+-        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+-        for sk in tl.static_range(SPLIT_K):
+-            acc += tl.load(wsb + sk * BLOCK_M * BLOCK_N + lm, cache_modifier=".cg")
+-        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
+-        tl.atomic_xchg(cnt_ptr + tile, 0, sem="relaxed", scope="gpu")
++    tl.store(ws_ptr + (pid_k * M + offs_m[:, None]) * N + offs_n[None, :], acc, mask=mask)
+ 
+ 
+ @triton.jit
+-def _hq_cast_kernel(ws_ptr, y_ptr, N, stride_y, BLOCK: tl.constexpr):
++def _hq_w8_reduce_kernel(ws_ptr, y_ptr, M, N, stride_y, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr):
++    """Split-K, second launch: y[m] = the partials of row m added in split order."""
+     m = tl.program_id(0)
+     offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+-    v = tl.load(ws_ptr + m * N + offs, mask=offs < N)
+-    tl.store(y_ptr + m * stride_y + offs, v.to(y_ptr.dtype.element_ty), mask=offs < N)
++    acc = tl.zeros([BLOCK], dtype=tl.float32)
++    for sk in tl.static_range(SPLIT_K):
++        acc += tl.load(ws_ptr + (sk * M + m) * N + offs, mask=offs < N, other=0.0)
++    tl.store(y_ptr + m * stride_y + offs, acc.to(y_ptr.dtype.element_ty), mask=offs < N)
+ 
+ 
+-# tuned on RTX 3090 at M=48..64: (BLOCK_N, SPLIT_K, num_warps, num_stages)
++# 17..64 rows of a shape that _MID does not list (or HQ_W8_MID=0): (BLOCK_N, SPLIT_K, num_warps, num_stages)
+ _TUNED = {
+     (12288, 2048): (128, 8, 4, 2),
+     (8192, 2048): (128, 1, 4, 3),
+@@ -143,28 +134,20 @@
+ _SEMA = os.environ.get("HQ_W8_SEMA", "1") == "1"
+ _COUNTERS: dict = {}
+ 
+-# tuned on RTX 3090 for 17..256 rows: ((max M, (BLOCK_M, BLOCK_N, SPLIT_K, num_warps, num_stages) or None), ...), None
+-# keeping the generic path. Above 64 rows that path (BLOCK_M 64, BLOCK_N 128, no split) leaves the small-N weights
+-# with 16-32 CTAs: the shared expert's 1024x2048 gate_up takes 39 us at 96 rows, 16 us here.
++# tuned on RTX 3090 for 17..256 rows: ((max M, (BLOCK_M, BLOCK_N, SPLIT_K, num_warps, num_stages)), ...); past the
++# last entry the generic path (BLOCK_M 64, BLOCK_N 128, no split) is as good. Measured with the card at its power
++# cap (the graph replayed for 0.35 s per config), as it is in serving: a cold card ranks the configs differently.
+ _MID = {
+-    (1024, 2048): ((64, None), (96, (32, 64, 4, 4, 2)), (160, (32, 64, 2, 4, 2)), (256, (64, 128, 2, 4, 3))),
+-    (2048, 512): ((64, (32, 64, 1, 4, 3)), (160, (32, 64, 1, 4, 2))),
+-    (2048, 4096): ((64, None), (96, (32, 64, 2, 4, 2)), (128, (64, 128, 2, 4, 3)), (160, (32, 128, 2, 4, 2))),
+-    (9856, 2048): ((32, (32, 64, 1, 4, 3)), (64, (64, 128, 1, 4, 2))),
++    (1024, 2048): ((32, (32, 64, 4, 4, 3)), (64, (64, 128, 8, 4, 3)), (96, (32, 64, 4, 4, 2)),
++                   (128, (64, 128, 4, 4, 2)), (192, (32, 128, 4, 4, 2)), (256, (64, 128, 2, 4, 2))),
++    (2048, 512): ((64, (32, 64, 1, 4, 3)), (96, (32, 64, 1, 4, 2)), (160, (32, 128, 1, 4, 2))),
++    (2048, 4096): ((32, (32, 128, 4, 4, 3)), (64, (64, 128, 4, 4, 2)), (96, (32, 128, 4, 4, 2)),
++                   (128, (64, 128, 4, 4, 2)), (160, (32, 128, 2, 4, 2)), (192, (64, 128, 4, 4, 2))),
++    (9856, 2048): ((32, (32, 128, 1, 4, 2)), (256, (64, 128, 1, 4, 2))),
++    (10240, 2048): ((32, (32, 128, 1, 4, 2)), (256, (64, 128, 1, 4, 2))),
++    (12288, 2048): ((32, (32, 128, 1, 4, 2)), (256, (64, 128, 1, 4, 2))),
+ }
+ _MID_ON = os.environ.get("HQ_W8_MID", "1") == "1"
+-_MID_COUNTERS: dict = {}
+-_MID_TILES = 4096
+-
+-
+-def _mid_counter(wq: torch.Tensor) -> torch.Tensor:
+-    # allocated once per weight, never resized: captured CUDA graphs keep its address
+-    key = (wq.data_ptr(), wq.device.index)
+-    c = _MID_COUNTERS.get(key)
+-    if c is None:
+-        c = torch.zeros(_MID_TILES, dtype=torch.int32, device=wq.device)
+-        _MID_COUNTERS[key] = c
+-    return c
+ 
+ 
+ def _mid_cfg(M: int, N: int, K: int):
+@@ -281,40 +264,31 @@
+         y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+         nt = triton.cdiv(N, bn)
+         if split == 1:
+-            _hq_w8_kernel[(nt, 1, 1)](x, wq, scale, y, y, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=16,
+-                                      BLOCK_N=bn, SPLIT_K=1, K_PER=K, num_warps=nw, num_stages=ns)
++            _hq_w8_kernel[(nt, 1, 1)](x, wq, scale, y, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=16,
++                                      BLOCK_N=bn, K_PER=K, num_warps=nw, num_stages=ns)
+             return y
+         ws = torch.empty(split * 16 * N, dtype=torch.float32, device=x.device)
+         _hq_w8_sema_kernel[(nt, split)](x, wq, scale, y, ws, _counter(wq, nt), M, N, K, x.stride(0), y.stride(0),
+                                         G=G, BLOCK_M=16, BLOCK_N=bn, SPLIT_K=split, K_PER=K // split,
+                                         num_warps=nw, num_stages=ns)
+         return y
++    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+     mc = _mid_cfg(M, N, K) if _MID_ON and M > 16 else None
+     if mc is not None:
+         bm, bn, split, nw, ns = mc
+-        y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+-        mt, nt = triton.cdiv(M, bm), triton.cdiv(N, bn)
+-        if split == 1:
+-            _hq_w8_kernel[(nt, 1, mt)](x, wq, scale, y, y, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=bm,
+-                                      BLOCK_N=bn, SPLIT_K=1, K_PER=K, num_warps=nw, num_stages=ns)
+-            return y
+-        assert mt * nt <= _MID_TILES
+-        ws = torch.empty(mt * nt * split * bm * bn, dtype=torch.float32, device=x.device)
+-        _hq_w8_sema_m_kernel[(nt, split, mt)](x, wq, scale, y, ws, _mid_counter(wq), M, N, K, x.stride(0),
+-                                              y.stride(0), G=G, BLOCK_M=bm, BLOCK_N=bn, SPLIT_K=split,
+-                                              K_PER=K // split, num_warps=nw, num_stages=ns)
++    else:
++        bn, split, nw, ns = _cfg(M, N, K, G)
++        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
++    grid = (triton.cdiv(N, bn), split, triton.cdiv(M, bm))
++    if split == 1:
++        _hq_w8_kernel[grid](x, wq, scale, y, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=bm, BLOCK_N=bn,
++                            K_PER=K, num_warps=nw, num_stages=ns)
+         return y
+-    bn, split, nw, ns = _cfg(M, N, K, G)
+-    BLOCK_M = 16 if M <= 16 else (32 if M <= 32 else 64)
+-    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+-    ws = y
+-    if split > 1:
+-        ws = torch.zeros(M, N, dtype=torch.float32, device=x.device)
+-    grid = (triton.cdiv(N, bn), split, triton.cdiv(M, BLOCK_M))
+-    _hq_w8_kernel[grid](x, wq, scale, y, ws, M, N, K, x.stride(0), y.stride(0), G=G, BLOCK_M=BLOCK_M,
+-                        BLOCK_N=bn, SPLIT_K=split, K_PER=K // split, num_warps=nw, num_stages=ns)
+-    if split > 1:
+-        _hq_cast_kernel[(M, triton.cdiv(N, 1024))](ws, y, N, y.stride(0), BLOCK=1024, num_warps=4)
++    ws = torch.empty(split * M * N, dtype=torch.float32, device=x.device)
++    _hq_w8_part_kernel[grid](x, wq, scale, ws, M, N, K, x.stride(0), G=G, BLOCK_M=bm, BLOCK_N=bn,
++                             K_PER=K // split, num_warps=nw, num_stages=ns)
++    _hq_w8_reduce_kernel[(M, triton.cdiv(N, 1024))](ws, y, M, N, y.stride(0), SPLIT_K=split, BLOCK=1024,
++                                                    num_warps=4)
+     return y
+ 
+ 

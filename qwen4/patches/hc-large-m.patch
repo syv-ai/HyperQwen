@@ -1,0 +1,46 @@
+The fused HC down projection above 16 tokens used split-K 4 with 64-wide N tiles once M > 64: 40 CTAs at M = 65..128,
+70-105 us per call on a 3090 instead of 21. 64-row tiles with split-K 16 are faster at every M up to 2048 (2x at
+prefill sizes); the up/gate/mix kernel keeps 16-wide D tiles above M = 64.
+
+At 80 concurrent streams the HC down projection alone took 8 ms of a 38 ms step, and throughput stopped growing past
+64 streams. Per call on a 3090 (int8 weights, L2-cold): M=80 70 -> 22 us, M=128 81 -> 21, M=256 106 -> 36,
+M=1024 266 -> 143.
+
+Kind: fix
+What: HC down/up launch configs above 64 tokens
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from cbdc624d6 (hc-large-m); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+index 5498d08a6..dc0386605 100644
+--- a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
++++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
+@@ -161,12 +161,10 @@
+             wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
+             HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
+         return act, inj
+-    if M <= 64:
+-        BLOCK_M = max(16, triton.next_power_of_2(M))
+-        split, bn, bk = 16, 32, 64
+-    else:
+-        BLOCK_M = 64
+-        split, bn, bk = 4, 64, 64
++    # 64-row tiles with split-K 16 at every M: the old M > 64 config (split 4, 64-wide N tiles) launched 40 CTAs
++    # at M = 65..128 and took 70-105 us per call on a 3090 instead of 21 (hc-large-m)
++    BLOCK_M = min(64, max(16, triton.next_power_of_2(M)))
++    split, bn, bk = 16, 32, 64
+     m_tiles = triton.cdiv(M, BLOCK_M)
+     M_PAD = m_tiles * BLOCK_M
+     ws = torch.empty(split * M_PAD * N, dtype=torch.float32, device=xn.device)
+@@ -184,7 +182,7 @@
+ def up_gate_mix(act, wu, su, xn, HC):
+     M, R = act.shape
+     H = wu.shape[0] // HC
+-    bd = 16 if 16 < M <= 64 else 32
++    bd = 16  # 32 above M = 64 was 5-20% slower (hc-large-m)
+     nw = 4
+     if M <= 16:
+         bd, nw = UP_SMALL

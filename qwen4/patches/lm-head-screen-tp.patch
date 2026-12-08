@@ -1,0 +1,22 @@
+Only build the target screen for an unsharded vocabulary. Its early return skips the TP logits gather, hiding tokens outside the first shard (including the Qwen4 stop tokens). A sharded head must go through the ordinary logits processor.
+
+Kind: own
+What: bypass the target LM-head screen for a vocabulary-sharded head
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the screen returns correctly gathered global logits
+
+--- exported from 617123a66 (lm-head-screen-tp); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 52637064b..645142f4e 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3414,6 +3414,7 @@
+             self.spec.weight == kInt8Static
+             and self.akey is None
+             and type(layer).__name__ == "ParallelLMHead"
++            and layer.tp_size == 1  # The screen returns logits in local vocabulary order.
+             and __import__("os").environ.get("HQ_LM_SCREEN", "0") == "1"
+             and torch.cuda.get_device_capability() == (8, 6)
+         ):
