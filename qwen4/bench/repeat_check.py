@@ -3,7 +3,8 @@ same top-5 logprobs at every position. Exit 1 if the runs of any prompt differ.
 
     python3 qwen4/bench/repeat_check.py [runs (12)] [max_tokens (48)]
 
-Each prompt runs N times with logprobs (full LM head) and N times without (the greedy LM-head screen). The prompts
+Each prompt runs N times with logprobs (full LM head) and N times without (the greedy LM-head screen), and the two
+have to give the same answer: a screen that is off can repeat itself perfectly (PR #499, tensor parallelism). The prompts
 are 20 to 1300 tokens long: the MoE token sort changes kernel at 33 tokens, the int8 GEMMs at 17 and 65 rows, and a
 prompt above 1024 tokens is prefilled in two chunks. On a server with a context of 4096 tokens or more (MML=4096)
 a prompt of 2863 tokens is added: past 2048 tokens of context the sparse attention selects 512 of the key
@@ -16,7 +17,7 @@ SAVE=file writes each prompt's result, COMPARE=file checks against an earlier ru
 host-side knob (HQ_KV_ALLOC_FAST, HQ_MD_REUSE, WARMUP) must agree to the last digit. A different kernel config,
 card or checkpoint legitimately does not.
 """
-import json, os, sys, urllib.request
+import json, os, re, sys, urllib.request
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 T = int(sys.argv[2]) if len(sys.argv) > 2 else 48
 OTHER = int(os.environ.get("OTHER", "0"))
@@ -55,6 +56,7 @@ def ask(prompt, max_tokens, logprobs):
                  for e in c["logprobs"]["content"]), r["usage"]
 bad = 0
 for name, prompt in P.items():
+    first = {}
     for logprobs in (True, False):
         runs = []
         for i in range(N):
@@ -71,6 +73,7 @@ for name, prompt in P.items():
             other = next(r for r in runs if r != runs[0])
             pos = next((p for p, (x, y) in enumerate(zip(runs[0], other)) if x != y), min(len(runs[0]), len(other)))
             line += f"; first difference at position {pos}, {len({tuple(t for t, _ in r) for r in runs})} distinct texts"
+        first[logprobs] = runs[0]
         key = f"{name}/{'logprobs' if logprobs else 'text'}"
         saved[key] = json.loads(json.dumps(runs[0]))
         if base is not None:
@@ -82,8 +85,16 @@ for name, prompt in P.items():
                 bad += 1
                 line += "  DIFFERS from the saved run"
         print(line, flush=True)
+    # the tokens of the logprobs run, without the end token, against the text of the other run (not compared when
+    # a character is split over tokens: its pieces do not print as text)
+    full = re.sub(r"(<\|[^|>]*\|>)+$", "", "".join(t for t, _ in first[True]))
+    if "\ufffd" not in full and full.strip() != first[False][0].strip():
+        bad += 1
+        print(f"DIFF {name:9s} the text-only answer is not the answer of the logprobs run: {first[False][0][:60]!r} "
+              f"against {full[:60]!r} (text only goes through the LM-head screen where there is one: HQ_LM_SCREEN=0 "
+              "tells whether it is the screen)", flush=True)
 if SAVE:
     json.dump(saved, open(SAVE, "w"))
 print(("PASS: every run of every prompt is identical" + (" and matches the saved run" if base is not None else ""))
-      if not bad else f"FAIL: {bad} difference(s) in {2 * len(P)} checks")
+      if not bad else f"FAIL: {bad} difference(s) in {3 * len(P)} checks")
 sys.exit(1 if bad else 0)

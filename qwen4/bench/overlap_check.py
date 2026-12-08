@@ -54,7 +54,16 @@ files = args or [os.path.join(ROOT, "README.md")] + sorted(glob.glob(os.path.joi
 if N + MAXTOK + 100 > MML:
     sys.exit(f"{N} prompt tokens and {MAXTOK} answer tokens do not fit the server's context of {MML}")
 
-ids = post("/tokenize", {"model": "qwen4", "prompt": "\n\n".join(open(p, errors="ignore").read() for p in files)})["tokens"]
+# /tokenize refuses a request of more than 131,072 tokens (HTTP 400), and the default files together are past
+# that: the text goes in pieces of PIECE characters, and only as many files as the prompts need.
+PIECE = 100_000
+ids = []
+for p in files:
+    text = open(p, errors="ignore").read() + "\n\n"
+    for k in range(0, len(text), PIECE):
+        ids += post("/tokenize", {"model": "qwen4", "prompt": text[k:k + PIECE], "add_special_tokens": False})["tokens"]
+    if len(ids) >= N * S:
+        break
 if len(ids) < N * S:
     sys.exit(f"{len(files)} files hold {len(ids)} tokens, {S} prompts of {N} need {N * S}: pass more files")
 prompts = []
