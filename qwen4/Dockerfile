@@ -27,8 +27,9 @@ COPY qwen4/install.sh qwen4/install.sh
 RUN UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 VENV=/app/venv APPLY=0 bash qwen4/install.sh
 
 # The series, then what a build without a GPU can check: every file of the patched package compiles, vLLM imports,
-# the track's two CPU tests pass, the launcher refuses a bad knob before it starts anything, and nvcc is the one
-# serve.sh expects (it knows --compress-mode, which FlashInfer's build passes).
+# the track's two CPU tests pass, the launcher refuses a bad knob before it starts anything, nvcc is the one
+# serve.sh expects (it knows --compress-mode, which FlashInfer's build passes), and the entrypoint fetches what it
+# should when it should (against a stub Hub).
 COPY qwen4/ qwen4/
 RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))'); \
     bash qwen4/apply.sh "$PKG"; \
@@ -38,7 +39,7 @@ RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.d
     venv/bin/python qwen4/bench/test_lm_head_screen_tp.py; \
     nvcc --help | grep -q -e --compress-mode; \
     if PATH=/app/venv/bin:$PATH MODE=mtp K=abc MODEL=/none bash qwen4/serve.sh 2>/dev/null; then exit 1; fi; \
-    bash -n qwen4/docker-entrypoint.sh
+    bash qwen4/bench/test_docker_entrypoint.sh
 
 # HOME is a volume: FlashInfer's compiled modules (~/.cache/flashinfer), Triton's kernels (~/.triton) and vLLM's
 # torch.compile cache (~/.cache/vllm). /models holds what the entrypoint fetches on the first start.
