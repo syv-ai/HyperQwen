@@ -35,3 +35,4 @@ moe-share.patch
 gdn-replay-conv-window.patch
 qsa-topk-order.patch
 moe-managed.patch
+lm-head-screen-tp.patch
