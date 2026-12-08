@@ -7,6 +7,7 @@ models/
 profiles/
 qwen.log
 venv/
+venv-qwen4/
 drafter/data/
 drafter/runs/
 .env

@@ -1,0 +1,379 @@
+For a batch of at most 16 tokens whose requests all sample from a top_k <= 64 (or greedily), the int8 LM head is
+replaced by a 4-bit screen and an exact rescore. The head is kept a second time as two nibble planes
+(q = 16 * (h - 8) + l). The screen reads only the h plane, half the head's bytes. Its error, from the dropped low
+nibble, has a known standard deviation per row and token. Rows whose upper bound (screen + 6 sd) reaches the K-th
+largest lower bound are rescored exactly from both planes; every other logit is -inf. So each token's top K logits
+are the int8 head's, and greedy decoding and top-k sampling are unchanged.
+
+On 1500 real hidden states, the largest screen error was 5.5 sd, about 170 rows per token survived at K=20, and no
+true top-20 token was dropped. GPU time of the sampling step on a 3090: 0.671 to 0.429 ms at one token, and 0.711 to
+0.524 ms at three (MTP K=2 verify). The planes cost 486 MB.
+
+The sampler marks each request with the K it needs (`request_k`): 0, so the full head, for logprobs, penalties,
+logit bias, allowed or bad words, grammar or a thinking budget; top_k plus the stop tokens while min_tokens masks
+them. The model runner sets the batch's K only around the sampling LM head, so prompt logprobs and the MTP draft
+head are untouched.
+
+Kind: feature
+What: 4-bit screen + exact rescore LM head for top-K sampling at <= 16 tokens on SM86 (`HQ_LM_SCREEN`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 785591edc (lm-head-screen); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_lm_screen.py b/model_executor/layers/quantization/hq_lm_screen.py
+new file mode 100644
+index 000000000..1edc8f9db
+--- /dev/null
++++ b/model_executor/layers/quantization/hq_lm_screen.py
+@@ -0,0 +1,239 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen: top-K LM head for small decode batches (SM86, int8 INT8_PB_WO head).
++
++The int8 head (q [V, K], scale s [V, K/128], logit = sum_g s_g * sum_{k in g} q_k x_k) is kept a second time as two
++4-bit planes, q = 16 * (h - 8) + l with h, l in 0..15 (0.5 GB, the size of the head).
++
++1. screen: reads only the h plane, half the bytes of the head.
++   screen_v = sum_g s_g * sum_k (16 * (h_k - 8) + 7.5) x_k. The dropped low nibble is l - 7.5, uniform in
++   [-7.5, 7.5] (variance 21.25), so the error has standard deviation sd_v = sqrt(21.25 * sum_g s_g^2 |x_g|^2).
++   L_v = screen_v - 6 sd_v, U_v = screen_v + 6 sd_v. On 1500 real hidden states x 248k rows the largest error
++   was 5.5 sd.
++2. threshold: T = the K-th largest per-block maximum of L, a lower bound on the K-th largest logit.
++3. compact: rows with U_v >= T for some token are candidates (K=20: ~170 per token on average); the rest are -inf.
++4. rescore: exact int8 logits for the candidates, from both planes.
++
++Each token's top K logits are exact, so greedy decoding and top_k <= K sampling (any temperature, top_p, min_p)
++are unchanged. The sampler gates it per request (`request_k`): no logprobs, penalties, logit bias, allowed or bad
++words, grammar or thinking budget. `KSEL` is set by the model runner around the sampling LM head only.
++
++Plane layout: uint8 [G, V, 64] (group-major), byte b of a group holds k = 2b (low nibble) and 2b + 1 (high). Read as
++int32 words [G, V, 16], nibble j of word i is k = 8i + j (the FMA kernel, M = 1).
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++GS = 128
++MAXM = 16
++MAXK = 64
++C_SD = 6.0
++KSEL = 0  # set by the model runner while it computes the sampling logits; 0 = full LM head
++
++
++def request_k(sp) -> int:
++    """Top-K this request needs exactly, or 0 if it needs the full logits."""
++    if (
++        sp.logprobs is not None
++        or sp.logit_bias
++        or sp.allowed_token_ids
++        or sp.bad_words_token_ids
++        or sp.structured_outputs is not None
++        or getattr(sp, "thinking_token_budget", None) is not None
++        or sp.repetition_penalty != 1.0
++        or sp.frequency_penalty != 0.0
++        or sp.presence_penalty != 0.0
++    ):
++        return 0
++    if sp.temperature == 0.0:
++        k = 1
++    elif 0 < sp.top_k:
++        k = sp.top_k
++    else:
++        return 0
++    if sp.min_tokens > 0:
++        # stop tokens are masked until min_tokens; they may have held top-K places
++        k += len(sp.all_stop_token_ids or ())
++    return k if k <= MAXK else 0
++
++
++@triton.jit
++def _screen_dot_kernel(x_ptr, h_ptr, s_ptr, u_ptr, bmax_ptr, M, V, NB, stride_x, C,
++                       K: tl.constexpr, BV: tl.constexpr, BM: tl.constexpr, STAGES: tl.constexpr):
++    pid = tl.program_id(0)
++    rows = pid * BV + tl.arange(0, BV)
++    rmask = rows < V
++    offs_m = tl.arange(0, BM)
++    mmask = offs_m < M
++    G: tl.constexpr = K // 128
++    scr = tl.zeros([BV, BM], tl.float32)
++    var = tl.zeros([BV, BM], tl.float32)
++    for g in tl.range(0, G, num_stages=STAGES):
++        b = tl.load(h_ptr + (g * V + rows[:, None]).to(tl.int64) * 64 + tl.arange(0, 64)[None, :],
++                    mask=rmask[:, None], other=0)
++        w = tl.interleave(b & 15, b >> 4).to(tl.bfloat16)
++        xk = g * 128 + tl.arange(0, 128)
++        xg = tl.load(x_ptr + offs_m[None, :] * stride_x + xk[:, None], mask=mmask[None, :], other=0.0)
++        acc = tl.dot(w, xg)
++        xf = xg.to(tl.float32)
++        s = tl.load(s_ptr + g * V + rows, mask=rmask, other=0.0).to(tl.float32)
++        scr += s[:, None] * (16.0 * acc - 120.5 * tl.sum(xf, 0)[None, :])
++        var += (s * s)[:, None] * tl.sum(xf * xf, 0)[None, :]
++    bnd = C * tl.sqrt(21.25 * var) + 1e-3
++    tl.store(u_ptr + offs_m[None, :] * V + rows[:, None], scr + bnd, mask=rmask[:, None] & mmask[None, :])
++    lo = tl.where(rmask[:, None], scr - bnd, float("-inf"))
++    tl.store(bmax_ptr + offs_m * NB + pid, tl.max(lo, 0), mask=mmask)
++
++
++@triton.jit
++def _nib_f(w, J: tl.constexpr):
++    # nibble J of each int32 word as the float 1 + n / 16 (exponent trick, no int-to-float conversion)
++    if J * 4 <= 19:
++        b = (w << (19 - 4 * J)) & (15 << 19)
++    else:
++        b = (w >> (4 * J - 19)) & (15 << 19)
++    return (b | 0x3F800000).to(tl.float32, bitcast=True)
++
++
++@triton.jit
++def _screen_fma1_kernel(x_ptr, h_ptr, s_ptr, u_ptr, bmax_ptr, V, NB, C,
++                        K: tl.constexpr, BV: tl.constexpr, STAGES: tl.constexpr):
++    """One token. sum_k (16 (h_k - 8) + 7.5) x_k = 256 sum_k f_k x_k - 376.5 sum_k x_k, f = 1 + h / 16."""
++    pid = tl.program_id(0)
++    rows = pid * BV + tl.arange(0, BV)
++    rmask = rows < V
++    G: tl.constexpr = K // 128
++    ii = tl.arange(0, 16)
++    acc = tl.zeros([BV, 16], tl.float32)
++    off = tl.zeros([BV], tl.float32)
++    var = tl.zeros([BV], tl.float32)
++    for g in tl.range(0, G, num_stages=STAGES):
++        w = tl.load(h_ptr + (g * V + rows[:, None]).to(tl.int64) * 16 + ii[None, :], mask=rmask[:, None], other=0)
++        s = tl.load(s_ptr + g * V + rows, mask=rmask, other=0.0).to(tl.float32)
++        part = tl.zeros([BV, 16], tl.float32)
++        sx = 0.0
++        sx2 = 0.0
++        for j in tl.static_range(8):
++            xj = tl.load(x_ptr + g * 128 + ii * 8 + j).to(tl.float32)
++            part += _nib_f(w, j) * xj[None, :]
++            sx += tl.sum(xj, 0)
++            sx2 += tl.sum(xj * xj, 0)
++        acc += s[:, None] * part
++        off += s * sx
++        var += s * s * sx2
++    scr = 256.0 * tl.sum(acc, 1) - 376.5 * off
++    bnd = C * tl.sqrt(21.25 * var) + 1e-3
++    tl.store(u_ptr + rows, scr + bnd, mask=rmask)
++    tl.store(bmax_ptr + pid, tl.max(tl.where(rmask, scr - bnd, float("-inf")), 0))
++
++
++@triton.jit
++def _threshold_kernel(bmax_ptr, t_ptr, cnt_ptr, NB, KSEL, NBP: tl.constexpr):
++    m = tl.program_id(0)
++    offs = tl.arange(0, NBP)
++    v = tl.load(bmax_ptr + m * NB + offs, mask=offs < NB, other=float("-inf"))
++    srt = tl.sort(v, descending=True)
++    tl.store(t_ptr + m, tl.max(tl.where(offs == KSEL - 1, srt, float("-inf")), 0))
++    if m == 0:
++        tl.store(cnt_ptr, 0)
++
++
++@triton.jit
++def _compact_kernel(u_ptr, t_ptr, out_ptr, cand_ptr, cnt_ptr, M, V, stride_out, BV: tl.constexpr,
++                    BM: tl.constexpr):
++    pid = tl.program_id(0)
++    rows = pid * BV + tl.arange(0, BV)
++    rmask = rows < V
++    hit = tl.zeros([BV], tl.int32)
++    ninf = tl.full([BV], float("-inf"), tl.float32).to(out_ptr.dtype.element_ty)
++    for m in tl.static_range(BM):
++        if m < M:
++            u = tl.load(u_ptr + m * V + rows, mask=rmask, other=float("-inf"))
++            hit = hit | (u >= tl.load(t_ptr + m)).to(tl.int32)
++            tl.store(out_ptr + m * stride_out + rows, ninf, mask=rmask)
++    hit = tl.where(rmask, hit, 0)
++    nh = tl.sum(hit, 0)
++    if nh > 0:
++        base = tl.atomic_add(cnt_ptr, nh)
++        tl.store(cand_ptr + base + tl.cumsum(hit, 0) - 1, rows, mask=hit > 0)
++
++
++@triton.jit
++def _rescore_kernel(x_ptr, h_ptr, l_ptr, s_ptr, cand_ptr, cnt_ptr, out_ptr, M, V, stride_x, stride_out, NPROG,
++                    K: tl.constexpr, BR: tl.constexpr, BM: tl.constexpr):
++    pid = tl.program_id(0)
++    n = tl.load(cnt_ptr)
++    G: tl.constexpr = K // 128
++    offs_m = tl.arange(0, BM)
++    mmask = offs_m < M
++    for t in range(pid, tl.cdiv(n, BR), NPROG):
++        ri = t * BR + tl.arange(0, BR)
++        rm = ri < n
++        ids = tl.load(cand_ptr + ri, mask=rm, other=0)
++        acc = tl.zeros([BR, BM], tl.float32)
++        for g in range(G):
++            off = (g * V + ids[:, None]).to(tl.int64) * 64 + tl.arange(0, 64)[None, :]
++            hb = tl.load(h_ptr + off, mask=rm[:, None], other=0)
++            lb = tl.load(l_ptr + off, mask=rm[:, None], other=0)
++            hq = tl.interleave(hb & 15, hb >> 4).to(tl.int32)
++            lq = tl.interleave(lb & 15, lb >> 4).to(tl.int32)
++            q = (16 * (hq - 8) + lq).to(tl.bfloat16)  # exact
++            xk = g * 128 + tl.arange(0, 128)
++            xg = tl.load(x_ptr + offs_m[None, :] * stride_x + xk[:, None], mask=mmask[None, :], other=0.0)
++            s = tl.load(s_ptr + g * V + ids, mask=rm, other=0.0).to(tl.float32)
++            acc += s[:, None] * tl.dot(q, xg)
++        tl.store(out_ptr + offs_m[None, :] * stride_out + ids[:, None], acc.to(out_ptr.dtype.element_ty),
++                 mask=rm[:, None] & mmask[None, :])
++
++
++class LMScreen:
++    BV1, NW1, ST1 = 128, 4, 3      # M = 1 (FMA)
++    BVD, NWD, STD = 256, 8, 3      # M >= 2 (tensor cores)
++
++    def __init__(self, q: torch.Tensor, s: torch.Tensor):
++        """q [V, K] int8, s [V, K / 128]."""
++        V, K = q.shape
++        assert K % GS == 0 and s.shape == (V, K // GS)
++        G = K // GS
++        self.V, self.K = V, K
++        self.h = torch.empty(G, V, 64, dtype=torch.uint8, device=q.device)
++        self.l = torch.empty_like(self.h)
++        for i in range(0, V, 8192):
++            qi = q[i:i + 8192].to(torch.int16)
++            h = (torch.div(qi, 16, rounding_mode="floor") + 8).to(torch.uint8)
++            lo = torch.remainder(qi, 16).to(torch.uint8)
++            self.h[:, i:i + 8192] = (h[:, 0::2] | (h[:, 1::2] << 4)).view(-1, G, 64).transpose(0, 1)
++            self.l[:, i:i + 8192] = (lo[:, 0::2] | (lo[:, 1::2] << 4)).view(-1, G, 64).transpose(0, 1)
++        self.h32 = self.h.view(torch.int32)
++        self.s = s.to(torch.bfloat16).t().contiguous()
++        dev = q.device
++        self.nb1 = triton.cdiv(V, self.BV1)
++        self.nbd = triton.cdiv(V, self.BVD)
++        self.u = torch.empty(MAXM, V, dtype=torch.float32, device=dev)
++        self.bmax = torch.empty(MAXM * max(self.nb1, self.nbd), dtype=torch.float32, device=dev)
++        self.t = torch.empty(MAXM, dtype=torch.float32, device=dev)
++        self.cnt = torch.zeros(1, dtype=torch.int32, device=dev)
++        self.cand = torch.empty(V, dtype=torch.int32, device=dev)
++        self.nprog = 2 * torch.cuda.get_device_properties(dev).multi_processor_count
++
++    def __call__(self, x: torch.Tensor, ksel: int, out_dtype=torch.bfloat16) -> torch.Tensor:
++        M = x.shape[0]
++        assert 1 <= M <= MAXM and 1 <= ksel <= MAXK and x.shape[1] == self.K
++        x = x.contiguous()
++        out = torch.empty(M, self.V, dtype=out_dtype, device=x.device)
++        if M == 1:
++            nb = self.nb1
++            _screen_fma1_kernel[(nb,)](x, self.h32, self.s, self.u, self.bmax, self.V, nb, C_SD, K=self.K,
++                                       BV=self.BV1, STAGES=self.ST1, num_warps=self.NW1)
++        else:
++            nb = self.nbd
++            _screen_dot_kernel[(nb,)](x, self.h, self.s, self.u, self.bmax, M, self.V, nb, x.stride(0), C_SD,
++                                      K=self.K, BV=self.BVD, BM=16, STAGES=self.STD, num_warps=self.NWD)
++        _threshold_kernel[(M,)](self.bmax, self.t, self.cnt, nb, ksel, NBP=triton.next_power_of_2(nb),
++                                num_warps=8)
++        _compact_kernel[(triton.cdiv(self.V, 1024),)](self.u, self.t, out, self.cand, self.cnt, M, self.V,
++                                                      out.stride(0), BV=1024, BM=MAXM, num_warps=4)
++        _rescore_kernel[(self.nprog,)](x, self.h, self.l, self.s, self.cand, self.cnt, out, M, self.V, x.stride(0),
++                                       out.stride(0), self.nprog, K=self.K, BR=16, BM=16, num_warps=4)
++        return out
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 1be5f3c04..cbb166c6d 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3386,6 +3386,22 @@
+             layer._hq_ws = layer.weight_scale.data.contiguous()
+             layer._hq_w8 = True
+             return
++        if (
++            self.spec.weight == kInt8Static
++            and self.akey is None
++            and type(layer).__name__ == "ParallelLMHead"
++            and __import__("os").environ.get("HQ_LM_SCREEN", "0") == "1"
++            and torch.cuda.get_device_capability() == (8, 6)
++        ):
++            # HyperQwen: 4-bit screen + exact rescore head for top-K sampling (hq_lm_screen)
++            from .hq_lm_screen import LMScreen
++
++            self.wkey.process(layer, WEIGHT)
++            n = layer.weight.shape[0]
++            qb = layer.weight.data.view(torch.uint8).view(n, -1)  # uint8b128
++            q = (qb.to(torch.int16) - 128).to(torch.int8)
++            layer._hq_screen = LMScreen(q, layer.weight_scale.data)
++            del q
+         self.fmt.pre_process(layer)
+         self.wkey.process(layer, WEIGHT)
+         if self.akey:
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index 67f7afabc..f9ec6c0e4 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -1075,6 +1075,12 @@
+         )
+ 
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
++        scr = getattr(self.lm_head, "_hq_screen", None)
++        if scr is not None:
++            from vllm.model_executor.layers.quantization import hq_lm_screen
++
++            if hq_lm_screen.KSEL and hidden_states.shape[0] <= hq_lm_screen.MAXM:
++                return scr(hidden_states, hq_lm_screen.KSEL)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+diff --git a/v1/worker/gpu/model_runner.py b/v1/worker/gpu/model_runner.py
+index 0f344b006..c1b9050e8 100644
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -1762,7 +1762,23 @@
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
++            ksel = 0
++            if (
++                self.sampler is not None
++                and self.masked_token_ids is None
++                and grammar_output is None
++            ):
++                ksel = self.sampler.hq_screen_ksel(input_batch.idx_mapping_np)
++            if ksel:
++                from vllm.model_executor.layers.quantization import hq_lm_screen
++
++                hq_lm_screen.KSEL = ksel
++                try:
++                    logits = self.model_state.compute_sample_logits(sample_hidden_states)
++                finally:
++                    hq_lm_screen.KSEL = 0
++            else:
++                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+ 
+         if self.masked_token_ids is not None:
+             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+diff --git a/v1/worker/gpu/sample/sampler.py b/v1/worker/gpu/sample/sampler.py
+index 0b2dc661c..f451ff655 100644
+--- a/v1/worker/gpu/sample/sampler.py
++++ b/v1/worker/gpu/sample/sampler.py
+@@ -93,6 +93,14 @@
+             TraceReplayState(req_states) if enable_trace_replay else None
+         )
+         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
++        # HyperQwen: top-K each request needs exactly (0: full logits), for the screened LM head
++        self.hq_screen_k = np.zeros(max_num_reqs, dtype=np.int32)
++        self.hq_screen_ok = (
++            _hq_os.environ.get("HQ_LM_SCREEN", "0") == "1"
++            and not custom_logits_processors
++            and not enable_trace_replay
++            and not return_sampling_mask
++        )
+         # Whether processing may leave -inf in a request's logits (filters,
+         # forcing, logits processors) rather than only scale them.
+         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+@@ -118,6 +126,17 @@
+         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
+         if self.trace_replay_state is not None:
+             self.trace_replay_state.add_request(req_idx, sampling_params)
++        if self.hq_screen_ok:
++            from vllm.model_executor.layers.quantization.hq_lm_screen import request_k
++
++            self.hq_screen_k[req_idx] = request_k(sampling_params)
++
++    def hq_screen_ksel(self, idx_mapping_np: np.ndarray) -> int:
++        """Largest top-K of the batch if every request can sample from a top-K head, else 0."""
++        if not self.hq_screen_ok or idx_mapping_np.size == 0:
++            return 0
++        ks = self.hq_screen_k[idx_mapping_np]
++        return int(ks.max()) if int(ks.min()) > 0 else 0
+ 
+     def apply_staged_writes(self) -> None:
+         self.sampling_states.apply_staged_writes()

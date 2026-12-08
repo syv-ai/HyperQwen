@@ -1,0 +1,35 @@
+HQ_PROMPT_LOGPROBS_CHUNK sets how many prompt positions get full-vocab logits at a time (default 1024, as before).
+At a 248k vocab a 1024-row chunk is a 0.5 GB bf16 tensor, the largest transient allocation on a full 24 GB card.
+
+With lm-head-screen's 0.5 GB on the card, `serve.sh` at `--kv-cache-memory 2200000000` OOMed in that tensor on
+the first prompt_logprobs request and took the engine down. serve.sh sets 128 (64 MB).
+
+Kind: fix
+What: configurable prompt-logprobs logits chunk (`HQ_PROMPT_LOGPROBS_CHUNK`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from b54cab904 (prompt-logprobs-chunk); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/worker/gpu/sample/prompt_logprob.py b/v1/worker/gpu/sample/prompt_logprob.py
+index 2a208f47a..62536a586 100644
+--- a/v1/worker/gpu/sample/prompt_logprob.py
++++ b/v1/worker/gpu/sample/prompt_logprob.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ 
+@@ -17,7 +18,8 @@
+     compute_topk_scores,
+ )
+ 
+-CHUNK_SIZE = 1024
++# HyperQwen: HQ_PROMPT_LOGPROBS_CHUNK rows of logits at a time (prompt-logprobs-chunk); 1024 x a 248k vocab is 0.5 GB
++CHUNK_SIZE = int(os.environ.get("HQ_PROMPT_LOGPROBS_CHUNK", "1024"))
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

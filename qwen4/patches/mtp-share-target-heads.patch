@@ -1,0 +1,71 @@
+The MTP module shares the target's input embedding and LM head instead of loading its own copies. The
+checkpoint's MTP head and embedding tensors are skipped at load time. That saves 2 x 1.0 GB of bf16
+weights, which a 24 GB card cannot hold beside the target.
+
+Kind: fix
+What: MTP shares the target's embedding and LM head (no draft copies)
+Upstream: none yet
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstream shares them
+
+--- exported from c02566821 (mtp-share-target-heads); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
+index 11cb5fb83..97586ef47 100644
+--- a/models/qwen4_exp/nvidia/mtp.py
++++ b/models/qwen4_exp/nvidia/mtp.py
+@@ -107,17 +107,18 @@
+     if name.startswith("model.mtp."):
+         name = name.removeprefix("model.")
+     if name.startswith("mtp.shared_head.head."):
+-        return name.replace("mtp.shared_head.head.", "lm_head.", 1)
++        return None
+     if name.startswith("model.shared_head.head."):
+         return name.replace("model.shared_head.head.", "lm_head.", 1)
+     if name.startswith("shared_head.head."):
+         return name.replace("shared_head.head.", "lm_head.", 1)
+     if name.startswith("model.lm_head."):
+-        return name.removeprefix("model.")
++        return None
+     if name.startswith("mtp."):
+         return name.replace("mtp.", "model.", 1)
+     if name.startswith("model.embed_tokens.") or name.startswith("lm_head."):
+-        return name
++        # HyperQwen: shared with the target after load, never loaded twice.
++        return None
+     return None
+ 
+ 
+@@ -200,7 +201,8 @@
+         self.hidden_size = config.hidden_size
+         self.hc_count = config.hc_count
+ 
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        # HyperQwen: no draft copy; load_eagle_model shares the target's embedding.
++        self.embed_tokens = None
+         draft_vllm_config = _make_draft_vllm_config(
+             vllm_config,
+             self.mtp_start_layer_idx,
+@@ -434,6 +436,8 @@
+ 
+ 
+ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
++    # HyperQwen: share the target's input embedding instead of keeping a copy.
++    has_own_embed_tokens = False
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -461,11 +465,8 @@
+         if config.tie_word_embeddings:
+             self.lm_head = self.model.embed_tokens
+         else:
+-            self.lm_head = ParallelLMHead(
+-                config.vocab_size,
+-                config.hidden_size,
+-                prefix=maybe_prefix(prefix, "lm_head"),
+-            )
++            # HyperQwen: no draft copy; share_target_lm_head installs the target's.
++            self.lm_head = None
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+         self.make_empty_intermediate_tensors = (

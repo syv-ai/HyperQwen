@@ -1,0 +1,113 @@
+GemmaRMSNorm without a residual runs as one Triton kernel instead of the forward_native op chain. The gated GDN
+output norm calls layer_norm_fwd directly on the [T, HV*V] view, which skips the reshape copies. Both apply on SM86
+only; `HQ_NORMS=0` restores the stock path.
+
+Kind: feature
+What: one-kernel Gemma RMSNorm and a copy-free gated GDN norm on SM86 (`HQ_NORMS`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 1024bcb39 (gemma-norms); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/hq_norms.py b/model_executor/layers/hq_norms.py
+new file mode 100644
+index 000000000..80324f9a8
+--- /dev/null
++++ b/model_executor/layers/hq_norms.py
+@@ -0,0 +1,36 @@
++
++import torch
++
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++
++@triton.jit
++def _gemma_rmsnorm_kernel(x_ptr, w_ptr, y_ptr, D, stride_x, stride_y, eps, BLOCK: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, BLOCK)
++    mask = offs < D
++    x = tl.load(x_ptr + row * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
++    var = tl.sum(x * x, 0) / D
++    w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + 1.0
++    y = x * tl.rsqrt(var + eps) * w
++    tl.store(y_ptr + row * stride_y + offs, y.to(y_ptr.dtype.element_ty), mask=mask)
++
++
++def _impl(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
++    D = x.shape[-1]
++    x2 = x.reshape(-1, D)
++    if x2.stride(-1) != 1:
++        x2 = x2.contiguous()
++    y = torch.empty(x2.shape, dtype=x.dtype, device=x.device)
++    if x2.shape[0]:
++        _gemma_rmsnorm_kernel[(x2.shape[0],)](x2, w, y, D, x2.stride(0), y.stride(0), eps,
++                                               BLOCK=triton.next_power_of_2(D), num_warps=1 if D <= 256 else 4)
++    return y.view(x.shape)
++
++
++def _fake(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
++    return torch.empty_like(x)
++
++
++direct_register_custom_op("hq_gemma_rmsnorm", _impl, mutates_args=[], fake_impl=_fake)
+diff --git a/model_executor/layers/layernorm.py b/model_executor/layers/layernorm.py
+index 48aab9f9e..07349d5ca 100644
+--- a/model_executor/layers/layernorm.py
++++ b/model_executor/layers/layernorm.py
+@@ -175,6 +175,8 @@
+         x: torch.Tensor,
+         residual: torch.Tensor | None = None,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        if _HQ_NORMS and residual is None and x.dtype in (torch.bfloat16, torch.float16):
++            return torch.ops.vllm.hq_gemma_rmsnorm(x, self.weight, self.variance_epsilon)
+         return self.forward_native(x, residual)
+ 
+     def forward_xpu(
+@@ -426,6 +428,12 @@
+         return self.forward_cuda(x, z)
+ 
+ 
++import os as _hq_os2
++_HQ_NORMS = _hq_os2.environ.get("HQ_NORMS", "1") == "1" and torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 6)
++if _HQ_NORMS:
++    from vllm.model_executor.layers import hq_norms as _hq_norms  # noqa: F401
++
++
+ def _fla_rms_norm_gated(
+     x: torch.Tensor,
+     z: torch.Tensor | None,
+@@ -439,6 +447,32 @@
+         rmsnorm_fn,
+     )
+ 
++    if (
++        _HQ_NORMS
++        and z is not None
++        and x.dim() == 3
++        and z.shape == x.shape
++        and x.is_contiguous()
++        and z.stride(2) == 1
++        and z.stride(1) == x.shape[2]
++        and (group_size is None or group_size == x.shape[2])
++        and weight.dim() == 1
++        and weight.shape[0] == x.shape[2]
++    ):
++        from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layer_norm_fwd
++        T, HV, V = x.shape
++        y, _, _ = layer_norm_fwd(
++            x.view(T, HV * V),
++            weight.expand(HV, V),
++            None,
++            eps,
++            z=z.as_strided((T, HV * V), (z.stride(0), 1)),
++            group_size=V,
++            norm_before_gate=norm_before_gate,
++            is_rms_norm=True,
++            activation=activation,
++        )
++        return y.view(T, HV, V)
+     return rmsnorm_fn(
+         x,
+         weight,

@@ -6,10 +6,11 @@
 # whoever exported it.
 #
 #   bash scripts/export-patch.sh <vllm checkout> <commit> [patches/<name>.patch]
+#   ([qwen4] topic commits export into qwen4/patches/, see qwen4/README.md)
 set -eu
 FORK="$1"; COMMIT="$2"; OUT="${3:-}"
 G=(git -C "$FORK")
-SUBJ=$("${G[@]}" log -1 --format='%s' "$COMMIT"); TOPIC=$(echo "$SUBJ" | sed -nE 's/^\[qwen38\] ([A-Za-z0-9._-]+).*/\1/p')
+SUBJ=$("${G[@]}" log -1 --format='%s' "$COMMIT"); TOPIC=$(echo "$SUBJ" | sed -nE 's/^\[(qwen38|qwen4)\] ([A-Za-z0-9._-]+).*/\2/p')
 [ -n "$TOPIC" ] || { echo "not a topic commit: $SUBJ"; exit 1; }
 [ -n "$OUT" ] || OUT="patches/$TOPIC.patch"
 if [ -f "$OUT" ] && grep -q '^--- exported from ' "$OUT"; then

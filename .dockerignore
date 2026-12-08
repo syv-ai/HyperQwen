@@ -1,9 +1,11 @@
 # build context = the repo, minus everything that is local state
 .git
 venv
+venv-qwen4
 hfvenv
 models
 .env
+qwen4/.env
 api_key.txt
 *.log
 __pycache__

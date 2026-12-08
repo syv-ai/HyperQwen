@@ -1,0 +1,387 @@
+HQ_GDN_STATE_INT8=1: the GDN recurrent state lives in the mamba cache as int8 with one fp32 scale per (row, 64 columns)
+in an extra state tensor, instead of bf16 (17 KB per head instead of 32 KB). Decode (decode-only and the decodes of
+mixed batches) runs an int8 packed recurrent kernel that requantizes every token; prefill gathers dequantized initial
+states and scatters quantized final states. CUDA, non-speculative, no prefix caching.
+
+Each sequence carries 30 GDN states of 32 x 128 x 128; in bf16 that is 31 MB, most of a sequence's cache, and
+the decode kernel reads and writes all of it every token (4.9 ms of a 27 ms step at 64 streams). int8 halves both:
+the decode kernel goes from 165 to 91 us per layer at 64 sequences.
+
+Quality, with 1-token steps so every token goes through the decode kernel: NLL 1.5634 (bf16 state) vs 1.5564 (int8)
+on a 15k-token subset of the mixed eval set, and 1.5651 vs 1.5608 on all 61k tokens with the int8 rounding simulated
+in the bf16 kernel. Run-to-run noise is about 0.003. Arithmetic QA 65/65.
+
+Kind: feature
+What: int8 GDN recurrent state with per-(row, 64) scales (`HQ_GDN_STATE_INT8`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from ad7a67fae (gdn-state-int8); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/gdn/hq_gdn_state8.py b/model_executor/layers/mamba/gdn/hq_gdn_state8.py
+new file mode 100644
+index 000000000..45b270f48
+--- /dev/null
++++ b/model_executor/layers/mamba/gdn/hq_gdn_state8.py
+@@ -0,0 +1,208 @@
++"""int8 GDN recurrent state (gdn-state-int8).
++
++HQ_GDN_STATE_INT8=1 keeps each [V, K] head state in the mamba cache as int8 with one fp32 scale per (row, 64
++columns), instead of bf16: 17 KB per head instead of 32 KB. That halves the state's memory, which bounds the number of
++concurrent sequences, and its read+write traffic, which at 64 decoding sequences is ~18% of the step. The scales sit in
++an extra state tensor [HV, V, K / 64] after the conv and ssm states.
++
++- decode8: the packed recurrent decode (same math as fla's fused_recurrent_gated_delta_rule_packed_decode_kernel)
++  that loads and stores the int8 state; the state is requantized with fresh scales every token.
++- gather8 / scatter8: the prefill path's dequantizing gather and quantizing scatter around the chunk kernel.
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++
++GQ = 64
++
++
++@triton.jit
++def _dec8_kernel(mixed_qkv, a, b, A_log, dt_bias, o, hq, hs, idx_ptr, scale,
++                 stride_qkv_tok, stride_a_tok, stride_b_tok, stride_q_blk, stride_s_blk,
++                 H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BV: tl.constexpr,
++                 GQ: tl.constexpr, BETA_SCALE: tl.constexpr, SOFTPLUS_THRESHOLD: tl.constexpr):
++    i_v, i_nh = tl.program_id(0), tl.program_id(1)
++    i_n, i_hv = i_nh // HV, i_nh % HV
++    i_h = i_hv // (HV // H)
++    NG: tl.constexpr = K // GQ
++    o_k = tl.arange(0, K)
++    o_v = i_v * BV + tl.arange(0, BV)
++    o_g = tl.arange(0, NG)
++    state_idx = tl.load(idx_ptr + i_n).to(tl.int64)
++    p_o = o + (i_n * HV + i_hv) * V + o_v
++    if state_idx <= 0:
++        tl.store(p_o, tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty))
++        return
++    p_q = hq + state_idx * stride_q_blk + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
++    p_s = hs + state_idx * stride_s_blk + i_hv * V * NG + o_v[:, None] * NG + o_g[None, :]
++    q8 = tl.load(p_q).to(tl.float32)
++    s8 = tl.load(p_s)
++    b_h = tl.reshape(tl.reshape(q8, (BV, NG, GQ)) * s8[:, :, None], (BV, K))
++
++    p_mixed = mixed_qkv + i_n * stride_qkv_tok
++    b_q = tl.load(p_mixed + i_h * K + o_k).to(tl.float32)
++    b_k = tl.load(p_mixed + H * K + i_h * K + o_k).to(tl.float32)
++    b_v = tl.load(p_mixed + 2 * H * K + i_hv * V + o_v).to(tl.float32)
++    b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
++    b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
++    b_q = b_q * scale
++
++    a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
++    b_val = tl.load(b + i_n * stride_b_tok + i_hv).to(tl.float32)
++    x = a_val + tl.load(dt_bias + i_hv).to(tl.float32)
++    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
++    g_val = -tl.exp(tl.load(A_log + i_hv).to(tl.float32)) * softplus_x
++    beta_val = tl.sigmoid(b_val)
++    if BETA_SCALE != 1.0:
++        beta_val *= BETA_SCALE
++
++    b_h *= tl.exp(g_val)
++    b_v -= tl.sum(b_h * b_k[None, :], 1)
++    b_v *= beta_val
++    b_h += b_v[:, None] * b_k[None, :]
++    b_o = tl.sum(b_h * b_q[None, :], 1)
++    tl.store(p_o, b_o.to(p_o.dtype.element_ty))
++
++    h3 = tl.reshape(b_h, (BV, NG, GQ))
++    sn = tl.max(tl.abs(h3), 2) / 127.0
++    inv = tl.where(sn > 0, 1.0 / sn, 0.0)
++    qn = tl.floor(h3 * inv[:, :, None] + 0.5)
++    tl.store(p_q, tl.reshape(qn, (BV, K)).to(tl.int8))
++    tl.store(p_s, sn)
++
++
++def decode8(mixed_qkv, a, b, A_log, dt_bias, scale, hq, hs, out, state_indices, beta_scale=1.0, bv=32, nw=4):
++    """One decode token per sequence. mixed_qkv [T, 2*H*K + HV*V] (post conv), a/b [T, HV], out [T, 1, HV, V]."""
++    T = mixed_qkv.shape[0]
++    HV, V, K = hq.shape[1:]
++    H = (mixed_qkv.shape[1] - HV * V) // (2 * K)
++    assert mixed_qkv.stride(-1) == 1 and a.stride(-1) == 1 and b.stride(-1) == 1 and out.is_contiguous()
++    assert hq[0].is_contiguous() and hs[0].is_contiguous() and V % bv == 0 and K % GQ == 0
++    _dec8_kernel[(V // bv, T * HV)](
++        mixed_qkv, a, b, A_log, dt_bias, out, hq, hs, state_indices, scale,
++        mixed_qkv.stride(0), a.stride(0), b.stride(0), hq.stride(0), hs.stride(0),
++        H=H, HV=HV, K=K, V=V, BV=bv, GQ=GQ, BETA_SCALE=beta_scale, SOFTPLUS_THRESHOLD=20.0, num_warps=nw)
++    return out
++
++
++@triton.jit
++def _gather8_kernel(hq, hs, idx_ptr, has_ptr, out, stride_q, stride_s, ROWS: tl.constexpr, K: tl.constexpr,
++                    GQ: tl.constexpr, BR: tl.constexpr):
++    i_r, i_n = tl.program_id(0), tl.program_id(1)
++    NG: tl.constexpr = K // GQ
++    rows = i_r * BR + tl.arange(0, BR)
++    o_k = tl.arange(0, K)
++    po = out + i_n.to(tl.int64) * ROWS * K + rows[:, None] * K + o_k[None, :]
++    st = tl.load(idx_ptr + i_n).to(tl.int64)
++    if tl.load(has_ptr + i_n) != 0:
++        q = tl.load(hq + st * stride_q + rows[:, None] * K + o_k[None, :]).to(tl.float32)
++        sc = tl.load(hs + st * stride_s + rows[:, None] * NG + tl.arange(0, NG)[None, :])
++        x = tl.reshape(tl.reshape(q, (BR, NG, GQ)) * sc[:, :, None], (BR, K))
++        tl.store(po, x.to(out.dtype.element_ty))
++    else:
++        tl.store(po, tl.zeros([BR, K], dtype=tl.float32).to(out.dtype.element_ty))
++
++
++@triton.jit
++def _scatter8_kernel(hq, hs, idx_ptr, src, stride_q, stride_s, stride_src, ROWS: tl.constexpr, K: tl.constexpr,
++                     GQ: tl.constexpr, BR: tl.constexpr):
++    i_r, i_n = tl.program_id(0), tl.program_id(1)
++    NG: tl.constexpr = K // GQ
++    rows = i_r * BR + tl.arange(0, BR)
++    o_k = tl.arange(0, K)
++    st = tl.load(idx_ptr + i_n).to(tl.int64)
++    x = tl.load(src + i_n.to(tl.int64) * stride_src + rows[:, None] * K + o_k[None, :]).to(tl.float32)
++    h3 = tl.reshape(x, (BR, NG, GQ))
++    sn = tl.max(tl.abs(h3), 2) / 127.0
++    inv = tl.where(sn > 0, 1.0 / sn, 0.0)
++    qn = tl.floor(h3 * inv[:, :, None] + 0.5)
++    tl.store(hq + st * stride_q + rows[:, None] * K + o_k[None, :], tl.reshape(qn, (BR, K)).to(tl.int8))
++    tl.store(hs + st * stride_s + rows[:, None] * NG + tl.arange(0, NG)[None, :], sn)
++
++
++def gather8(hq, hs, indices, has_initial_state, dtype=torch.bfloat16, br=32):
++    """Dequantized states [n, HV, V, K] of `indices` (bf16 by default, like the bf16 cache's gather); rows without
++    an initial state are zero."""
++    n = indices.numel()
++    HV, V, K = hq.shape[1:]
++    assert hq[0].is_contiguous() and hs[0].is_contiguous() and (HV * V) % br == 0
++    out = torch.empty(n, HV, V, K, dtype=dtype, device=hq.device)
++    if n:
++        _gather8_kernel[((HV * V) // br, n)](hq, hs, indices, has_initial_state, out, hq.stride(0), hs.stride(0),
++                                             ROWS=HV * V, K=K, GQ=GQ, BR=br, num_warps=4)
++    return out
++
++
++def scatter8(hq, hs, src, indices, br=32):
++    """Quantize states src [n, HV, V, K] into the cache rows `indices`."""
++    n = indices.numel()
++    HV, V, K = hq.shape[1:]
++    assert src.shape[1:] == hq.shape[1:] and src[0].is_contiguous() and (HV * V) % br == 0
++    if n:
++        _scatter8_kernel[((HV * V) // br, n)](hq, hs, indices, src, hq.stride(0), hs.stride(0), src.stride(0),
++                                              ROWS=HV * V, K=K, GQ=GQ, BR=br, num_warps=4)
++
++
++if __name__ == "__main__":
++    from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
++        fused_recurrent_gated_delta_rule_packed_decode)
++    torch.manual_seed(0)
++    dev = "cuda"
++    H, HV, K, V = 16, 32, 128, 128
++    NB, T = 80, 64
++    A_log = torch.randn(HV, device=dev) * 0.5
++    dt_bias = torch.randn(HV, device=dev) * 0.5
++    idx = torch.randperm(NB - 1, device=dev)[:T].int() + 1
++    ref = (torch.randn(NB, HV, V, K, device=dev) * 0.3).bfloat16()
++    hq = torch.zeros(NB, HV, V, K, dtype=torch.int8, device=dev)
++    hs = torch.zeros(NB, HV, V, K // GQ, dtype=torch.float32, device=dev)
++    x0 = ref[idx.long()].float()
++    scatter8(hq, hs, x0, idx)
++    xr = x0.view(T, HV, V, K // GQ, GQ)
++    sr = xr.abs().amax(-1) / 127.0
++    qr = torch.floor(xr / torch.where(sr > 0, sr, 1.0)[..., None] + 0.5).to(torch.int8).view(T, HV, V, K)
++    print("scatter8 vs torch: q mismatches", (hq[idx.long()] != qr).sum().item(), "scale max diff",
++          (hs[idx.long()] - sr).abs().max().item())
++    hasm = torch.rand(T, device=dev) > 0.3
++    g = gather8(hq, hs, idx, hasm, torch.float32)
++    gr = torch.where(hasm.view(T, 1, 1, 1), (qr.float().view(T, HV, V, K // GQ, GQ) * sr[..., None]).view(T, HV, V, K), 0.0)
++    print("gather8 vs torch: max diff", (g - gr).abs().max().item())
++    ref[idx.long()] = gather8(hq, hs, idx, torch.ones(T, dtype=torch.bool, device=dev), torch.bfloat16)
++    errs = []
++    for step in range(200):
++        qkv = torch.randn(T, 2 * H * K + HV * V, device=dev).bfloat16()
++        a = torch.randn(T, HV, device=dev).bfloat16()
++        b = torch.randn(T, HV, device=dev).bfloat16()
++        o1 = torch.empty(T, 1, HV, V, device=dev, dtype=torch.bfloat16)
++        o2 = torch.empty_like(o1)
++        fused_recurrent_gated_delta_rule_packed_decode(qkv, a, b, A_log, dt_bias, K ** -0.5, ref, o1, idx,
++                                                       use_qk_l2norm_in_kernel=True)
++        decode8(qkv, a, b, A_log, dt_bias, K ** -0.5, hq, hs, o2, idx)
++        errs.append(((o2.float() - o1.float()).norm() / o1.float().norm()).item())
++    st = gather8(hq, hs, idx, torch.ones(T, dtype=torch.bool, device=dev))
++    se = ((st - ref[idx.long()].float()).norm() / ref[idx.long()].float().norm()).item()
++    print(f"out rel err step0 {errs[0]:.2e} step199 {errs[-1]:.2e} max {max(errs):.2e}; state rel err {se:.2e}")
++
++    def bench(f, it=50):
++        for _ in range(3):
++            f()
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g):
++            f()
++        torch.cuda.synchronize()
++        t0, t1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++        t0.record()
++        for _ in range(it):
++            g.replay()
++        t1.record()
++        torch.cuda.synchronize()
++        return t0.elapsed_time(t1) / it * 1000
++    for TT in (1, 8, 64):
++        ii = idx[:TT]
++        q2, a2, b2 = qkv[:TT].contiguous(), a[:TT].contiguous(), b[:TT].contiguous()
++        o1, o2 = torch.empty(TT, 1, HV, V, device=dev, dtype=torch.bfloat16), torch.empty(TT, 1, HV, V, device=dev, dtype=torch.bfloat16)
++        t_ref = bench(lambda: fused_recurrent_gated_delta_rule_packed_decode(q2, a2, b2, A_log, dt_bias, K ** -0.5, ref, o1, ii, use_qk_l2norm_in_kernel=True))
++        res = [f"T={TT}: bf16 {t_ref:.1f} us"]
++        for bv, nw in ((32, 4), (16, 2), (64, 4), (32, 2), (64, 8)):
++            res.append(f"int8 bv{bv}/nw{nw} {bench(lambda: decode8(q2, a2, b2, A_log, dt_bias, K ** -0.5, hq, hs, o2, ii, bv=bv, nw=nw)):.1f}")
++        print("  ".join(res))
+diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 6d4c9d4b3..c59248e8a 100644
+--- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -822,6 +822,8 @@
+ 
+ import os as _hq_os
+ _HQ_GDN_REPLAY = _hq_os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++# HyperQwen: int8 recurrent state with per-(row, 64) fp32 scales in an extra state tensor (gdn-state-int8)
++_HQ_STATE8 = _hq_os.environ.get("HQ_GDN_STATE_INT8", "0") == "1"
+ 
+ 
+ @PluggableLayer.register("qwen_gated_delta_net_attention")
+@@ -840,7 +842,13 @@
+             self.cache_config.replayssm_buffer_len
+             if self.cache_config.use_replayssm
+             else None,
+-        ) + self._hq_ring_shapes()
++        ) + self._hq_ring_shapes() + self._hq_state8_shapes()
++
++    def _hq_state8_shapes(self) -> tuple:
++        if not _HQ_STATE8:
++            return ()
++        from .hq_gdn_state8 import GQ
++        return ((self.num_v_heads // self.tp_size, self.head_v_dim, self.head_k_dim // GQ),)
+ 
+     def _hq_replay_on(self) -> bool:
+         return _HQ_GDN_REPLAY and self.num_spec > 0 and not self.cache_config.use_replayssm
+@@ -853,12 +861,15 @@
+ 
+     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+         extra = (torch.bfloat16, torch.bfloat16, torch.float32) if self._hq_replay_on() else ()
+-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
++        dt = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+             self.model_config.dtype,
+             self.cache_config.mamba_cache_dtype,
+             self.cache_config.mamba_ssm_cache_dtype,
+             self.cache_config.use_replayssm,
+-        ) + extra
++        )
++        if _HQ_STATE8:
++            return (dt[0], torch.int8) + dt[2:] + extra + (torch.float32,)
++        return dt + extra
+ 
+     def __init__(
+         self,
+@@ -1078,6 +1089,15 @@
+             self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
+             and not _HQ_GDN_REPLAY
+         )
++        if _HQ_STATE8 and (
++            self.speculative_config is not None
++            or vllm_config.cache_config.enable_prefix_caching
++            or self.cache_config.use_replayssm
++            or not current_platform.is_cuda()
++        ):
++            raise ValueError(
++                "HQ_GDN_STATE_INT8=1 supports CUDA serving without speculative decoding or prefix caching"
++            )
+         if self.speculative_config is not None:
+             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
+         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
+@@ -2226,7 +2246,7 @@
+         assert isinstance(attn_metadata, GDNAttentionMetadata)
+ 
+         if (
+-            (self.use_replayssm or self.enable_packed_recurrent_decode)
++            (self.use_replayssm or self.enable_packed_recurrent_decode or _HQ_STATE8)
+             and attn_metadata.spec_sequence_masks is None
+             and attn_metadata.num_prefills == 0
+             and attn_metadata.num_decodes > 0
+@@ -2544,7 +2564,32 @@
+             core_attn_out_spec, last_recurrent_state = None, None
+ 
+         # 2.2: Process non-spec-decode part
+-        if split_non_spec:
++        if split_non_spec and _HQ_STATE8:
++            from .hq_gdn_state8 import decode8
++
++            out_decode = torch.empty(
++                num_decode_tokens,
++                1,
++                self.num_v_heads // self.tp_size,
++                self.head_v_dim,
++                dtype=core_attn_out.dtype,
++                device=core_attn_out.device,
++            )
++            decode8(
++                mixed_qkv_non_spec[:num_decode_tokens].contiguous(),  # type: ignore[index]
++                a[:num_decode_tokens].contiguous(),
++                b[:num_decode_tokens].contiguous(),
++                self.A_log,
++                self.dt_bias,
++                self.head_k_dim**-0.5,
++                ssm_state,
++                self_kv_cache[-1],
++                out_decode,
++                non_spec_state_indices_tensor[: attn_metadata.num_decodes],  # type: ignore[index]
++                beta_scale=self.beta_scale,
++            )
++            core_attn_out_decode = out_decode.transpose(0, 1)
++        elif split_non_spec:
+             if self.use_replayssm:
+                 out_decode = torch.empty(
+                     num_decode_tokens,
+@@ -2650,9 +2695,16 @@
+                 )
+                 last_recurrent_state = pool
+             else:
+-                initial_state = gather_initial_states(
+-                    ssm_state, prefill_state_indices, prefill_has_initial_state
+-                )
++                if _HQ_STATE8:
++                    from .hq_gdn_state8 import gather8
++
++                    initial_state = gather8(
++                        ssm_state, self_kv_cache[-1], prefill_state_indices, prefill_has_initial_state
++                    )
++                else:
++                    initial_state = gather_initial_states(
++                        ssm_state, prefill_state_indices, prefill_has_initial_state
++                    )
+                 # AITER writes the prefill rows straight into core_attn_out;
+                 # they follow the peeled decodes when there are no spec decodes.
+                 prefill_out = None
+@@ -2683,7 +2735,12 @@
+                 )
+                 prefill_in_place = prefill_out is not None
+             # Init cache
+-            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
++            if _HQ_STATE8:
++                from .hq_gdn_state8 import scatter8
++
++                scatter8(ssm_state, self_kv_cache[-1], last_recurrent_state, prefill_state_indices)
++            else:
++                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+             if self.use_replayssm and self._plans_replayssm_decode:
+                 # Cached decode appends to the ring that prefill leaves empty.
+                 self._replayssm_ring_start.index_fill_(
+@@ -3047,6 +3104,12 @@
+             validate_data=False,
+         )
+         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
++        if _HQ_STATE8:
++            from .hq_gdn_state8 import decode8
++
++            decode8(mixed_qkv_non_spec, a, b, self.A_log, self.dt_bias, self.head_k_dim**-0.5, ssm_state,
++                    self_kv_cache[-1], out_buf, state_indices, beta_scale=self.beta_scale)
++            return
+         if self.use_replayssm:
+             self._replayssm_decode(
+                 mixed_qkv_non_spec, a, b, state_indices, out_buf, attn_metadata

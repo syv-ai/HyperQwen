@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Install the Qwen4-35B-A3B SM86 stack into a fresh venv: the vLLM nightly wheel the series is cut against,
+# then qwen4/apply.sh. Needs uv and a CUDA 13 driver (tested: 3090, driver 615, torch 2.14.0+cu130).
+#
+#   VENV=/path/to/venv bash qwen4/install.sh
+#
+# APPLY=0 installs the wheels and leaves the series to a later `bash qwen4/apply.sh DIR`: qwen4/Dockerfile keeps
+# the wheels in a layer of their own that way.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+VENV=${VENV:-$PWD/venv-qwen4}
+COMMIT=3a3294feba150b371e4b5740206106c8a72099b9          # vLLM main, the commit the wheel was built from
+uv venv --python 3.12 "$VENV"
+uv pip install --python "$VENV/bin/python" "vllm==0.35.0rc1.dev241+g3a3294feb" \
+  --extra-index-url "https://wheels.vllm.ai/$COMMIT" --index-strategy unsafe-best-match
+# Qwen4ExpConfig lives in transformers 5.25; the bench and calibration tools need aiohttp and pyarrow
+uv pip install --python "$VENV/bin/python" "transformers==5.25.1" aiohttp pyarrow
+PKG=$("$VENV/bin/python" -c "import importlib.util,os;print(os.path.dirname(importlib.util.find_spec('vllm').origin))")
+[ "${APPLY:-1}" = 0 ] || bash "$HERE/apply.sh" "$PKG"

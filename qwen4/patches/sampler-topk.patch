@@ -1,0 +1,233 @@
+When every request in the batch has top_k <= 64 (KL), sampling runs as a chunked top-k over the 248k vocab
+(keys_top, merge_top, then top-p and a seeded pick) instead of FlashInfer's full-vocab rejection sampler. The
+module's self-test compares the sampled frequencies (65k draws per setting) with the reference masked softmax.
+
+Kind: feature
+What: chunked top-k/top-p sampler for small top_k on SM86 (`HQ_SAMPLER`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 5061d496b (sampler-topk); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/worker/gpu/sample/hq_sampler.py b/v1/worker/gpu/sample/hq_sampler.py
+new file mode 100644
+index 000000000..cd5be9c6f
+--- /dev/null
++++ b/v1/worker/gpu/sample/hq_sampler.py
+@@ -0,0 +1,178 @@
++"""Fast top-k (k <= 32) + top-p sampler for SM86: two Triton passes instead of FlashInfer's radix top-k.
++
++pass 1: per (row, 2048-wide chunk) local top-KL candidates (KL >= max top_k)
++pass 2: per row, merge candidates -> top-k in descending order, softmax over them, top-p with vLLM's rule
++        (a token survives while the probability mass ranked above it is < p; the top token always survives),
++        then inverse-CDF sampling with a Philox uniform.
++Same distribution as vLLM's top-k-then-top-p sampling; the logits read once (~1 MiB per row).
++"""
++import torch
++
++from vllm.triton_utils import tl, triton
++
++CHUNK = 1024
++KL = 32
++IDX_BITS = 18  # vocab < 2^18
++
++
++@triton.jit
++def _chunk_max_kernel(x_ptr, cmax_ptr, V, stride_x, NC, CHUNK: tl.constexpr):
++    b = tl.program_id(0)
++    c = tl.program_id(1)
++    offs = c * CHUNK + tl.arange(0, CHUNK)
++    x = tl.load(x_ptr + b.to(tl.int64) * stride_x + offs, mask=offs < V, other=float("-inf")).to(tl.float32)
++    tl.store(cmax_ptr + b * NC + c, tl.max(x, 0))
++
++
++@triton.jit
++def _thresh_kernel(cmax_ptr, t_ptr, NC, NCP: tl.constexpr, KL: tl.constexpr):
++    """T = KL-th largest chunk max: at least KL logits are >= T, so the row's top-KL all are."""
++    b = tl.program_id(0)
++    r = tl.arange(0, NCP)
++    m = tl.load(cmax_ptr + b * NC + r, mask=r < NC, other=float("-inf"))
++    m = tl.sort(m, descending=True)
++    t = tl.sum(tl.where(r == KL - 1, m, 0.0), 0)
++    t = tl.where(NC >= KL, t, float("-inf"))
++    tl.store(t_ptr + b, t)
++
++
++@triton.jit
++def _keys_top_kernel(x_ptr, out_ptr, cmax_ptr, t_ptr, V, stride_x, NC, CHUNK: tl.constexpr, KL: tl.constexpr,
++                     IDX_BITS: tl.constexpr):
++    """Stage 1: logits chunk -> sortable int64 keys (value bits << IDX_BITS | token) -> top KL keys.
++    Chunks whose max is below the row threshold cannot hold a top-KL logit: they emit empty keys."""
++    b = tl.program_id(0)
++    c = tl.program_id(1)
++    r0 = tl.arange(0, KL)
++    if tl.load(cmax_ptr + b * NC + c) < tl.load(t_ptr + b):
++        tl.store(out_ptr + (b * NC + c) * KL + r0, tl.full([KL], -1, tl.int64))
++        return
++    offs = c * CHUNK + tl.arange(0, CHUNK)
++    x = tl.load(x_ptr + b.to(tl.int64) * stride_x + offs, mask=offs < V, other=float("-inf")).to(tl.float32)
++    bits = x.to(tl.int32, bitcast=True)
++    sk = tl.where(bits >= 0, bits ^ (-2147483648), ~bits)  # order-preserving, as uint32 bit pattern
++    sk64 = sk.to(tl.int64) & 0xFFFFFFFF
++    key = (sk64 << IDX_BITS) | offs.to(tl.int64)
++    key = tl.where(offs < V, key, -1)
++    key = tl.sort(key, descending=True)
++    r = tl.arange(0, CHUNK)
++    tl.store(out_ptr + (b * NC + c) * KL + r, key, mask=r < KL)
++
++
++@triton.jit
++def _merge_top_kernel(in_ptr, out_ptr, N_IN, NC_OUT, GROUP: tl.constexpr, KL: tl.constexpr):
++    """Stage 2+: GROUP candidate keys -> top KL keys."""
++    b = tl.program_id(0)
++    c = tl.program_id(1)
++    r = tl.arange(0, GROUP)
++    offs = c * GROUP + r
++    key = tl.load(in_ptr + b * N_IN + offs, mask=offs < N_IN, other=-1)
++    key = tl.sort(key, descending=True)
++    tl.store(out_ptr + (b * NC_OUT + c) * KL + r, key, mask=r < KL)
++
++
++@triton.jit
++def _pick_kernel(in_ptr, k_ptr, p_ptr, out_ptr, N_IN, seed, HAS_K: tl.constexpr, HAS_P: tl.constexpr,
++                 NP: tl.constexpr, KL: tl.constexpr, IDX_BITS: tl.constexpr):
++    """Final: top KL of N_IN keys (descending), then top-k / top-p / sample."""
++    b = tl.program_id(0)
++    r = tl.arange(0, NP)
++    key = tl.load(in_ptr + b * N_IN + r, mask=r < N_IN, other=-1)
++    key = tl.sort(key, descending=True)
++    tok = (key & ((1 << IDX_BITS) - 1)).to(tl.int32)
++    sk = ((key >> IDX_BITS) & 0xFFFFFFFF).to(tl.int32)  # wraps to the int32 bit pattern
++    bits = tl.where(sk < 0, sk ^ (-2147483648), ~sk)
++    val = bits.to(tl.float32, bitcast=True)
++    ok = key >= 0
++    rank = r
++    if HAS_K:
++        kk = tl.load(k_ptr + b)
++        valid = ok & (rank < kk)
++    else:
++        valid = ok & (rank < KL)
++    valid = valid & (val > float("-inf"))
++    mx = tl.max(tl.where(valid, val, float("-inf")), 0)
++    e = tl.where(valid, tl.exp(val - mx), 0.0)
++    probs = e / tl.sum(e, 0)
++    if HAS_P:
++        pp = tl.load(p_ptr + b)
++        excl = tl.cumsum(probs, 0) - probs
++        keep = valid & ((excl < pp) | (rank == 0))
++    else:
++        keep = valid
++    w = tl.where(keep, probs, 0.0)
++    cum = tl.cumsum(w, 0)
++    u = tl.rand(seed, b) * tl.sum(w, 0)
++    nkeep = tl.sum(keep.to(tl.int32), 0)
++    sel = tl.minimum(tl.sum((cum <= u).to(tl.int32), 0), nkeep - 1)
++    t = tl.sum(tl.where(rank == sel, tok, 0), 0)
++    tl.store(out_ptr + b, t.to(tl.int64))
++
++
++def hq_sample(logits: torch.Tensor, top_k: torch.Tensor | None, top_p: torch.Tensor | None) -> torch.Tensor:
++    """logits [B, V] fp32 (temperature already applied); top_k values must be <= KL."""
++    B, V = logits.shape
++    assert V < (1 << IDX_BITS)
++    if logits.stride(1) != 1:
++        logits = logits.contiguous()
++    out = torch.empty(B, dtype=torch.int64, device=logits.device)
++    if B == 0:
++        return out
++    NC = triton.cdiv(V, CHUNK)
++    keys = torch.empty(B * NC * KL, dtype=torch.int64, device=logits.device)
++    cmax = torch.empty(B * NC, dtype=torch.float32, device=logits.device)
++    thr = torch.empty(B, dtype=torch.float32, device=logits.device)
++    _chunk_max_kernel[(B, NC)](logits, cmax, V, logits.stride(0), NC, CHUNK=CHUNK, num_warps=4)
++    _thresh_kernel[(B,)](cmax, thr, NC, NCP=max(32, triton.next_power_of_2(NC)), KL=KL, num_warps=4)
++    _keys_top_kernel[(B, NC)](logits, keys, cmax, thr, V, logits.stride(0), NC, CHUNK=CHUNK, KL=KL,
++                              IDX_BITS=IDX_BITS, num_warps=4)
++    n = NC * KL
++    while n > 1024:
++        G = 1024
++        nc = triton.cdiv(n, G)
++        nxt = torch.empty(B * nc * KL, dtype=torch.int64, device=logits.device)
++        _merge_top_kernel[(B, nc)](keys, nxt, n, nc, GROUP=G, KL=KL, num_warps=4)
++        keys, n = nxt, nc * KL
++    seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
++    _pick_kernel[(B,)](keys, top_k if top_k is not None else out, top_p if top_p is not None else logits, out,
++                       n, seed, HAS_K=top_k is not None, HAS_P=top_p is not None,
++                       NP=max(32, triton.next_power_of_2(n)), KL=KL, IDX_BITS=IDX_BITS, num_warps=4)
++    return out
++
++
++if __name__ == "__main__":
++    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
++    import flashinfer
++    torch.manual_seed(0)
++    V = 248320
++    # distribution test: one row repeated, compare empirical frequencies with the reference masked softmax
++    for k, p in ((20, 0.8), (20, 0.95), (5, 1.0), (32, 0.5), (20, None)):
++        row = torch.randn(1, V, device="cuda") * 2.0
++        row[0, :40] += torch.linspace(6, 3, 40, device="cuda")
++        ref = apply_top_k_top_p_pytorch(row.clone(), torch.tensor([k], device="cuda"),
++                                        None if p is None else torch.tensor([p], device="cuda"))
++        refp = ref.softmax(-1)[0]
++        N = 8192
++        rows = row.expand(N, V).contiguous()
++        kt = torch.full((N,), k, dtype=torch.int32, device="cuda")
++        pt = None if p is None else torch.full((N,), p, dtype=torch.float32, device="cuda")
++        cnt = torch.zeros(V, device="cuda")
++        for _ in range(8):
++            s = hq_sample(rows, kt, pt)
++            cnt += torch.bincount(s, minlength=V).float()
++        emp = cnt / cnt.sum()
++        outside = emp[refp == 0].sum().item()
++        tv = 0.5 * (emp - refp).abs().sum().item()
++        print(f"k={k} p={p}: support {int((refp > 0).sum())} mass outside ref {outside:.5f} TV {tv:.4f}")
++    def t(f, it=50):
++        f(); torch.cuda.synchronize()
++        a = torch.cuda.Event(enable_timing=True); b = torch.cuda.Event(enable_timing=True)
++        a.record()
++        for _ in range(it):
++            f()
++        b.record(); torch.cuda.synchronize(); return a.elapsed_time(b) / it * 1000
++    for B in (1, 3, 48, 64):
++        x = torch.randn(B, V, device="cuda") * 3
++        k = torch.full((B,), 20, dtype=torch.int32, device="cuda"); pp = torch.full((B,), 0.8, device="cuda")
++        print(B, "hq", round(t(lambda: hq_sample(x, k, pp)), 1), "us | flashinfer",
++              round(t(lambda: flashinfer.sampling.top_k_top_p_sampling_from_logits(x, k, pp, deterministic=True)), 1))
+diff --git a/v1/worker/gpu/sample/sampler.py b/v1/worker/gpu/sample/sampler.py
+index 853e3ff84..0b2dc661c 100644
+--- a/v1/worker/gpu/sample/sampler.py
++++ b/v1/worker/gpu/sample/sampler.py
+@@ -39,6 +39,16 @@
+ from vllm.v1.worker.gpu.states import RequestState
+ 
+ 
++import os as _hq_os
++
++_HQ_SAMPLER = (
++    _hq_os.environ.get("HQ_SAMPLER", "1") == "1"
++    and torch.cuda.is_available()
++    and torch.cuda.get_device_capability() == (8, 6)
++)
++if _HQ_SAMPLER:
++    from vllm.v1.worker.gpu.sample import hq_sampler as _hq_sampler
++
+ class Sampler:
+     def __init__(
+         self,
+@@ -332,7 +342,14 @@
+         use_fused_sampler: bool,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         if use_fused_sampler:
+-            if self.use_flashinfer:
++            if (
++                _HQ_SAMPLER
++                and self.use_flashinfer
++                and top_k is not None
++                and int(self.sampling_states.top_k.np[idx_mapping_np].max()) <= _hq_sampler.KL
++            ):
++                sampled = _hq_sampler.hq_sample(processed_logits, top_k, top_p)
++            elif self.use_flashinfer:
+                 sampled = flashinfer_sample(processed_logits, top_k, top_p).to(
+                     torch.int64
+                 )

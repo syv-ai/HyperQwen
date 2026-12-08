@@ -1,0 +1,28 @@
+LM-screen launch configs re-swept on the 3090 with the head read L2-cold: the one-token FMA screen at one warp and
+no software pipelining (302 vs 381 us on the 248k head, 86 vs 100 us on the 64k MTP draft head), the 2-4 row
+tensor-core screen at two stages (355 vs 428 us at the three rows of an MTP verify, 375 vs 452 at four). Launch
+parameters only; the top-K logits are rescored exactly, so outputs do not change (QA 65/65).
+
+Kind: tuning
+What: LM-screen kernel launch configs (one-token FMA screen: 1 warp, 1 stage; 2-4 row screen: 2 stages)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed with lm-head-screen
+
+--- exported from f0ec70ebb (screen-launch); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_lm_screen.py b/model_executor/layers/quantization/hq_lm_screen.py
+index 1edc8f9db..00b93a49d 100644
+--- a/model_executor/layers/quantization/hq_lm_screen.py
++++ b/model_executor/layers/quantization/hq_lm_screen.py
+@@ -188,8 +188,8 @@
+ 
+ 
+ class LMScreen:
+-    BV1, NW1, ST1 = 128, 4, 3      # M = 1 (FMA)
+-    BVD, NWD, STD = 256, 8, 3      # M >= 2 (tensor cores)
++    BV1, NW1, ST1 = 128, 1, 1      # M = 1 (FMA); one warp, no pipelining: 302 vs 381 us (248k), 86 vs 100 (64k draft)
++    BVD, NWD, STD = 256, 8, 2      # M >= 2 (tensor cores); 2 stages: 355 vs 428 us at 3 rows
+ 
+     def __init__(self, q: torch.Tensor, s: torch.Tensor):
+         """q [V, K] int8, s [V, K / 128]."""
