@@ -14,14 +14,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 7b0476375 (hc-mid-m); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 0d32c135d (hc-mid-m); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
-index dc0386605..06fde013b 100644
+index 396ca3755..28ac76f1c 100644
 --- a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
 +++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
-@@ -103,6 +103,97 @@
-         tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
+@@ -100,6 +100,97 @@
+     tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
  
  
 +@triton.jit
@@ -118,7 +118,7 @@ index dc0386605..06fde013b 100644
  @triton.jit
  def _up_mix_kernel(a_ptr, w_ptr, scale_ptr, x_ptr, out_ptr, M, stride_x, stride_out,
                     H: tl.constexpr, R: tl.constexpr, HC: tl.constexpr, BLOCK_M: tl.constexpr,
-@@ -135,6 +226,11 @@
+@@ -131,6 +222,11 @@
  # M <= 16 configs: down (split, BLOCK_N, BLOCK_K, warps), up (BLOCK_D, warps)
  DOWN_SMALL = [32, 32, 128, 4]
  UP_SMALL = [8, 1]
@@ -130,9 +130,9 @@ index dc0386605..06fde013b 100644
  _COUNTERS: dict = {}
  
  
-@@ -161,6 +257,16 @@
+@@ -157,6 +253,16 @@
              wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
-             HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
+             HAS_SCALE=sd is not None, R=R, HC=HC, num_warps=nw)
          return act, inj
 +    if M <= MID_M and sd is not None and (K // DOWN_GS) * DOWN_GS == K:
 +        bm, bn, bk, split, st, nw = next(c for m, c in DOWN_MID if M <= m)
@@ -147,13 +147,12 @@ index dc0386605..06fde013b 100644
      # 64-row tiles with split-K 16 at every M: the old M > 64 config (split 4, 64-wide N tiles) launched 40 CTAs
      # at M = 65..128 and took 70-105 us per call on a 3090 instead of 21 (hc-large-m)
      BLOCK_M = min(64, max(16, triton.next_power_of_2(M)))
-@@ -182,6 +288,14 @@
+@@ -178,6 +284,13 @@
  def up_gate_mix(act, wu, su, xn, HC):
      M, R = act.shape
      H = wu.shape[0] // HC
 +    if 16 < M <= MID_M and su is not None and HC == 4:
 +        bm, bd, br, st, nw = UP_MID
-+        H = wu.shape[0] // HC
 +        out = torch.empty(M, H, dtype=torch.bfloat16, device=act.device)
 +        _up_mid_kernel[(H // bd, triton.cdiv(M, bm))](act, wu, su, xn, out, M, xn.stride(0), out.stride(0), H=H, R=R,
 +                                                      HC=HC, BLOCK_M=bm, BLOCK_D=bd, BLOCK_R=br, STAGES=st,

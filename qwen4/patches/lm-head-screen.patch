@@ -3,16 +3,18 @@ replaced by a 4-bit screen and an exact rescore. The head is kept a second time 
 (q = 16 * (h - 8) + l). The screen reads only the h plane, half the head's bytes. Its error, from the dropped low
 nibble, has a known standard deviation per row and token. Rows whose upper bound (screen + 6 sd) reaches the K-th
 largest lower bound are rescored exactly from both planes; every other logit is -inf. So each token's top K logits
-are the int8 head's, and greedy decoding and top-k sampling are unchanged.
+are the int8 head's up to the last rounding: the rescore adds a group's 128 products in fp32 and the head in fp16,
+so a logit can land on the neighbouring bf16 value. Greedy decoding and top-k sampling choose as with the head,
+except between candidates that are tied or one such step apart (11 of 4,000 greedy next tokens, qwen4/README.md).
 
 On 1500 real hidden states, the largest screen error was 5.5 sd, about 170 rows per token survived at K=20, and no
 true top-20 token was dropped. GPU time of the sampling step on a 3090: 0.671 to 0.429 ms at one token, and 0.711 to
 0.524 ms at three (MTP K=2 verify). The planes cost 486 MB.
 
-The sampler marks each request with the K it needs (`request_k`): 0, so the full head, for logprobs, penalties,
-logit bias, allowed or bad words, grammar or a thinking budget; top_k plus the stop tokens while min_tokens masks
-them. The model runner sets the batch's K only around the sampling LM head, so prompt logprobs and the MTP draft
-head are untouched.
+The sampler marks each request with the K it needs (`request_k`): 0, so the full head, for logprobs or
+`logprob_token_ids`, penalties, logit bias, allowed or bad words, grammar or a thinking budget; top_k plus the stop
+tokens while min_tokens masks them. The model runner sets the batch's K only around the sampling LM head, so prompt
+logprobs and the MTP draft head are untouched.
 
 Kind: feature
 What: 4-bit screen + exact rescore LM head for top-K sampling at <= 16 tokens on SM86 (`HQ_LM_SCREEN`)
@@ -20,11 +22,11 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 785591edc (lm-head-screen); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 130eb8e57 (lm-head-screen); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/quantization/hq_lm_screen.py b/model_executor/layers/quantization/hq_lm_screen.py
 new file mode 100644
-index 000000000..1edc8f9db
+index 000000000..7a14cc01e
 --- /dev/null
 +++ b/model_executor/layers/quantization/hq_lm_screen.py
 @@ -0,0 +1,239 @@
@@ -65,7 +67,7 @@ index 000000000..1edc8f9db
 +def request_k(sp) -> int:
 +    """Top-K this request needs exactly, or 0 if it needs the full logits."""
 +    if (
-+        sp.logprobs is not None
++        sp.num_logprobs is not None  # logprobs, or logprob_token_ids alone: the protocols then leave logprobs unset
 +        or sp.logit_bias
 +        or sp.allowed_token_ids
 +        or sp.bad_words_token_ids
@@ -295,10 +297,10 @@ index 1be5f3c04..cbb166c6d 100644
          self.wkey.process(layer, WEIGHT)
          if self.akey:
 diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
-index 67f7afabc..f9ec6c0e4 100644
+index 05fb85407..2df580eb3 100644
 --- a/models/qwen4_exp/nvidia/model.py
 +++ b/models/qwen4_exp/nvidia/model.py
-@@ -1075,6 +1075,12 @@
+@@ -1068,6 +1068,12 @@
          )
  
      def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

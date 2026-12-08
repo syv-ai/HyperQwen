@@ -56,10 +56,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed with w8a16-triton
 
---- exported from ea941e9c2 (w8-splitk-order); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from cdb947cab (w8-splitk-order); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
-index 6b9f67e0e..8fa199623 100644
+index 54b0356fc..dfc8361ac 100644
 --- a/model_executor/layers/quantization/hq_w8a16_op.py
 +++ b/model_executor/layers/quantization/hq_w8a16_op.py
 @@ -1,7 +1,12 @@
@@ -164,8 +164,8 @@ index 6b9f67e0e..8fa199623 100644
  _TUNED = {
      (12288, 2048): (128, 8, 4, 2),
      (8192, 2048): (128, 1, 4, 3),
-@@ -143,28 +134,20 @@
- _SEMA = os.environ.get("HQ_W8_SEMA", "1") == "1"
+@@ -142,28 +133,20 @@
+ }
  _COUNTERS: dict = {}
  
 -# tuned on RTX 3090 for 17..256 rows: ((max M, (BLOCK_M, BLOCK_N, SPLIT_K, num_warps, num_stages) or None), ...), None
@@ -204,7 +204,7 @@ index 6b9f67e0e..8fa199623 100644
  
  
  def _mid_cfg(M: int, N: int, K: int):
-@@ -281,40 +264,31 @@
+@@ -280,40 +263,31 @@
          y = torch.empty(M, N, dtype=x.dtype, device=x.device)
          nt = triton.cdiv(N, bn)
          if split == 1:

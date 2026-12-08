@@ -31,7 +31,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM serves DFlash drafters on Qwen4
 
---- exported from 4832c7ed3 (dflash2-drafter); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 9b2543e80 (dflash2-drafter); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/models/config.py b/model_executor/models/config.py
 index 8504abce7..02a8b2493 100644
@@ -57,7 +57,7 @@ index 8504abce7..02a8b2493 100644
  
  
 diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
-index f9ec6c0e4..9fcaa9a1d 100644
+index 2df580eb3..c83744d80 100644
 --- a/models/qwen4_exp/nvidia/model.py
 +++ b/models/qwen4_exp/nvidia/model.py
 @@ -377,6 +377,7 @@
@@ -116,7 +116,7 @@ index f9ec6c0e4..9fcaa9a1d 100644
          return sample_hidden_states
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-@@ -850,6 +864,27 @@
+@@ -843,6 +857,27 @@
      return out
  
  
@@ -144,7 +144,7 @@ index f9ec6c0e4..9fcaa9a1d 100644
  class Qwen4ExpForCausalLM(
      nn.Module,
      HasInnerState,
-@@ -1123,6 +1158,10 @@
+@@ -1116,6 +1151,10 @@
      SupportsReplaySSM,
  ):
      """Qwen3-VL vision tower backed by the Qwen4Exp language model."""

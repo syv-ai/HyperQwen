@@ -17,10 +17,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 5e6273121 (hc-sm86); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 0ce98840a (hc-sm86); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/models/qwen4_exp/nvidia/hyperconnection.py b/models/qwen4_exp/nvidia/hyperconnection.py
-index f34e61801..694cba78c 100644
+index f34e61801..2d77290af 100644
 --- a/models/qwen4_exp/nvidia/hyperconnection.py
 +++ b/models/qwen4_exp/nvidia/hyperconnection.py
 @@ -38,6 +38,39 @@
@@ -30,7 +30,7 @@ index f34e61801..694cba78c 100644
 +import os as _hq_os
 +from .ops import hq_hc_sm86 as _hq_hc_sm86  # noqa: F401  registers torch.ops.vllm.hq_hc_*
 +_HQ_HC_FUSED = _hq_os.environ.get("HQ_HC_FUSED", "1") == "1" and current_platform.is_device_capability(86)
-+_HQ_HC_MAX_M = int(_hq_os.environ.get("HQ_HC_MAX_M", "128"))
++_HQ_HC_MAX_M = 128  # bf16 weights: the most rows the fused kernels take
 +_HQ_HC_INT8 = _HQ_HC_FUSED and _hq_os.environ.get("HQ_HC_INT8", "0") == "1"
 +
 +
@@ -111,10 +111,10 @@ index f34e61801..694cba78c 100644
          sm100 = current_platform.is_device_capability_family(100)
 diff --git a/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
 new file mode 100644
-index 000000000..5498d08a6
+index 000000000..3d794aba8
 --- /dev/null
 +++ b/models/qwen4_exp/nvidia/ops/hq_hc_sm86.py
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,279 @@
 +"""Fused hyper-connection kernels for SM86 (Qwen4 HC: hc_count=4, lowrank=256).
 +
 +down:    y = xn @ Wd^T  (Wd [N_pad, K=hc*H]); act = silu(y[:, :R] / HC); inj = y[:, R:R+HC]
@@ -162,7 +162,7 @@ index 000000000..5498d08a6
 +def _down_fused_kernel(x_ptr, w_ptr, s_ptr, ws_ptr, cnt_ptr, act_ptr, inj_ptr, M, N, K, stride_x, stride_w,
 +                       K_PER: tl.constexpr, SPLIT: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 +                       BLOCK_K: tl.constexpr, GS: tl.constexpr, HAS_SCALE: tl.constexpr,
-+                       R: tl.constexpr, HC: tl.constexpr, WANT_INJ: tl.constexpr):
++                       R: tl.constexpr, HC: tl.constexpr):
 +    """Small-M down projection; the last split-K CTA of each N tile reduces and applies silu / inject."""
 +    pid_n = tl.program_id(0)
 +    pid_k = tl.program_id(1)
@@ -195,16 +195,14 @@ index 000000000..5498d08a6
 +        a = a * tl.sigmoid(a)
 +        tl.store(act_ptr + offs_m[:, None] * R + offs_n[None, :], a.to(tl.bfloat16),
 +                 mask=(offs_m[:, None] < M) & (offs_n[None, :] < R))
-+        if WANT_INJ:
-+            tl.store(inj_ptr + offs_m[:, None] * HC + (offs_n[None, :] - R), acc.to(tl.bfloat16),
-+                     mask=(offs_m[:, None] < M) & (offs_n[None, :] >= R) & (offs_n[None, :] < R + HC))
++        tl.store(inj_ptr + offs_m[:, None] * HC + (offs_n[None, :] - R), acc.to(tl.bfloat16),
++                 mask=(offs_m[:, None] < M) & (offs_n[None, :] >= R) & (offs_n[None, :] < R + HC))
 +        tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
 +
 +
 +@triton.jit
 +def _down_reduce_kernel(ws_ptr, act_ptr, inj_ptr, N, M_PAD,
-+                        SPLIT: tl.constexpr, R: tl.constexpr, HC: tl.constexpr,
-+                        BLOCK_C: tl.constexpr, WANT_INJ: tl.constexpr):
++                        SPLIT: tl.constexpr, R: tl.constexpr, HC: tl.constexpr, BLOCK_C: tl.constexpr):
 +    m = tl.program_id(0)
 +    offs = tl.arange(0, BLOCK_C)
 +    mask = offs < N
@@ -216,8 +214,7 @@ index 000000000..5498d08a6
 +    a = acc / HC
 +    a = a * tl.sigmoid(a)
 +    tl.store(act_ptr + m * R + offs, a.to(tl.bfloat16), mask=offs < R)
-+    if WANT_INJ:
-+        tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
++    tl.store(inj_ptr + m * HC + (offs - R), acc.to(tl.bfloat16), mask=(offs >= R) & (offs < R + HC))
 +
 +
 +@triton.jit
@@ -248,7 +245,6 @@ index 000000000..5498d08a6
 +
 +import os as _os
 +
-+FUSED_SMALL = _os.environ.get("HQ_HC_SEMA", "1") == "1"
 +# M <= 16 configs: down (split, BLOCK_N, BLOCK_K, warps), up (BLOCK_D, warps)
 +DOWN_SMALL = [32, 32, 128, 4]
 +UP_SMALL = [8, 1]
@@ -264,10 +260,10 @@ index 000000000..5498d08a6
 +    return c
 +
 +
-+def down_silu(xn, wd, sd, R, HC, want_inj=True):
++def down_silu(xn, wd, sd, R, HC):
 +    M, K = xn.shape
 +    N = wd.shape[0]
-+    if M <= 16 and FUSED_SMALL:
++    if M <= 16:
 +        split, bn, bk, nw = DOWN_SMALL
 +        nt = triton.cdiv(N, bn)
 +        ws = torch.empty(split * 16 * N, dtype=torch.float32, device=xn.device)
@@ -276,7 +272,7 @@ index 000000000..5498d08a6
 +        _down_fused_kernel[(nt, split)](
 +            xn, wd, sd if sd is not None else wd, ws, _counter(wd, nt), act, inj, M, N, K, xn.stride(0),
 +            wd.stride(0), K_PER=K // split, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, GS=DOWN_GS,
-+            HAS_SCALE=sd is not None, R=R, HC=HC, WANT_INJ=want_inj, num_warps=nw)
++            HAS_SCALE=sd is not None, R=R, HC=HC, num_warps=nw)
 +        return act, inj
 +    if M <= 64:
 +        BLOCK_M = max(16, triton.next_power_of_2(M))
@@ -294,7 +290,7 @@ index 000000000..5498d08a6
 +    act = torch.empty(M, R, dtype=torch.bfloat16, device=xn.device)
 +    inj = torch.empty(M, HC, dtype=torch.bfloat16, device=xn.device)
 +    _down_reduce_kernel[(M,)](ws, act, inj, N, M_PAD, SPLIT=split, R=R, HC=HC,
-+                              BLOCK_C=triton.next_power_of_2(N), WANT_INJ=want_inj, num_warps=4)
++                              BLOCK_C=triton.next_power_of_2(N), num_warps=4)
 +    return act, inj
 +
 +

@@ -44,10 +44,9 @@ STATE8=0
 [ "$MODE" = conc ] && STATE8=${HQ_GDN_STATE_INT8:-1}
 export HQ_GDN_STATE_INT8=$STATE8
 # KV layout and grouping (kv-grouping): GDN layers in pairs, attention blocks packed to the GDN pair's page
-# (112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft count, see adapt below)
+# (HQ_ATTN_BLOCK: 112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft count, see
+# adapt below)
 export VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=${HQ_GDN_GROUP:-2}
-ATTN_BLOCK_GIVEN=${HQ_ATTN_BLOCK:-}
-export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$([ "$STATE8" = 1 ] && echo 112 || echo 192)}
 # the QSA indexer's prefill workspace is not memory-profiled; the 512 MB default OOMs next to a full KV cache
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
 # int8 hyper-connection weights (hc-sm86) and the NVFP4 embedding in pinned host memory (embed-quant-host)
@@ -104,8 +103,9 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
   # draft token of the replay ring. The attention block is the most tokens that fit in that page, in steps of 16,
   # at 544 bytes per token and layer: 192 tokens at K=2, 256 at K=8. With 192 at K=8 a quarter of every attention
   # page would stay empty.
-  [ -n "$ATTN_BLOCK_GIVEN" ] || export HQ_ATTN_BLOCK=$(( (2195456 + 116736 * K) / (544 * $4) / 16 * 16 ))
+  export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( (2195456 + 116736 * K) / (544 * $4) / 16 * 16 ))}
 }
+# A mode sets its context length, sequences, KV cache bytes and, with a drafter, its speculative config.
 case "$MODE" in
   conc)
     # KV bytes and sequences per (int8 state, int4 GDN projections); the int4 weights leave 0.6 GB more for KV
@@ -114,17 +114,13 @@ case "$MODE" in
     else
       if [ -n "${HQ_W4:-}" ]; then seqs=64 kvm=2800000000; else seqs=64 kvm=2200000000; fi
     fi
-    warm "${SEQS:-$seqs}"
-    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-2048}" --max-num-seqs "${SEQS:-$seqs}" \
-      --kv-cache-memory "${KVM:-$kvm}" "$@" ;;
+    export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$([ "$STATE8" = 1 ] && echo 112 || echo 192)}
+    mml=2048 spec= ;;
   mtp)
     export HQ_GDN_REPLAY=1 HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
     adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
-    warm "${SEQS:-2}"
-    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \
-      --kv-cache-memory "${KVM:-700000000}" \
-      --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" \
-      --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}' "$@" ;;
+    mml=4096 seqs=2 kvm=700000000
+    spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" ;;
   dflash)
     # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
     # target's hidden states (dflash2-drafter), and the target verifies the step's draft count of them in one step.
@@ -134,10 +130,13 @@ case "$MODE" in
     DRAFT=${DRAFT:?MODE=dflash needs DRAFT=<directory of the DFlash2 drafter>}
     draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
     adapt 0.065 7 7 20
-    warm "${SEQS:-2}"
-    exec vllm serve "$MODEL" "${common[@]}" --max-model-len "${MML:-4096}" --max-num-seqs "${SEQS:-2}" \
-      --kv-cache-memory "${KVM:-700000000}" \
-      --speculative-config "{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$K,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" \
-      --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}' "$@" ;;
+    mml=4096 seqs=2 kvm=700000000
+    spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$K,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
   *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
 esac
+args=(--max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}" --kv-cache-memory "${KVM:-$kvm}")
+# with a drafter, a graph for every batch size a verify step can have
+[ -z "$spec" ] || args+=(--speculative-config "$spec"
+                         --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}')
+warm "${SEQS:-$seqs}"
+exec vllm serve "$MODEL" "${common[@]}" "${args[@]}" "$@"

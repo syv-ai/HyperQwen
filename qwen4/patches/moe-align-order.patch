@@ -46,10 +46,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM's moe_align_block_size orders rows deterministically
 
---- exported from 9a01e7099 (moe-align-order); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from a3f5d04d4 (moe-align-order); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_align.py b/model_executor/layers/fused_moe/hq_moe_align.py
-index 89521d7da..8335a9af3 100644
+index 67a1d518e..ae359b916 100644
 --- a/model_executor/layers/fused_moe/hq_moe_align.py
 +++ b/model_executor/layers/fused_moe/hq_moe_align.py
 @@ -1,5 +1,14 @@
@@ -69,7 +69,16 @@ index 89521d7da..8335a9af3 100644
  
  Layout matches ops.moe_align_block_size: experts in increasing order, each padded to a multiple of
  block_size; padding slots hold numel; expert_ids gives the expert of each block; blocks past
-@@ -51,16 +60,101 @@
+@@ -10,7 +19,7 @@
+ from vllm.triton_utils import tl, triton
+ 
+ MAX_NUMEL = 64
+-SMALL = 32  # hq_align gives the kernel calls of up to this many routed rows
++SMALL = 32  # hq_align gives the one-CTA kernel calls of up to this many routed rows
+ 
+ 
+ @triton.jit
+@@ -52,16 +61,100 @@
      tl.store(npost_ptr, total)
  
  
@@ -149,15 +158,14 @@ index 89521d7da..8335a9af3 100644
 +LARGE_CFG = ((768, (32, 4)), (2048, (64, 8)), (1 << 62, (128, 2)))
 +
 +
-+def hq_moe_align_large(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False,
-+                       cfg=None):
++def hq_moe_align_large(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
 +    numel = topk_ids.numel()
 +    max_slots, max_blocks = _sizes(numel, block_size, num_experts, pad_sorted_ids)
 +    dev = topk_ids.device
 +    sorted_ids = torch.empty(max_slots, dtype=torch.int32, device=dev)
 +    expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=dev)
 +    npost = torch.empty(1, dtype=torch.int32, device=dev)
-+    ch, nw = cfg or next(c for n, c in LARGE_CFG if numel <= n)
++    ch, nw = next(c for n, c in LARGE_CFG if numel <= n)
 +    ep = max(16, triton.next_power_of_2(num_experts))
 +    nc = triton.cdiv(numel, ch)
 +    work = torch.empty(2 * nc * ep, dtype=torch.int32, device=dev)
@@ -175,8 +183,30 @@ index 89521d7da..8335a9af3 100644
      dev = topk_ids.device
      sorted_ids = torch.empty(max_slots, dtype=torch.int32, device=dev)
      expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=dev)
+@@ -73,12 +166,16 @@
+     return sorted_ids, expert_ids, npost
+ 
+ 
+-def hq_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
+-    """moe_align_block_size's result for ids on a card where the kernel here takes the call, else None (the caller
+-    then uses vLLM's op)."""
++def hq_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False,
++             every_size: bool = True):
++    """moe_align_block_size's result for ids on a card where a kernel here takes the call, else None (the caller
++    then uses vLLM's op): the one-CTA kernel up to SMALL routed rows and, with every_size, the two launches that
++    keep an expert's rows in ascending order above that."""
+     numel = topk_ids.numel()
+-    if numel <= SMALL and numel < num_experts:
+-        return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++    if numel <= SMALL:
++        return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids) if numel < num_experts else None
++    if every_size and num_experts <= 1024:
++        return hq_moe_align_large(topk_ids, block_size, num_experts, pad_sorted_ids)
+     return None
+ 
+ 
 diff --git a/model_executor/layers/fused_moe/moe_align_block_size.py b/model_executor/layers/fused_moe/moe_align_block_size.py
-index 2315890a6..058082626 100644
+index 03cfd396e..512c59c8f 100644
 --- a/model_executor/layers/fused_moe/moe_align_block_size.py
 +++ b/model_executor/layers/fused_moe/moe_align_block_size.py
 @@ -12,7 +12,10 @@
@@ -191,25 +221,13 @@ index 2315890a6..058082626 100644
  
  @overload
  def moe_align_block_size(
-@@ -142,6 +145,21 @@
-         from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_moe_align
+@@ -135,7 +138,8 @@
+         # HyperQwen: hq_align knows which sizes its kernels take; None leaves the call to the op below
+         from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_align
  
-         return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
-+    if (
-+        _HQ_MOE_ALIGN_MODE == "1"
-+        and expert_map is None
-+        and not return_scatter_idx
-+        and topk_ids.numel() > 32
-+        and num_experts <= 1024
-+        and topk_ids.is_cuda
-+    ):
-+        # HyperQwen (moe-align-order): the rows of an expert in ascending order. vLLM's counting sort leaves
-+        # them in a different order on every call, and the Marlin MoE GEMM is repeatable only for a given order.
-+        from vllm.model_executor.layers.fused_moe.hq_moe_align import (
-+            hq_moe_align_large,
-+        )
-+
-+        return hq_moe_align_large(topk_ids, block_size, num_experts, pad_sorted_ids)
+-        hq_aligned = hq_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++        hq_aligned = hq_align(topk_ids, block_size, num_experts, pad_sorted_ids,
++                              every_size=_HQ_MOE_ALIGN_MODE == "1")
+         if hq_aligned is not None:
+             return hq_aligned
      scatter_idx = None
-     if return_scatter_idx:
-         scatter_idx = torch.empty(

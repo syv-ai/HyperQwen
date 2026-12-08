@@ -23,10 +23,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed with gdn-state-int8
 
---- exported from 063f74c08 (gdn-state-int8-prefill); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 39187b5b1 (gdn-state-int8-prefill); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index c59248e8a..9713b7e6e 100644
+index fdcf88171..070aa7ee6 100644
 --- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -479,6 +479,14 @@
@@ -35,7 +35,7 @@ index c59248e8a..9713b7e6e 100644
      if backend in ["flashinfer", "auto"] and supports_flashinfer:
 +        # HyperQwen (gdn-state-int8-prefill): with HQ_GDN_STATE_INT8=1 "auto" stays on the Triton prefill, which is
 +        # the path the int8 state was qualified on. FlashInfer's prefill with the int8 state is opt-in.
-+        if backend == "auto" and os.environ.get("HQ_GDN_STATE_INT8", "0") == "1":
++        if backend == "auto" and _HQ_STATE8:
 +            logger.info_once(
 +                "HQ_GDN_STATE_INT8=1: using the Triton GDN prefill kernel; FlashInfer's is opt-in with "
 +                "--additional-config '{\"gdn_prefill_backend\": \"flashinfer\"}'"

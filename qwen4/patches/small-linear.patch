@@ -8,14 +8,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from dbd744626 (small-linear); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 5eebb800a (small-linear); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/hq_small_linear.py b/model_executor/layers/hq_small_linear.py
 new file mode 100644
-index 000000000..f9a002296
+index 000000000..969d15b5d
 --- /dev/null
 +++ b/model_executor/layers/hq_small_linear.py
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,122 @@
 +"""torch.ops.vllm.hq_small_linear: bf16 y = x @ W^T (+ bias) for skinny weights (N <= 512) on SM86.
 +
 +At small M cuBLAS picks a cutlass GEMM (~20 us at M=2) or a dot+reduce pair (~7-15 us for N=1); this
@@ -23,8 +23,6 @@ index 000000000..f9a002296
 +N tile (per-weight semaphore, reset by that CTA, so CUDA graph replays stay valid). Large M falls back
 +to F.linear inside the op, so the compiled graph never branches on the batch size.
 +"""
-+import os
-+
 +import torch
 +import torch.nn.functional as F
 +
@@ -32,26 +30,7 @@ index 000000000..f9a002296
 +from vllm.utils.torch_utils import direct_register_custom_op
 +
 +MAX_M = 16
-+_FUSED = os.environ.get("HQ_SMALL_LINEAR_FUSED", "1") == "1"
 +_COUNTERS: dict = {}
-+
-+
-+@triton.jit(do_not_specialize=["M"])
-+def _small_linear_partial(x_ptr, w_ptr, ws_ptr, M, N, K, stride_x, stride_w,
-+                          BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-+                          K_PER: tl.constexpr):
-+    pid_n = tl.program_id(0)
-+    pid_k = tl.program_id(1)
-+    offs_m = tl.arange(0, BLOCK_M)
-+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-+    for kk in tl.static_range(0, K_PER, BLOCK_K):
-+        offs_k = pid_k * K_PER + kk + tl.arange(0, BLOCK_K)
-+        x = tl.load(x_ptr + offs_m[:, None] * stride_x + offs_k[None, :], mask=offs_m[:, None] < M, other=0.0)
-+        w = tl.load(w_ptr + offs_n[:, None] * stride_w + offs_k[None, :], mask=offs_n[:, None] < N, other=0.0)
-+        acc += tl.dot(x, tl.trans(w))
-+    tl.store(ws_ptr + (pid_k * BLOCK_M + offs_m[:, None]) * N + offs_n[None, :], acc,
-+             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 +
 +
 +@triton.jit(do_not_specialize=["M"])
@@ -89,20 +68,6 @@ index 000000000..f9a002296
 +        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
 +
 +
-+@triton.jit
-+def _small_linear_reduce(ws_ptr, b_ptr, y_ptr, N, stride_y, HAS_BIAS: tl.constexpr, SPLIT: tl.constexpr,
-+                         BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr):
-+    m = tl.program_id(0)
-+    offs = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
-+    mask = offs < N
-+    acc = tl.zeros([BLOCK_C], dtype=tl.float32)
-+    for s in tl.static_range(SPLIT):
-+        acc += tl.load(ws_ptr + (s * BLOCK_M + m) * N + offs, mask=mask, other=0.0)
-+    if HAS_BIAS:
-+        acc += tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-+    tl.store(y_ptr + m * stride_y + offs, acc.to(y_ptr.dtype.element_ty), mask=mask)
-+
-+
 +def _counter(w: torch.Tensor, n_tiles: int) -> torch.Tensor:
 +    # one semaphore row per weight: concurrent streams never share a weight at the same time
 +    key = (w.data_ptr(), w.device.index)
@@ -125,20 +90,10 @@ index 000000000..f9a002296
 +    ws = torch.empty(split * 16 * N, dtype=torch.float32, device=x.device)
 +    y = torch.empty(M, N, dtype=x.dtype, device=x.device)
 +    n_tiles = triton.cdiv(N, bn)
-+    if _FUSED:
-+        cnt = _counter(w, n_tiles)
-+        _small_linear_fused[(n_tiles, split)](
-+            x, w, ws, cnt, bias if bias is not None else ws, y, M, N, K, x.stride(0), w.stride(0), y.stride(0),
-+            HAS_BIAS=bias is not None, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, K_PER=K // split,
-+            num_warps=4, num_stages=2)
-+        return y
-+    _small_linear_partial[(n_tiles, split)](
-+        x, w, ws, M, N, K, x.stride(0), w.stride(0), BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, K_PER=K // split,
++    _small_linear_fused[(n_tiles, split)](
++        x, w, ws, _counter(w, n_tiles), bias if bias is not None else ws, y, M, N, K, x.stride(0), w.stride(0),
++        y.stride(0), HAS_BIAS=bias is not None, SPLIT=split, BLOCK_M=16, BLOCK_N=bn, BLOCK_K=bk, K_PER=K // split,
 +        num_warps=4, num_stages=2)
-+    bc = min(1024, triton.next_power_of_2(N))
-+    _small_linear_reduce[(M, triton.cdiv(N, bc))](
-+        ws, bias if bias is not None else ws, y, N, y.stride(0), HAS_BIAS=bias is not None, SPLIT=split,
-+        BLOCK_M=16, BLOCK_C=bc, num_warps=4)
 +    return y
 +
 +
@@ -167,8 +122,6 @@ index 000000000..f9a002296
 +        torch.cuda.synchronize()
 +        return t.elapsed_time(e) / it * 1000
 +
-+    import sys
-+    mod = sys.modules[__name__]
 +    worst = 0.0
 +    for N in (1, 32, 64, 256, 512):
 +        w = (torch.randn(N, 2048, device="cuda") * 0.02).bfloat16()
@@ -176,9 +129,6 @@ index 000000000..f9a002296
 +        for M in (1, 2, 3, 8, 16):
 +            x = torch.randn(M, 2048, device="cuda").bfloat16()
 +            ref = F.linear(x, w, b).float()
-+            mod._FUSED = False
-+            t0 = bench(lambda: _impl(x, w, b))
-+            mod._FUSED = True
 +            for _ in range(50):  # repeated calls: semaphore must reset correctly
 +                y = _impl(x, w, b)
 +            err = ((y.float() - ref).norm() / ref.norm()).item()
@@ -186,8 +136,7 @@ index 000000000..f9a002296
 +            t1 = bench(lambda: _impl(x, w, b))
 +            y = _impl(x, w, b)
 +            err = max(err, ((y.float() - ref).norm() / ref.norm()).item())
-+            print(f"N={N} M={M}: cublas {bench(lambda: F.linear(x, w, b)):.1f}  2-kernel {t0:.1f}  fused {t1:.1f} us"
-+                  f"  err {err:.4f}")
++            print(f"N={N} M={M}: cublas {bench(lambda: F.linear(x, w, b)):.1f}  fused {t1:.1f} us  err {err:.4f}")
 +    print("worst", worst)
 diff --git a/model_executor/layers/linear.py b/model_executor/layers/linear.py
 index cef74de96..58357e87c 100644

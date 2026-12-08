@@ -37,6 +37,8 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 |---|---|---|---|---|
 | `act_calib.py` | measurement | GPU, model | 0 | Error that int8 activations add to each linear layer. Picks `INT8_LAYERS`. |
 | `test_qwen4_w4_calibrate.py` | test | CPU, Python stdlib | 0 or 1 | W4 calibration token coverage, collector window sizes and save handshake. |
+| `qwen4/bench/check_dflash_null_block.py` (from repo root) | test | idle Qwen4 DFlash2 server, see script for reference TP2 profile | 0, 1 or 2 | Sample 16 output tokens beyond the draft window and check for the token-zero run. |
+| `qwen4/bench/test_gdn_null_state.py` (from repo root) | test | installed Qwen4 track and a CUDA GPU | 0 or 1 | GDN prefill state scatter with padded and live rows in a strided cache. Skips when CUDA is unavailable. |
 | `qwen4/bench/test_lm_head_screen_tp.py` (from repo root) | test | CPU, installed Qwen4 track | 0 or 1 | Target screen selection for an unsharded and a tensor-parallel LM head. |
 | `qwen4/bench/test_spec_adapt.py` (from repo root) | test | CPU, installed Qwen4 track | 0 or 1 | Draft-count rule of `spec-adapt-k`: it follows a text's acceptance, a request's counts do not depend on earlier requests, and the requests of a step share a count. |
 | `test_draft_vocab_stats.py` | test | image, no GPU | 0 or 1 | Offline draft-vocab script tables, held-out corpus coverage, read-only statistics and ordinary ID-list head construction. |

@@ -1,0 +1,59 @@
+Backport the GDN scatter change from vllm-project/vllm@020d3b0e423668e10d3e5db82eb05bb7bf86412e (#63139). Padded GDN rows during CUDA graph capture can write the reserved block shared with the sliding-window drafter. Preserve that block when scattering prefill state.
+
+Kind: fix
+What: skip padded GDN prefill rows when writing the shared null block
+Upstream: vllm-project/vllm#63139 (scatter_states.py only)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the Qwen4 pin includes the upstream null-block mask
+
+--- exported from 56d330a6d (gdn-null-state-scatter); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/ops/scatter_states.py b/model_executor/layers/mamba/ops/scatter_states.py
+index 114b3df57..f7f94cd84 100644
+--- a/model_executor/layers/mamba/ops/scatter_states.py
++++ b/model_executor/layers/mamba/ops/scatter_states.py
+@@ -13,6 +13,7 @@
+ )
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ 
+ 
+ @triton.jit(do_not_specialize_on_alignment=["indices_ptr"])
+@@ -26,6 +27,7 @@
+     row_size: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
+     launch_pdl: tl.constexpr,
++    NULL_BLOCK_ID: tl.constexpr,
+ ):
+     block_idx = tl.program_id(0)
+     batch_idx = tl.program_id(1)
+@@ -37,6 +39,10 @@
+         tl.extra.cuda.gdc_launch_dependents()
+ 
+     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
++    # Padded and dummy rows point at the null block, which every KV cache group
++    # shares: sliding-window attention reads it under mask in place of evicted
++    # blocks, so it must not receive state.
++    mask = mask & (state_idx != NULL_BLOCK_ID)
+     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)
+     tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
+ 
+@@ -78,8 +84,9 @@
+     """Scatter `src` rows into `state` at `indices` (in place).
+ 
+     Equivalent to `state[indices] = src` but non-atomic and bandwidth-bound,
+-    since mamba cache slots are unique per sequence. `gather_initial_states`
+-    is the read-side counterpart.
++    since mamba cache slots are unique per sequence. Rows indexed
++    `NULL_BLOCK_ID` (padded or dummy requests) are skipped, leaving the null
++    block untouched. `gather_initial_states` is the read-side counterpart.
+     """
+     assert state.ndim >= 2
+     assert state.is_cuda or state.is_xpu
+@@ -103,4 +110,5 @@
+         BLOCK_SIZE=block_size,
+         num_warps=8,
+         launch_pdl=current_platform.is_arch_support_pdl(),
++        NULL_BLOCK_ID=NULL_BLOCK_ID,
+     )
