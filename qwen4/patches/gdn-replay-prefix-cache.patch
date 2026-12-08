@@ -12,6 +12,8 @@ With the replay on and a drafter active:
 - the Mamba groups cache only prompt blocks, since a block written during decode holds the post-token-0 state plus
   a ring, not the state at the block end. MambaManager.Params.hq_prompt_only carries the choice (mamba/abstract.py),
   so prefix caching without a drafter keeps caching decode blocks.
+All three follow hq_replay_active(): a layer of the model has _hq_replay_on(), so HQ_GDN_REPLAY=1 left in the
+environment changes nothing for a model without the replay.
 
 RTX 3090 Ti (350 W, gpu-unlock), MODE=mtp SEQS=8 MML=49152 KVM=1700000000 --enable-prefix-caching, stock checkpoint:
 arithmetic QA 65/65; overlap_check.py 0 of 12 answers flagged at 4 streams, 0 of 24 at 8, 0 of 16 with 700-token
@@ -27,26 +29,50 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM's align-mode migration supports a single-block replay state
 
---- exported from 2c89641 (gdn-replay-prefix-cache); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from b7c6a04 (gdn-replay-prefix-cache); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/abstract.py b/model_executor/layers/mamba/abstract.py
-index 7d9bbb8..26c976e 100644
+index 7d9bbb8..3f28d11 100644
 --- a/model_executor/layers/mamba/abstract.py
 +++ b/model_executor/layers/mamba/abstract.py
-@@ -109,6 +109,13 @@
+@@ -103,12 +103,16 @@
+             tp_replicated=self.is_kv_cache_tp_replicated,
+         )
+         checkpoint_alignment = get_kv_cache_checkpoint_alignment(vllm_config)
++        from vllm.model_executor.layers.mamba.gdn.hq_gdn_replay import hq_replay_active
++
+         return MambaManager.layer_config(
+             spec,
+             enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
              num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
              num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
              prefill_checkpoint_alignment=checkpoint_alignment,
 +            # HyperQwen (gdn-replay-prefix-cache): the replay's decode blocks are not cacheable (MambaManager).
-+            hq_prompt_only=(
-+                __import__("os").environ.get("HQ_GDN_REPLAY", "0") == "1"
-+                and vllm_config.num_speculative_tokens > 0
-+                and vllm_config.cache_config.enable_prefix_caching
-+                and not vllm_config.cache_config.use_replayssm
-+            ),
++            hq_prompt_only=vllm_config.cache_config.enable_prefix_caching and hq_replay_active(vllm_config),
          )
  
      def get_attn_backend(self) -> type[AttentionBackend]:
+diff --git a/model_executor/layers/mamba/gdn/hq_gdn_replay.py b/model_executor/layers/mamba/gdn/hq_gdn_replay.py
+index a8a0a2c..7a360a0 100644
+--- a/model_executor/layers/mamba/gdn/hq_gdn_replay.py
++++ b/model_executor/layers/mamba/gdn/hq_gdn_replay.py
+@@ -126,6 +126,16 @@
+         p_b += sb_t
+ 
+ 
++def hq_replay_active(vllm_config) -> bool:
++    """True if a layer of the model runs the replay (HQ_GDN_REPLAY=1 with a drafter, see _hq_replay_on). The prefix
++    cache treats the Mamba state as one block per request only then (gdn-replay-prefix-cache), whatever the env says
++    for models without such layers. Valid once the model is built (its layers register in static_forward_context)."""
++    return any(
++        callable(getattr(layer, "_hq_replay_on", None)) and layer._hq_replay_on()
++        for layer in vllm_config.compilation_config.static_forward_context.values()
++    )
++
++
+ def ring_shapes(num_v_heads: int, head_k_dim: int, head_v_dim: int, num_spec: int, bv: int = BV_DEFAULT):
+     nv = triton.cdiv(head_v_dim, bv)
+     return ((num_v_heads, nv, num_spec, head_k_dim), (num_v_heads, num_spec, head_v_dim),
 diff --git a/v1/core/single_type_kv_cache_manager.py b/v1/core/single_type_kv_cache_manager.py
 index 0894214..a5d9877 100644
 --- a/v1/core/single_type_kv_cache_manager.py
@@ -95,24 +121,22 @@ index 0894214..a5d9877 100644
                  request, num_tokens, retention_interval=retention_interval
              )
 diff --git a/v1/worker/gpu/model_states/mamba_hybrid.py b/v1/worker/gpu/model_states/mamba_hybrid.py
-index ca5fecb..ec6d44b 100644
+index ca5fecb..75d1485 100644
 --- a/v1/worker/gpu/model_states/mamba_hybrid.py
 +++ b/v1/worker/gpu/model_states/mamba_hybrid.py
-@@ -99,6 +99,13 @@
+@@ -99,6 +99,11 @@
          # the postprocess copy machinery, so the per-step src columns and the
          # running state_idx are kept GPU-resident.
          self.prefix_caching = self.cache_config.enable_prefix_caching
 +        # HyperQwen (gdn-replay-prefix-cache): HQ_GDN_REPLAY keeps one state block per request, so a block migration
 +        # copies it verbatim and a crossed boundary has no per-draft state to snapshot (preprocess/postprocess below).
-+        self._hq_replay = (
-+            __import__("os").environ.get("HQ_GDN_REPLAY", "0") == "1"
-+            and vllm_config.num_speculative_tokens > 0
-+            and not self.cache_config.use_replayssm
-+        )
++        from vllm.model_executor.layers.mamba.gdn.hq_gdn_replay import hq_replay_active
++
++        self._hq_replay = hq_replay_active(vllm_config)
          self._mamba_num_accepted_tokens_batch = (
              torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
              if self.prefix_caching and vllm_config.num_speculative_tokens > 0
-@@ -241,6 +248,7 @@
+@@ -241,6 +246,7 @@
              num_reqs,
              BLOCK_SIZE=block,
              MAMBA_BLOCK_SIZE=ctx.block_size,
@@ -120,7 +144,7 @@ index ca5fecb..ec6d44b 100644
          )
  
          ctx.run_fused_precopy(
-@@ -497,6 +505,7 @@
+@@ -497,6 +503,7 @@
          # already holds the post-step advanced count.
          if (
              self.prefix_caching
