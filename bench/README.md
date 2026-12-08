@@ -38,6 +38,7 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 | `act_calib.py` | measurement | GPU, model | 0 | Error that int8 activations add to each linear layer. Picks `INT8_LAYERS`. |
 | `test_qwen4_w4_calibrate.py` | test | CPU, Python stdlib | 0 or 1 | W4 calibration token coverage, collector window sizes and save handshake. |
 | `qwen4/bench/test_lm_head_screen_tp.py` (from repo root) | test | CPU, installed Qwen4 track | 0 or 1 | Target screen selection for an unsharded and a tensor-parallel LM head. |
+| `qwen4/bench/test_spec_adapt.py` (from repo root) | test | CPU, installed Qwen4 track | 0 or 1 | Draft-count rule of `spec-adapt-k`: it follows a text's acceptance, a request's counts do not depend on earlier requests, and the requests of a step share a count. |
 | `test_draft_vocab_stats.py` | test | image, no GPU | 0 or 1 | Offline draft-vocab script tables, held-out corpus coverage, read-only statistics and ordinary ID-list head construction. |
 | `test_gdn_checkpoint_safety.py` | test | CPU, patched vLLM source | 0 or 1 | Default-off GDN dispatch, retention/allocation guards and final-checkpoint geometry. |
 | `test_gdn_multi_checkpoint.py` | test | image, no GPU | 0 or 1 | Real periodic state allocation, worker metadata, hash publication and deep-divergence cache lookup; metadata-only, no model inference. |
