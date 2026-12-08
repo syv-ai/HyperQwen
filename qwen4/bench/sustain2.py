@@ -33,7 +33,10 @@ async def worker(s, wid, t_end):
                         stamps.extend([time.time()] * (c - prev)); prev = c
 async def main():
     t0 = time.time(); t_end = t0 + D
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as s:
+    # limit=0: aiohttp's connector holds 100 connections by default, so streams past the 100th waited for one
+    # (a run with N=128 had 100 requests in flight, PR #499)
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0),
+                                     timeout=aiohttp.ClientTimeout(total=3600)) as s:
         await asyncio.gather(*[worker(s, i, t_end) for i in range(N)])
     w0, w1 = t0 + 15, t_end
     n = sum(w0 <= t <= w1 for t in stamps)
