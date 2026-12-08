@@ -7,14 +7,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 3c66ea300 (moe-align-small); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from f8c81c871 (moe-align-small); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_align.py b/model_executor/layers/fused_moe/hq_moe_align.py
 new file mode 100644
-index 000000000..89521d7da
+index 000000000..67a1d518e
 --- /dev/null
 +++ b/model_executor/layers/fused_moe/hq_moe_align.py
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,134 @@
 +"""Single-CTA moe_align_block_size for small decode batches (topk_ids.numel() <= 128), one Triton launch
 +instead of vLLM's align + count_and_sort pair.
 +
@@ -27,6 +27,7 @@ index 000000000..89521d7da
 +from vllm.triton_utils import tl, triton
 +
 +MAX_NUMEL = 64
++SMALL = 32  # hq_align gives the kernel calls of up to this many routed rows
 +
 +
 +@triton.jit
@@ -89,6 +90,15 @@ index 000000000..89521d7da
 +    return sorted_ids, expert_ids, npost
 +
 +
++def hq_align(topk_ids: torch.Tensor, block_size: int, num_experts: int, pad_sorted_ids: bool = False):
++    """moe_align_block_size's result for ids on a card where the kernel here takes the call, else None (the caller
++    then uses vLLM's op)."""
++    numel = topk_ids.numel()
++    if numel <= SMALL and numel < num_experts:
++        return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++    return None
++
++
 +if __name__ == "__main__":
 +    from vllm import _custom_ops as ops
 +    torch.manual_seed(0)
@@ -140,7 +150,7 @@ index 000000000..89521d7da
 +            res.append(a.elapsed_time(b) / 1000 * 1000)
 +        print("M=%d B=%d  hq %.2f us  vllm %.2f us" % (M, B, res[0], res[1]))
 diff --git a/model_executor/layers/fused_moe/moe_align_block_size.py b/model_executor/layers/fused_moe/moe_align_block_size.py
-index 663475306..2315890a6 100644
+index 663475306..03cfd396e 100644
 --- a/model_executor/layers/fused_moe/moe_align_block_size.py
 +++ b/model_executor/layers/fused_moe/moe_align_block_size.py
 @@ -10,6 +10,10 @@
@@ -154,21 +164,17 @@ index 663475306..2315890a6 100644
  @overload
  def moe_align_block_size(
      topk_ids: torch.Tensor,
-@@ -127,6 +131,17 @@
+@@ -127,6 +131,13 @@
      """
      if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
          raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
-+    if (
-+        _HQ_MOE_ALIGN
-+        and expert_map is None
-+        and not return_scatter_idx
-+        and topk_ids.numel() <= 32
-+        and topk_ids.numel() < num_experts
-+        and topk_ids.is_cuda
-+    ):
-+        from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_moe_align
++    if _HQ_MOE_ALIGN and expert_map is None and not return_scatter_idx and topk_ids.is_cuda:
++        # HyperQwen: hq_align knows which sizes its kernels take; None leaves the call to the op below
++        from vllm.model_executor.layers.fused_moe.hq_moe_align import hq_align
 +
-+        return hq_moe_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++        hq_aligned = hq_align(topk_ids, block_size, num_experts, pad_sorted_ids)
++        if hq_aligned is not None:
++            return hq_aligned
      scatter_idx = None
      if return_scatter_idx:
          scatter_idx = torch.empty(

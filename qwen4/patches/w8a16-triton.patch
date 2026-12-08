@@ -10,14 +10,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from bcc8f0a3e (w8a16-triton); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from cd450cb44 (w8a16-triton); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
 new file mode 100644
-index 000000000..9c8a2eb2c
+index 000000000..1e153bb9a
 --- /dev/null
 +++ b/model_executor/layers/quantization/hq_w8a16_op.py
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,171 @@
 +"""SM86 W8A16 GEMM (int8 weight [N, K], bf16 group scale [N, K // G]) as torch.ops.vllm.hq_w8a16.
 +
 +fp16 tensor-core MMA with fp16 accumulation inside each K-group (activations pre-scaled by 1/128 so
@@ -123,7 +123,6 @@ index 000000000..9c8a2eb2c
 +    (1024, 2048): (32, 4, 4, 3),
 +    (65562, 2048): (32, 1, 4, 2),
 +}
-+_SEMA = os.environ.get("HQ_W8_SEMA", "1") == "1"
 +_COUNTERS: dict = {}
 +
 +
@@ -158,7 +157,7 @@ index 000000000..9c8a2eb2c
 +    M, K = x.shape
 +    N = wq.shape[0]
 +    G = K // scale.shape[1]
-+    if M <= 16 and _SEMA and (N, K) in _SMALL:
++    if M <= 16 and (N, K) in _SMALL:
 +        bn, split, nw, ns = _SMALL[(N, K)]
 +        y = torch.empty(M, N, dtype=x.dtype, device=x.device)
 +        nt = triton.cdiv(N, bn)

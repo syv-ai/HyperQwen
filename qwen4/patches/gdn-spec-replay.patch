@@ -10,7 +10,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstream ReplaySSM covers GDN spec decode
 
---- exported from af78f7d57 (gdn-spec-replay); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from f300c973d (gdn-spec-replay); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/abstract.py b/model_executor/layers/mamba/abstract.py
 index 6d2ccfd8a..7d9bbb8ed 100644
@@ -287,7 +287,7 @@ index 000000000..a8a0a2caa
 +        tr = bench(lambda: hq_gdn_spec_replay(A_log, a, b, dt_bias, q, k, v, rp, rk, rv, rab, cu, ridx, accN))
 +        print(f"N={N}: baseline {tb:.1f} us  replay {tr:.1f} us")
 diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 8a69f8a88..6d4c9d4b3 100644
+index 8a69f8a88..f1637b7f5 100644
 --- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -820,6 +820,10 @@
@@ -333,7 +333,7 @@ index 8a69f8a88..6d4c9d4b3 100644
  
          self.enable_fused_gdn_spec_decode = (
              self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
-+            and not _HQ_GDN_REPLAY
++            and not self._hq_replay_on()
          )
          if self.speculative_config is not None:
              logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
@@ -358,7 +358,7 @@ index 8a69f8a88..6d4c9d4b3 100644
              mixed_qkv_non_spec = None
  
 -        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
-+        if _HQ_GDN_REPLAY and mixed_qkv_spec is not None and len(self.kv_cache) >= 5:
++        if mixed_qkv_spec is not None and self._hq_replay_on():
 +            query_spec, key_spec, value_spec = self._hq_qkv_views(mixed_qkv_spec)
 +        else:
 +            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
@@ -370,7 +370,7 @@ index 8a69f8a88..6d4c9d4b3 100644
  
          # 2.1: Process the multi-query part
 -        if spec_sequence_masks is not None:
-+        if spec_sequence_masks is not None and len(self_kv_cache) >= 5 and _HQ_GDN_REPLAY:
++        if spec_sequence_masks is not None and self._hq_replay_on():
 +            from .hq_gdn_replay import hq_gdn_spec_replay
 +            core_attn_out_spec = hq_gdn_spec_replay(
 +                self.A_log, a_spec, b_spec, self.dt_bias, query_spec, key_spec, value_spec,

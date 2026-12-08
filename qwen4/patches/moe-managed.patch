@@ -67,14 +67,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 19266983f (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from fac6d4d99 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_managed.py b/model_executor/layers/fused_moe/hq_moe_managed.py
 new file mode 100644
-index 000000000..46735a0ce
+index 000000000..6b1b71c0d
 --- /dev/null
 +++ b/model_executor/layers/fused_moe/hq_moe_managed.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,162 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""HyperQwen (moe-managed): the routed experts' weights in CUDA managed memory, so the KV cache can take their room.
 +
@@ -101,6 +101,8 @@ index 000000000..46735a0ce
 +import torch
 +
 +from vllm.logger import init_logger
++from vllm.platforms import current_platform
++from vllm.utils.system_utils import find_loaded_libraries
 +
 +logger = init_logger(__name__)
 +
@@ -125,11 +127,10 @@ index 000000000..46735a0ce
 +    if _runtime is None:
 +        # The runtime torch was built for. A JIT-built extension can map another major next to it (FlashInfer's ops
 +        # link against the system toolkit), and CUDA 12 takes a device index where CUDA 13 takes a location.
-+        major = (torch.version.cuda or "0").split(".")[0]
-+        with open("/proc/self/maps") as maps:
-+            paths = sorted({line.split()[-1] for line in maps if "libcudart.so" in line})
++        major = current_platform.get_cuda_runtime_major()
++        paths = sorted(find_loaded_libraries("libcudart"))
 +        path = next((p for p in paths if os.path.basename(p).startswith(f"libcudart.so.{major}")), None)
-+        if path is None or int(major) < 13:
++        if path is None or major < 13:
 +            raise RuntimeError(
 +                "HQ_MOE_MANAGED=1 is written against the CUDA 13 runtime of the torch wheel: torch here is built "
 +                f"for CUDA {torch.version.cuda} and the process maps {paths or 'no libcudart'}"

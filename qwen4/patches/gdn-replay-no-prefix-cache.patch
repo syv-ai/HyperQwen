@@ -24,10 +24,10 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: the prefix cache's migration carries the replay ring
 
---- exported from ade39b5fe (gdn-replay-no-prefix-cache); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from b16e8ab74 (gdn-replay-no-prefix-cache); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 4f41823bf..683fbb8fc 100644
+index 18c9f5962..33ed53cec 100644
 --- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -1106,6 +1106,14 @@

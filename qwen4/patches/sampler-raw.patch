@@ -15,7 +15,7 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 207f7f93a (sampler-raw); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 4513cca03 (sampler-raw); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/worker/gpu/sample/hq_sampler.py b/v1/worker/gpu/sample/hq_sampler.py
 index cd5be9c6f..1dc42b79c 100644
@@ -74,7 +74,7 @@ index cd5be9c6f..1dc42b79c 100644
      return out
  
 diff --git a/v1/worker/gpu/sample/sampler.py b/v1/worker/gpu/sample/sampler.py
-index f451ff655..964c51486 100644
+index f451ff655..cb6f88d15 100644
 --- a/v1/worker/gpu/sample/sampler.py
 +++ b/v1/worker/gpu/sample/sampler.py
 @@ -41,6 +41,10 @@
@@ -122,16 +122,15 @@ index f451ff655..964c51486 100644
          processed_logits = self.apply_sampling_params(
              logits,
              expanded_idx_mapping,
-@@ -350,6 +362,24 @@
+@@ -350,6 +362,23 @@
              use_fused_sampler,
          )
  
 +    def _hq_sample_raw(self, logits, expanded_idx_mapping, idx_mapping_np, return_logprobs):
 +        """The fast sampler on the raw logits, or None if the batch needs the full processing path."""
 +        st = self.sampling_states
-+        temp = st.temperature.np[idx_mapping_np]
 +        if (
-+            np.any(temp == 0.0)
++            st.any_greedy(idx_mapping_np)
 +            or st.any_explicit_seed(idx_mapping_np)
 +            or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
 +            or np.any(self.hq_proc[idx_mapping_np])

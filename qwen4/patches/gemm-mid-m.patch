@@ -18,13 +18,13 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 5ee122969 (gemm-mid-m); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 6edfc8264 (gemm-mid-m); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/hq_small_linear.py b/model_executor/layers/hq_small_linear.py
-index f9a002296..9a4d84db4 100644
+index 969d15b5d..042a683c4 100644
 --- a/model_executor/layers/hq_small_linear.py
 +++ b/model_executor/layers/hq_small_linear.py
-@@ -2,8 +2,9 @@
+@@ -2,9 +2,12 @@
  
  At small M cuBLAS picks a cutlass GEMM (~20 us at M=2) or a dot+reduce pair (~7-15 us for N=1); this
  single Triton kernel takes a few microseconds. Split-K partials are reduced by the last CTA of each
@@ -34,9 +34,12 @@ index f9a002296..9a4d84db4 100644
 +the same scheme over (M, N) tiles; larger M falls back to F.linear inside the op, so the compiled graph
 +never branches on the batch size.
  """
- import os
++import os
++
+ import torch
+ import torch.nn.functional as F
  
-@@ -71,6 +72,44 @@
+@@ -50,6 +53,44 @@
          tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
  
  
@@ -78,10 +81,10 @@ index f9a002296..9a4d84db4 100644
 +        tl.store(y_ptr + offs_m[:, None] * stride_y + offs_n[None, :], acc.to(y_ptr.dtype.element_ty), mask=mask)
 +
 +
- @triton.jit
- def _small_linear_reduce(ws_ptr, b_ptr, y_ptr, N, stride_y, HAS_BIAS: tl.constexpr, SPLIT: tl.constexpr,
-                          BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr):
-@@ -95,11 +134,57 @@
+ def _counter(w: torch.Tensor, n_tiles: int) -> torch.Tensor:
+     # one semaphore row per weight: concurrent streams never share a weight at the same time
+     key = (w.data_ptr(), w.device.index)
+@@ -60,11 +101,57 @@
      return c
  
  
@@ -141,7 +144,7 @@ index f9a002296..9a4d84db4 100644
      split = 1
      while split < 16 and K // (split * 2) >= bk and K % (split * 2 * bk) == 0:
 diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
-index aa08e609e..93492321f 100644
+index adf13b0c9..d8f09816d 100644
 --- a/model_executor/layers/quantization/hq_w8a16_op.py
 +++ b/model_executor/layers/quantization/hq_w8a16_op.py
 @@ -74,6 +74,43 @@
@@ -188,8 +191,8 @@ index aa08e609e..93492321f 100644
  @triton.jit
  def _hq_cast_kernel(ws_ptr, y_ptr, N, stride_y, BLOCK: tl.constexpr):
      m = tl.program_id(0)
-@@ -106,6 +143,36 @@
- _SEMA = os.environ.get("HQ_W8_SEMA", "1") == "1"
+@@ -105,6 +142,36 @@
+ }
  _COUNTERS: dict = {}
  
 +# tuned on RTX 3090 for 17..256 rows: ((max M, (BLOCK_M, BLOCK_N, SPLIT_K, num_warps, num_stages) or None), ...), None
@@ -225,7 +228,7 @@ index aa08e609e..93492321f 100644
  
  def _counter(wq: torch.Tensor, n: int) -> torch.Tensor:
      key = (wq.data_ptr(), wq.device.index)
-@@ -179,6 +246,21 @@
+@@ -178,6 +245,21 @@
                                          G=G, BLOCK_M=16, BLOCK_N=bn, SPLIT_K=split, K_PER=K // split,
                                          num_warps=nw, num_stages=ns)
          return y
