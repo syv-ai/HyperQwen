@@ -112,16 +112,41 @@ jobs:
       # in the log. No container starts: a runner has no GPU to reserve.
       - name: Compose file resolves
         run: |
+          set -euxo pipefail   # a `config` that fails stops the step, also in front of `tee`
+          # how many arguments the resolved file gives the container
+          args() {
+            awk '/^    command:/ { f = 1; next } f && /^      - / { n++; next } f { exit } END { print n + 0 }' "$1"
+          }
           docker compose version
-          docker compose -f qwen4/docker-compose.yml config
+          docker compose -f qwen4/docker-compose.yml config | tee "$RUNNER_TEMP/default.yaml"
+          # at its defaults the container is told to serve, and nothing else
+          grep -A1 -E '^    command:' "$RUNNER_TEMP/default.yaml" | grep -q -- '- serve$'
+          [ "$(args "$RUNNER_TEMP/default.yaml")" = 1 ]
+          grep -q -E '^    init: true$' "$RUNNER_TEMP/default.yaml"
+          # the shell's CUDA_VISIBLE_DEVICES numbers the host's cards: it stays out of a container with one card
+          CUDA_VISIBLE_DEVICES=1 docker compose -f qwen4/docker-compose.yml config > "$RUNNER_TEMP/cvd.yaml"
+          if grep CUDA_VISIBLE_DEVICES "$RUNNER_TEMP/cvd.yaml"; then exit 1; fi
           MODE=mtp PORT=8001 BIND=0.0.0.0 GPU_COUNT=all MODELS_DIR=/tmp/models VLLM_API_KEY=example K=4 \
-            docker compose -f qwen4/docker-compose.yml config
-          # qwen4/.env: a knob the file lists under `environment` and one it does not both reach the container
-          printf 'SEQS=4\nHQ_PROMPT_LOGPROBS_CHUNK=64\n' > qwen4/.env
+            SERVE_ARGS="--gpu-memory-utilization 0.85" \
+            docker compose -f qwen4/docker-compose.yml config | tee "$RUNNER_TEMP/quick.yaml"
+          grep -q -- '- --gpu-memory-utilization$' "$RUNNER_TEMP/quick.yaml"
+          [ "$(args "$RUNNER_TEMP/quick.yaml")" = 3 ]
+          grep -q -E 'source: /tmp/models$' "$RUNNER_TEMP/quick.yaml"
+          # qwen4/.env: a knob the file lists under `environment` and one it does not both reach the container,
+          # and so does the card to use; MODELS_DIR moves the host's directory
+          printf '%s\n' SEQS=4 HQ_PROMPT_LOGPROBS_CHUNK=64 GPU_COUNT=all CUDA_VISIBLE_DEVICES=1 \
+            MODELS_DIR=/tmp/elsewhere > qwen4/.env
           docker compose -f qwen4/docker-compose.yml config | tee "$RUNNER_TEMP/resolved.yaml"
-          grep -q 'SEQS' "$RUNNER_TEMP/resolved.yaml"
-          grep -q 'HQ_PROMPT_LOGPROBS_CHUNK' "$RUNNER_TEMP/resolved.yaml"
+          grep -q 'SEQS: "4"' "$RUNNER_TEMP/resolved.yaml"
+          grep -q 'HQ_PROMPT_LOGPROBS_CHUNK: "64"' "$RUNNER_TEMP/resolved.yaml"
+          grep -q 'CUDA_VISIBLE_DEVICES: "1"' "$RUNNER_TEMP/resolved.yaml"
+          grep -q -E 'source: /tmp/elsewhere$' "$RUNNER_TEMP/resolved.yaml"
+          grep -q -E 'count: -1$' "$RUNNER_TEMP/resolved.yaml"
           rm qwen4/.env
+
+      # the entrypoint against a stub Hub: the image build runs it too, here it fails before the build starts
+      - name: Entrypoint test
+        run: bash qwen4/bench/test_docker_entrypoint.sh
 
       - uses: docker/setup-buildx-action@v3
 

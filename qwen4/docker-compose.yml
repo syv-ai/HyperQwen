@@ -7,12 +7,18 @@
 #   docker compose -f qwen4/docker-compose.yml run --rm qwen4 prepare    # only fetch the checkpoint
 #
 # The first start fetches the checkpoint (43 GB) into ../models, the directory the venv install uses too, and
-# compiles the kernels into the qwen4-cache volume; a later start does neither. A card runs one mode at a time.
+# compiles the kernels into the qwen4-cache volume; a later start does neither. MODELS_DIR=<host directory> in
+# qwen4/.env puts the checkpoint elsewhere. A card runs one mode at a time.
 #
 # Knobs are serve.sh's. The ones listed under `environment` below pass from the shell, as MODE does above;
-# qwen4/.env (never committed) goes into the container whole, so any other variable goes there. The port is
-# published on 127.0.0.1; BIND=0.0.0.0 serves other machines, and then set VLLM_API_KEY. GPU_COUNT=1 hands the
-# container the first card the runtime lists; to pick another, set GPU_COUNT=all and CUDA_VISIBLE_DEVICES=<index>.
+# qwen4/.env (never committed) goes into the container whole, so any other variable goes there. A variable given
+# in front of `up` is gone at the next `up` without it: what should stay goes into qwen4/.env. The port is
+# published on 127.0.0.1; BIND=0.0.0.0 serves other machines, and then set VLLM_API_KEY. SERVE_ARGS holds
+# arguments for `vllm serve` (SERVE_ARGS="--gpu-memory-utilization 0.85").
+#
+# GPU_COUNT=1 hands the container the first card the runtime lists, as its device 0. To pick another, put
+# GPU_COUNT=all and CUDA_VISIBLE_DEVICES=<index> into qwen4/.env. The shell's CUDA_VISIBLE_DEVICES is not passed
+# on: it numbers the host's cards, and the container that sees one card has only a device 0.
 services:
   qwen4:
     # Built by .github/workflows/docker-image.yml on every push to main. Where the tag cannot be pulled, `up`
@@ -23,6 +29,8 @@ services:
       context: ..
       dockerfile: qwen4/Dockerfile
     ipc: host
+    init: true   # signals reach the fetch and the server, and the warm-up's finished child is reaped
+    command: serve ${SERVE_ARGS:-}
     env_file:
       - path: .env
         required: false
@@ -49,7 +57,6 @@ services:
       - HQ_ATTN_BLOCK
       - VLLM_API_KEY
       - HF_TOKEN
-      - CUDA_VISIBLE_DEVICES
     volumes:
       - ${MODELS_DIR:-../models}:/models
       - qwen4-cache:/cache
@@ -69,7 +76,9 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 3600s   # the first start fetches 43 GB and compiles the kernels before the server answers
+      # the first start fetches 43 GB and compiles the kernels before the server answers; the first probe that
+      # passes ends the period, so a long one costs a started server nothing
+      start_period: 4h
 
 volumes:
   qwen4-cache:
