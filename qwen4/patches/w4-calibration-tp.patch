@@ -3,7 +3,7 @@ Freeze the collector before the save-trigger prefill. Accumulate row-parallel in
 Kind: own
 What: corpus-only W4 calibration and TP sidecar partitions
 Upstream: none
-Cut-against: Qwen4 nightly track after w4-gdn and gemm-mid-m
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: folded into the track's W4 implementation
 
 --- exported from ed91e81 (w4-calibration-tp); regenerate with scripts/export-patch.sh, do not edit ---

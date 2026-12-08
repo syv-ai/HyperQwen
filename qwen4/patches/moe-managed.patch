@@ -67,14 +67,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from c46ef49f8 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 19266983f (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_managed.py b/model_executor/layers/fused_moe/hq_moe_managed.py
 new file mode 100644
-index 000000000..acd92cefc
+index 000000000..46735a0ce
 --- /dev/null
 +++ b/model_executor/layers/fused_moe/hq_moe_managed.py
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,161 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""HyperQwen (moe-managed): the routed experts' weights in CUDA managed memory, so the KV cache can take their room.
 +
@@ -191,11 +191,12 @@ index 000000000..acd92cefc
 +    nbytes = source.numel() * source.element_size()
 +    host = source.view(-1).view(torch.uint8).cpu().numpy()
 +    with torch.cuda.device(source.device):
-+        _require_paging(source.device.index or 0)
++        card = torch.cuda.current_device()  # the tensor's card: the context above selects it
++        _require_paging(card)
 +        block = _ManagedBytes(nbytes)
 +        # written from the host: the pages start in host memory and the card gets copies of what it reads
 +        ctypes.memmove(block.pointer, host.ctypes.data, nbytes)
-+        location = _MemLocation(_CUDA_MEM_LOCATION_TYPE_DEVICE, source.device.index or 0)
++        location = _MemLocation(_CUDA_MEM_LOCATION_TYPE_DEVICE, card)
 +        error = _cudart().cudaMemAdvise(block.pointer, nbytes, _CUDA_MEM_ADVISE_SET_READ_MOSTLY, location)
 +        if error:
 +            raise RuntimeError(f"cudaMemAdvise(read-mostly) failed with CUDA error {error}")
