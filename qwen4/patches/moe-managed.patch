@@ -4,13 +4,20 @@ experts (40 layers x 256 experts x 1.69 MiB: the packed fp4 w13 and w2 and their
 step reads 8 of the 256 experts of a layer.
 
 HQ_MOE_MANAGED=1 (off by default) moves these four tensors of every NVFP4 MoE layer into CUDA managed memory after
-the kernel-format conversion: cudaMallocManaged through ctypes on the libcudart the process has loaded, the bytes
+the kernel-format conversion: cudaMallocManaged through ctypes on the libcudart of torch's CUDA major, the bytes
 written from the host, cudaMemAdvise(SetReadMostly), cudaMemPrefetchAsync to the card, and a tensor over the block
 through __cuda_array_interface__. The parameter objects stay and only their data moves, with the same device,
 dtype, shape and bytes, so no kernel changes. Read-mostly makes the host keep a copy of every page the card holds.
 When an ordinary allocation needs the room (the KV cache, at boot), the driver drops the experts it brought to the
 card longest ago without copying anything back, and a kernel that reads a dropped expert faults it in again from
 the host copy. --kv-cache-memory can then be larger than what the weights leave free.
+
+Two checks at load. The driver has to page managed memory in on demand: without
+cudaDevAttrConcurrentManagedAccess (WSL2, Windows) the mode stops with a message that says so, where the prefetch
+failed with a bare CUDA error 101 (PR #499 report). And the runtime is the libcudart of torch's CUDA major, 13:
+a process can map another one next to it (FlashInfer's JIT-built ops link against the system toolkit, 12.8 on the
+test box), and CUDA 12's cudaMemAdvise and cudaMemPrefetchAsync take a device index where CUDA 13's take a
+location. The first libcudart of the process's map was used before, whichever that was.
 
 On the 3090 (270 W), MODE=conc, one request at a time (SEQS=1), --max-num-batched-tokens 4096, greedy, each prompt
 once with three codes planted at 10%, 50% and 90% of the text and once for a summary of 256 tokens:
@@ -60,14 +67,14 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: upstreamed
 
---- exported from 5d8297926 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from c46ef49f8 (moe-managed); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/model_executor/layers/fused_moe/hq_moe_managed.py b/model_executor/layers/fused_moe/hq_moe_managed.py
 new file mode 100644
-index 000000000..36aac9956
+index 000000000..acd92cefc
 --- /dev/null
 +++ b/model_executor/layers/fused_moe/hq_moe_managed.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,160 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""HyperQwen (moe-managed): the routed experts' weights in CUDA managed memory, so the KV cache can take their room.
 +
@@ -116,8 +123,17 @@ index 000000000..36aac9956
 +def _cudart() -> ctypes.CDLL:
 +    global _runtime
 +    if _runtime is None:
++        # The runtime torch was built for. A JIT-built extension can map another major next to it (FlashInfer's ops
++        # link against the system toolkit), and CUDA 12 takes a device index where CUDA 13 takes a location.
++        major = (torch.version.cuda or "0").split(".")[0]
 +        with open("/proc/self/maps") as maps:
-+            path = next(line.split()[-1] for line in maps if "libcudart" in line)
++            paths = sorted({line.split()[-1] for line in maps if "libcudart.so" in line})
++        path = next((p for p in paths if os.path.basename(p).startswith(f"libcudart.so.{major}")), None)
++        if path is None or int(major) < 13:
++            raise RuntimeError(
++                "HQ_MOE_MANAGED=1 is written against the CUDA 13 runtime of the torch wheel: torch here is built "
++                f"for CUDA {torch.version.cuda} and the process maps {paths or 'no libcudart'}"
++            )
 +        _runtime = ctypes.CDLL(path)
 +        _runtime.cudaMallocManaged.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
 +        _runtime.cudaMemAdvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, _MemLocation]
