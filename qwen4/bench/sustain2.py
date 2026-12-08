@@ -3,6 +3,7 @@ Reports output tokens/s over the measurement window (after a warm-up), counting 
 SPREAD=1 draws each request's length from OUT/2..3*OUT/2, so the streams do not all finish (and re-arrive) at once."""
 import asyncio, aiohttp, json, random, sys, time
 N = int(sys.argv[1]); D = float(sys.argv[2]) if len(sys.argv) > 2 else 90; OUT = int(sys.argv[3]) if len(sys.argv) > 3 else 512
+if D <= 15: sys.exit("sustain2.py: D has to be more than 15 (seconds): the first 15 s are warm-up and are not counted")
 TOPICS = ["a lighthouse", "the sea at night", "a city in winter", "an old library", "a train journey", "a mountain village",
           "a summer storm", "a market at dawn", "a forgotten garden", "a ship's captain", "a jazz club", "a desert crossing"]
 import os
