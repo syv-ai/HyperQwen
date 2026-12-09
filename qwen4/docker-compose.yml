@@ -54,6 +54,8 @@ services:
       - HQ_LM_SCREEN
       - HQ_W4
       - HQ_SPEC_ADAPT
+      - HQ_DFLASH_W8
+      - HQ_DFLASH_SCREEN
       - HQ_ATTN_BLOCK
       - VLLM_API_KEY
       - HF_TOKEN

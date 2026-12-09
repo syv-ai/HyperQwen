@@ -4,7 +4,7 @@
 [Serving](#serving) · [Other cards](#on-other-cards-and-shared-cards) · [Benchmarks](#benchmarks) ·
 [Tried and rejected](#tried-and-rejected) · [← main README](../README.md)
 
-**On an RTX 3090 at 270 W: about 2,820 tok/s over 96 concurrent requests, and for one user 230 tok/s on prose, 400 on math and code and 589 on HumanEval problems (657 with the DFlash2 drafter).**
+**On an RTX 3090 at 270 W: about 2,820 tok/s over 96 concurrent requests, and for one user 230 tok/s on prose, 400 on math and code and 589 on HumanEval problems (692 with the DFlash2 drafter).**
 
 A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `docker/requirements.txt`, so this
 directory carries its own base, patch series, converter, launcher, image and benchmarks. Nothing here touches
@@ -137,8 +137,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 |---|---|
 | the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time, each with up to 2048 tokens of context (80 with a checkpoint that has no int4 sidecar). The KV cache holds 121k tokens: when the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
-| the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 657 tok/s against 589), slower on prose (200 against 230) |
-| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 192 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
+| the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 692 tok/s against 589), slower on prose (208 against 230) |
+| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (18% in `MODE=mtp` with `MML=32768 SEQS=4 KVM=1700000000`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
@@ -167,7 +167,7 @@ Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell 
 | 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2811-2831 tok/s** sustained (64: 2654-2655, 48: 2306-2315, 32: 1911-1914, 24: 1622-1629, 16: 1292-1308). With `HQ_MOE_SHARE=0`: 2740-2759 (64: 2564-2567, 48: 2241, 32: 1880-1884, 24: 1556-1570) |
 | single stream, no speculation (`MODE=conc`) | 184-195 tok/s |
 | single stream, MTP head (`MODE=mtp`), streamed, greedy | prose 230-231 tok/s, math 400, code 408 (1.67 / 4.79 / 4.25 tokens per step), TTFT ~80 ms; HumanEval problems 589, GSM8K 472 |
-| single stream, DFlash2 drafter (`MODE=dflash`), streamed, greedy | prose 200-201 tok/s, math 447-451, code 393-395 (1.78 / 5.68 / 4.46 tokens per step); HumanEval problems 657, GSM8K 524 |
+| single stream, DFlash2 drafter (`MODE=dflash`), streamed, greedy | prose 206-209 tok/s, math 449-452, code 435-437 (1.75 / 5.52 / 4.78 tokens per step); HumanEval problems 692, GSM8K 544 |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65 one question at a time; with 32 or 65 at a time one borderline question (350, answered 310) flips in about one run in five, with `moe-share` and without; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections); with 20-96 unrelated texts in every step the NLL of 343k tokens stays within 0.002 of the unshared router's (`moe-share`) |
 
 **If you serve `MODE=mtp` to more than one request at a time, update to `gdn-replay-conv-window`** (2026-12-07).
@@ -213,25 +213,26 @@ with on a plain 3090.
 
 One request at a time, greedy, on the four prompts of the [qwen4_fast](https://github.com/chenwainuo/qwen4_fast)
 board (256 new tokens) and on its HumanEval-164 and GSM8K-200 runs (512 new tokens, thinking off), with
-`bench/board.py` and `bench/suites.py` on the 3090 at 270 W, 2026-12-08. A cell is decode tok/s with the tokens
+`bench/board.py` and `bench/suites.py` on the 3090 at 270 W, 2026-12-08 (the two DFlash2 columns 2026-12-09, with
+`dflash2-draft-fast`). A cell is decode tok/s with the tokens
 per step in parentheses; a suite cell is the number solved, then the mean of the problems' rates and the fastest
 problem, with the tokens per step of the whole suite. The last column is what qwen4_fast publishes for an RTX
 3090 with its own engine and 3-bit experts (`BENCHMARK_REPORT.md`, 2026-12-08), not a run of ours:
 
 | workload | `MODE=mtp` | `MODE=dflash` | MTP, 2 drafts in every step (`ADAPT=0`) | DFlash2, 7 drafts in every step (`ADAPT=0`) | qwen4_fast, published |
 |---|---|---|---|---|---|
-| prose essay | 288.6 (2.31) | 234.1 (2.21) | 303.3 (2.21) | 223.3 (2.35) | 205.0 (2.52) |
-| quicksort with comments | 424.2 (3.94) | 437.8 (4.57) | 357.8 (2.61) | 470.2 (4.92) | 304.9 (3.85) |
-| 20 JSON records | 465.0 (4.74) | 442.1 (4.65) | 381.9 (2.78) | 443.5 (4.65) | 410.5 (5.12) |
-| a rename in a 30-line file, 212 tokens | 625.9 (7.07) | 700.9 (7.57) | 391.1 (2.94) | 702.2 (7.57) | 606.1 (7.89); 654.2 with its prompt lookup |
-| the same four with thinking on | 303.4 / 371.4 / 380.2 / 511.0 | 282.9 / 406.1 / 331.3 / 481.7 | 316.4 / 329.2 / 339.7 / 383.0 | 269.0 / 366.3 / 321.6 / 507.1 | 290.7 / 337.5 / 325.3 / 459.8 |
-| HumanEval-164 | 151/164, 588.6, 702.5 (6.34) | 152/164, 656.9, 807.6 (6.77) | 149/164, 386.2, 425.7 (2.87) | 152/164, 658.5, 821.9 (6.77) | 149/164, 563.7, 640.0 (7.17) |
-| GSM8K-200 | 194/200, 471.6, 611.7 (4.49) | 196/200, 523.7, 766.4 (5.10) | 193/200, 369.0, 405.3 (2.70) | 196/200, 528.4, 766.7 (5.21) | 196/200, 463.7, 591.5 (5.82) |
+| prose essay | 288.6 (2.31) | 263.6 (2.37) | 303.3 (2.21) | 244.0 (2.44) | 205.0 (2.52) |
+| quicksort with comments | 424.2 (3.94) | 451.4 (4.49) | 357.8 (2.61) | 474.7 (4.74) | 304.9 (3.85) |
+| 20 JSON records | 465.0 (4.74) | 451.1 (4.49) | 381.9 (2.78) | 450.7 (4.49) | 410.5 (5.12) |
+| a rename in a 30-line file, 212 tokens | 625.9 (7.07) | 737.3 (7.57) | 391.1 (2.94) | 734.6 (7.57) | 606.1 (7.89); 654.2 with its prompt lookup |
+| the same four with thinking on | 303.4 / 371.4 / 380.2 / 511.0 | 299.2 / 397.1 / 366.9 / 535.2 | 316.4 / 329.2 / 339.7 / 383.0 | 300.6 / 418.4 / 364.0 / 531.5 | 290.7 / 337.5 / 325.3 / 459.8 |
+| HumanEval-164 | 151/164, 588.6, 702.5 (6.34) | 153/164, 691.5, 845.2 (6.77) | 149/164, 386.2, 425.7 (2.87) | 153/164, 694.9, 856.6 (6.77) | 149/164, 563.7, 640.0 (7.17) |
+| GSM8K-200 | 194/200, 471.6, 611.7 (4.49) | 196/200, 544.2, 811.9 (5.08) | 193/200, 369.0, 405.3 (2.70) | 195/200, 557.4, 806.7 (5.22) | 196/200, 463.7, 591.5 (5.82) |
 
 Without a drafter every row is 194 tok/s: a step takes 5.15 ms and yields one token, and a prompt
 is read at 5,854 / 5,677 tok/s (2,048 / 8,192 tokens; qwen4_fast publishes 5,337 / 5,197). With the MTP head a step
 takes about 6.0 ms and 0.72 ms more per draft token (a row to verify and a pass of the head), with DFlash2 about
-7.5 ms and 0.42 ms more per draft token (a row to verify; the drafter makes all seven in one pass). What decides
+7.0 ms and 0.43 ms more per draft token (a row to verify; the drafter makes all seven in one pass). What decides
 a cell is how many of the drafts the target keeps, and that depends on the text: of eight tokens the MTP head
 drafts in a step it keeps 1.3 on prose and 4.7 on code. So `MODE=mtp` and `MODE=dflash` pick the number of drafts
 per step from how the request's own drafts fared (`spec-adapt-k`): few on prose, all of them on code and copies.
@@ -301,8 +302,13 @@ services went into swap during the boot. Size the host by its free memory.
 A larger prefill chunk reads a prompt a little faster. With `--max-num-batched-tokens 4096` at the end of the
 serve line (`serve.sh` passes 1024) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
 prompt in `MODE=mtp` after 0.56-0.60 s instead of 0.67-0.82, and 0.56 GB less of the card stay free (0.66 GB in
-`MODE=mtp`); the NLL of the mixed eval set is 1.5643 against 1.5632. 8192 failed on its first request and was not
-looked into.
+`MODE=mtp`); the NLL of the mixed eval set is 1.5643 against 1.5632. Measured again on the 3090 (2026-12-09,
+`MODE=mtp`): prompts of 1.5k / 2.5k / 3.5k tokens start to answer after 0.26 / 0.41 / 0.56 s instead of 0.32 /
+0.48 / 0.66, and with `MML=32768` an 8k-token prompt is read at 6,290 tok/s against 5,420-5,470 and a 26k-token one
+at 6,040-6,070 against 5,180-5,220, for 0.81 GB more of the card (22.8 of 24 GB in use; 23.0 in `MODE=dflash`
+before `dflash2-draft-fast` took 0.2 GB off its drafter, and the times are the same there). 2048 gives about
+half of that for 0.33 GB. 8192 does not fit next to the single-stream defaults: its first prompt runs out of
+memory and the engine stops.
 
 Several long prompts at once, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that
 `MODE=conc` takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256
@@ -322,9 +328,11 @@ The `mtp` rows with four streams were measured before `gdn-replay-conv-window`: 
 not change the work of a step), and their answers were not checked.
 On the 3090 with this page's defaults (2026-12-08): `MODE=mtp` with `MML=32768 SEQS=4 KVM=1600000000` answers a
 26k-token prompt after 5.0 s at 259-262 tok/s, takes four 13k-token prompts at once, and `overlap_check.py 6000 2
-2` flags none of 4 answers. `MODE=dflash` with `MML=32768 KVM=1500000000` (holds 105k tokens): 4.8 s, 191-193
-tok/s at 1.79 tokens per step (179-181 before `gdn-null-state-scatter`, when the drafts past the drafter's
-window were rejected), two 13k-token prompts at once, none of 4 flagged.
+2` flags none of 4 answers. `MODE=dflash` with `MML=32768 KVM=1500000000` (holds 105k tokens): 4.8 s, then
+247-251 tok/s at 2.36 tokens per step and 9.4-9.6 ms a step (2026-12-09, with `dflash2-draft-fast`; the summary
+is another text than the day before, when it ran at 191-193 tok/s with 1.79 tokens per step, and at 179-181 before
+`gdn-null-state-scatter`, when the drafts past the drafter's window were rejected), two 13k-token prompts at once,
+none of 4 flagged.
 
 ## Stack
 
@@ -387,6 +395,7 @@ re-export and may be edited; the hunks may not.
 | dflash2-drafter | a DFlash drafter on Qwen4: the model hands out the five hidden states the drafter reads (the one-stream attention input of layers 20, 24, 28, 32 and 36, which each layer computes anyway), and `dflash` joins the drafter methods Qwen4 accepts. vLLM's DFlash2 speculator, its candidate selector and its sliding-window cache are used as they are | `MODE=dflash` |
 | spec-adapt-k | the number of tokens a step drafts follows how the request's own drafts fared. Per request and draft position it keeps a running estimate of how often that draft is accepted, and drafts the count with the most expected tokens per unit of step time; after three steps that kept every draft it looks one draft further, then two. A request's state starts the same every time, so greedy answers repeat to the last bit as with a fixed count. Every count of the range gets its CUDA graphs: the verify step of 1 + k rows and the MTP head's k passes. It is refused at boot next to `num_speculative_tokens_per_batch_size` and with data parallelism. On the 3090 in `MODE=mtp`: HumanEval problems at 589 tok/s against 386 with two drafts in every step, prose at 230-231 against 233 | `HQ_SPEC_ADAPT` (0; `serve.sh`: `ADAPT`, 0.15 in `MODE=mtp`, 0.065 in `MODE=dflash`) |
 | gdn-replay-prefix-cache | fix for gdn-spec-replay: prefix caching in `MODE=mtp` and `MODE=dflash`. The prefix cache's block migration assumed one state block per draft token and did not carry the replay ring, so a migrated request's answer came back corrupted (3 of 12 and 1 of 12 answers flagged in two PR #499 reports). A migration now copies the page with its rings and keeps `num_accepted`, and the Mamba groups cache only prompt blocks when a drafter is active. With `--enable-prefix-caching`: `overlap_check.py` 0 of 12, 0 of 24 and 0 of 16 flagged with cache hits, a 41k-token prompt answers after 0.05 s instead of 5.5 s | none |
+| dflash2-draft-fast | the two parts of a DFlash2 draft that only move bytes. The drafter's 16 candidates per draft position come from the LM head's screen (`lm-head-screen`: each row's exact top-k) instead of seven rows through the whole int8 head and a top-k over 7 x 248k logits, and its 20 projections (0.47 GB in bf16) are rounded to int8 when it is loaded, one scale per output row and 128 inputs, and run through `hq_w8a16`. No kernel of the target changes, and the target verifies every draft as before. On the 3090 in `MODE=dflash`, against both off: HumanEval problems at 692 tok/s against 659 and GSM8K at 544 against 525, with the same tokens per step (6.77, and 5.08 against 5.10) and scores (153 and 152 of 164, 196 of 200 in both); 200 prompts of prose, code and Danish (`bench/al3.py`) at 218 tok/s against 210 with 2.10 against 2.11 tokens per step; a step with seven drafts takes 10.0 ms instead of 10.5, and the drafter 0.2 GB less of the card. With both off the answers are those of before to the last bit | `HQ_DFLASH_SCREEN` (1), `HQ_DFLASH_W8` (0; `serve.sh`: 1 in `MODE=dflash`) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -542,6 +551,9 @@ What the recipe sets, and why:
   `HQ_GDN_REPLAY=1` and the drafter named by `DRAFT`. The drafter runs on vLLM's FLASH_ATTN backend with a bf16
   cache of its own, which the speculative config has to say (`attention_backend`, `kv_cache_dtype`): the target's
   cache is fp8 on the sparse-attention backend.
+  The drafter's projections are int8 (`HQ_DFLASH_W8=1`, which `serve.sh` sets; `HQ_DFLASH_W8=0` keeps them bf16) and
+  its candidates come from the LM head's screen (`HQ_DFLASH_SCREEN=0` takes them from the whole head):
+  `dflash2-draft-fast`, about 4% more tokens per second with the same drafts kept.
   The drafter's window of 2,048 tokens sits in the same KV cache: the default 700 MB hold 19,005 tokens of context
   (27,679 in `MODE=mtp`).
   vLLM's adaptive verification (`enable_adaptive_verification`), which would verify fewer rows where the drafter
@@ -603,6 +615,10 @@ From the PR #499 field reports:
   ask for 512 tokens, so they finish and re-arrive together; `SPREAD=1` draws each length from 256-768.
 - `al_eval.py 0`: tokens per verify step and tok/s per category (prose, math, code), from `/metrics`, for either
   drafter.
+- `al3.py`: tokens per verify step over 200 greedy prompts (120 of English prose, 40 of code in eight languages,
+  40 of Danish prose; 60k tokens, about five minutes), with the standard error over prompts. `al_eval.py`'s eight
+  prompts move by several percent when a step's last bits change; this sample tells two drafter settings apart
+  to about 1%.
 - `board.py [think]`: one request at a time on four prompts (an essay, quicksort, JSON records, a small edit),
   greedy, 256 tokens: tokens per step and drafts per step, decode tok/s, ms per step, first token.
   `suites.py humaneval FILE` and `suites.py gsm8k FILE`: HumanEval-164 and GSM8K-200 with their scores. HumanEval
@@ -616,6 +632,9 @@ From the PR #499 field reports:
   does not count that run, and `suites.py` repeats that chunk of problems, for at most `WAIT_S` s (600) of a run.
 - `test_spec_adapt.py`: the draft-count rule of `spec-adapt-k` on the CPU, without a model: it follows a text's
   acceptance, a request's counts do not depend on what ran before it, and two requests of a step share a count.
+- `test_dflash2_draft_fast.py`: `dflash2-draft-fast` on the card, without a server: the drafter's candidates from
+  the LM head's screen are the head's top-k in the head's order, and a projection rounded to int8 answers within
+  the rounding error of the bf16 one (0.7%).
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
 - `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses,
   `CONC=24` asks 24 questions at a time). `eval_nll.py` scores each file in windows of the server's context
@@ -822,7 +841,14 @@ moves.
   (Marlin 22.5) but needs a second weight copy for more tokens, and the tensor-core versions lose to int8 at 2+ tokens.
 - Serving the full LM head from the screen's nibble planes, to drop Marlin's copy (0.5 GB): 1.27 ms at 48 tokens
   against Marlin's 0.75 ms.
-- Probabilistic MTP drafting (`draft_sample_method`): acceptance the same as greedy drafting at T=0.7.
+- Probabilistic MTP drafting (`draft_sample_method`): acceptance the same as greedy drafting at T=0.7. Again on
+  2026-12-09 with the draft head's screen returning its best 2, 4, 8 or 20 tokens to sample from (T 0.7, top_p
+  0.8, top_k 20, four seeds a prompt): prose 1.62-1.64 tokens per step against 1.66 with the head's best token,
+  math 4.74 against 5.02, code 3.90 against 3.99. The target's nucleus is narrower than the draft's distribution.
+- The DFlash2 drafter's candidates from the 64k rows of the MTP draft vocabulary instead of the whole head: 0.3 ms
+  less per step, but the target keeps fewer drafts (HumanEval 6.59 tokens per step against 6.77, GSM8K 4.97
+  against 5.08), so the rates are the same (691 against 694 and 554 against 549 tok/s, one session), and on text
+  outside that vocabulary it loses (Chinese 1.44 tokens per step against 1.84, 180 tok/s against 211).
 - One launch for HC down + up, with the up CTAs prefetching their weights and spinning on a ready counter:
   12.3 us per site against 11.9 for the two kernels.
 - fp8 (e4m3) GDN state: Triton has no e4m3 conversion on SM86; int8 with per-64 scales is as good as bf16 anyway.

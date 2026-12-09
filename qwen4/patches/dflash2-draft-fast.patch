@@ -1,0 +1,182 @@
+A DFlash2 draft of seven tokens takes 1.8 ms on an RTX 3090, ahead of a verify step of about 6 ms, and two parts
+of it only move bytes.
+
+Candidates. The drafter takes the 16 best tokens of each draft position from the target's LM head: seven rows
+through the int8 head (0.5 GB) are 0.60 ms, and a top-k over 7 x 248k logits follows. The head's screen
+(lm-head-screen) gives each row's exact top-k from a 4-bit bound over half the bytes and an exact rescore of the
+rows that can still be among them, so compute_candidates asks the screen when the target head has one
+(HQ_LM_SCREEN=1 on one GPU). HQ_DFLASH_SCREEN=0 takes the full head as before.
+
+Projections. The drafter's qkv, o, gate/up and down projections (20 weights, 0.47 GB in bf16) are bound by
+memory bandwidth at its 8 rows. HQ_DFLASH_W8=1 rounds them to int8 when the drafter is loaded, one scale per
+output row and 128 inputs, and runs them through hq_w8a16. us per call at 8 rows, bf16 -> int8: qkv 2560x2048
+18.1 -> 7.9, o 2048x2048 17.1 -> 7.4, gate/up 12288x2048 62.9 -> 41.1, down 2048x6144 45.9 -> 21.0. hq_w8a16
+gets small-row configs for the two shapes no weight of Qwen4 has (qkv and down); the other two use the entries
+the target's weights of that shape already have, so no kernel of the target changes. The drafter's fc (it reads
+the target's hidden states, which no norm bounds, and hq_w8a16 adds each group of 128 products in fp16) and its
+fused context K/V projection stay bf16.
+
+Neither changes what the target accepts or samples: every draft token is verified as before.
+
+On the 3090 at 270 W in MODE=dflash, both knobs off -> the launcher's setting (screen and int8), greedy, 2026-12-09:
+HumanEval-164 659.3 -> 691.5 tok/s (mean of the problems' rates) at 6.769 -> 6.767 tokens per step and 10.77 ->
+10.26 ms a step, 152 -> 153 solved; GSM8K-200 524.8 -> 544.2 tok/s at 5.103 -> 5.081 tokens per step, 196 solved in
+both; 200 prompts of prose, code and Danish (bench/al3.py, 59k tokens) 210 -> 218 tok/s at 2.108 -> 2.102 tokens per
+step; 22,816 -> 22,600 MiB in use. The screen alone: HumanEval 674.6 tok/s, GSM8K 532.0. With both off,
+repeat_check.py returns the answers saved before the patch to the last bit and the same kernels are compiled; at
+the launcher's setting some drafts differ, a step then groups other tokens, and three of its seven prompts part ways
+within 48 tokens, as they do between MODE=mtp and MODE=dflash (each prompt's 12 runs are identical, arithmetic QA
+65/65). MODE=mtp and MODE=conc are untouched: their saved answers come back to the last bit.
+
+Kind: feature
+What: DFlash2 drafter: candidates from the LM-head screen (`HQ_DFLASH_SCREEN`), int8 projections (`HQ_DFLASH_W8`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 562ad2446 (dflash2-draft-fast); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w8a16_op.py b/model_executor/layers/quantization/hq_w8a16_op.py
+index dfc8361ac..545d0e117 100644
+--- a/model_executor/layers/quantization/hq_w8a16_op.py
++++ b/model_executor/layers/quantization/hq_w8a16_op.py
+@@ -130,6 +130,10 @@
+     (2048, 2048): (32, 4, 4, 2),
+     (1024, 2048): (32, 4, 4, 3),
+     (65562, 2048): (32, 1, 4, 2),
++    # the DFlash2 drafter's qkv and down projections, at its 8 rows (dflash2-draft-fast); no weight of Qwen4 has
++    # these shapes, and the drafter's other two (2048x2048, 12288x2048) share the entries above with it
++    (2560, 2048): (64, 4, 4, 2),
++    (2048, 6144): (64, 4, 4, 3),
+ }
+ _COUNTERS: dict = {}
+ 
+diff --git a/model_executor/models/hq_dflash2.py b/model_executor/models/hq_dflash2.py
+new file mode 100644
+index 000000000..c5f2e3689
+--- /dev/null
++++ b/model_executor/models/hq_dflash2.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (dflash2-draft-fast): the two bandwidth costs of a DFlash2 draft on SM86.
++
++A draft of 7 tokens takes 1.8 ms on an RTX 3090, next to a verify step of 6 ms. Two parts of it only move bytes:
++
++1. Candidates. The drafter takes the `selector_top_k` (16) candidates of each position from the target's LM head:
++   7 rows through the int8 head (0.5 GB) are 0.60 ms, and a top-k over 7 x 248k logits follows. The LM-head screen
++   (hq_lm_screen) returns each row's exact top-k logits from a 4-bit bound over half the bytes and an exact rescore
++   of the rows that can still be among them. HQ_DFLASH_SCREEN (1): use the target head's screen when it has one.
++2. Projections. The drafter's bf16 projections (0.47 GB) are bandwidth-bound at its 8 rows. HQ_DFLASH_W8=1 rounds
++   them to int8, one scale per output row and 128 inputs, and runs them through hq_w8a16.
++
++Neither changes what the target accepts or samples: every draft token is verified as before.
++"""
++import os
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++from vllm.model_executor.layers.logits_processor import _topk
++
++logger = init_logger(__name__)
++GS = 128  # inputs per scale, hq_w8a16's group
++_SCREEN = os.environ.get("HQ_DFLASH_SCREEN", "1") == "1"
++
++
++class _W8Method:
++    """`quant_method` of a projection kept as int8 rows and bf16 group scales."""
++
++    def apply(self, layer, x, bias=None):
++        shp = x.shape
++        y = torch.ops.vllm.hq_w8a16(x.reshape(-1, shp[-1]), layer._hq_wq, layer._hq_ws)
++        if bias is not None:
++            y = y + bias
++        return y.reshape(*shp[:-1], y.shape[-1])
++
++
++def _to_w8(layer) -> None:
++    w = layer.weight.data
++    n, k = w.shape
++    wf = w.float().view(n, k // GS, GS)
++    s = (wf.abs().amax(-1).clamp_min_(1e-12) / 127.0).to(torch.bfloat16)
++    q = torch.round(wf / s.float().unsqueeze(-1)).clamp_(-127, 127)
++    layer._hq_wq = q.to(torch.int8).view(n, k).contiguous()
++    layer._hq_ws = s.contiguous()
++    layer.quant_method = _W8Method()
++    layer.weight.data = w.new_empty(0)
++
++
++def setup(model) -> None:
++    """Once the drafter's weights are loaded and its fused context K/V weight is built from them."""
++    if os.environ.get("HQ_DFLASH_W8", "0") != "1":
++        return
++    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 6):
++        return
++    from vllm.model_executor.layers.quantization import hq_w8a16_op  # noqa: F401  registers the op
++
++    n = 0
++    for layer in model.model.layers:
++        attn, mlp = layer.self_attn, layer.mlp
++        for lin in (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj):
++            w = lin.weight
++            if type(lin.quant_method) is UnquantizedLinearMethod and w.dim() == 2 and w.shape[1] % GS == 0:
++                _to_w8(lin)
++                n += 1
++    torch.cuda.empty_cache()
++    logger.info("HQ_DFLASH_W8: %d drafter projections as int8", n)
++
++
++def candidates(model, hidden_states: torch.Tensor, k: int):
++    """(ids [M, k], logits [M, k]) as LogitsProcessor.get_top_k_tokens returns them, or None: no screen to use."""
++    from vllm.model_executor.layers.quantization.hq_lm_screen import MAXK, MAXM
++
++    scr = getattr(model.lm_head, "_hq_screen", None) if _SCREEN else None
++    lp = model.candidate_logits_processor
++    if scr is None or k > MAXK or lp.scale <= 0.0:
++        return None
++    hs = hidden_states.contiguous()
++    m = hs.shape[0]
++    if m <= MAXM:
++        logits = scr(hs, k, torch.float32)
++    else:
++        logits = torch.cat([scr(hs[i:i + MAXM], k, torch.float32) for i in range(0, m, MAXM)])
++    lp._mask_outside_vocab(logits, model.lm_head)
++    values, ids = _topk(logits, k)
++    if lp.scale != 1.0:
++        values = values * lp.scale
++    if lp.soft_cap is not None:
++        values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
++    return ids.to(torch.int64), values
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+index 28a445fed..54bc86632 100644
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -15,6 +15,7 @@
+ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+ 
++from . import hq_dflash2  # HyperQwen (dflash2-draft-fast)
+ from .qwen3_dflash import (
+     DFlashQwen3DecoderLayer,
+     DFlashQwen3ForCausalLM,
+@@ -567,9 +568,18 @@
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        top_k = self.model.candidate_selector.top_k
++        # HyperQwen (dflash2-draft-fast): the exact top-k from the LM-head screen
++        screened = hq_dflash2.candidates(self, hidden_states, top_k)
++        if screened is not None:
++            return screened
+         return self.candidate_logits_processor.get_top_k_tokens(
+-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
++            self.lm_head, hidden_states, top_k
+         )
+ 
++    def process_weights_after_loading(self) -> None:
++        super().process_weights_after_loading()
++        hq_dflash2.setup(self)  # HyperQwen (dflash2-draft-fast): int8 projections
++
+ 
+ EntryClass = DFlash2Qwen3ForCausalLM
