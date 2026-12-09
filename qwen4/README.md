@@ -138,7 +138,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time (80 with a checkpoint that has no int4 sidecar), each with up to 2048 tokens of context. The requests share the KV cache: 96 at a time have about 560 tokens each, prompt and answer together, 48 have 3k and 16 have 13k ([Streams and context](#streams-and-context)). When the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 692 tok/s against 589), slower on prose (208 against 230) |
-| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
+| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) Past 320k tokens: `HOST_KV=11` in front of the `conc` line keeps the context's K/V in 11 GiB of host memory, for one request of up to 1M tokens (a 1M-token prompt starts to answer after 295 s) |
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (18% in `MODE=mtp` with `MML=32768 SEQS=4 KVM=1700000000`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
@@ -308,7 +308,82 @@ at 10%, 50% and 90% of the text all three came back at 126k and 158k tokens in `
 `MODE=conc`. 320k tokens is what fits on a 24 GB card next to the weights: with an `MML` the cache cannot hold,
 vLLM refuses the boot and prints the largest `MML` it could serve.
 
-**Past 320k tokens, up to the model's 1M: `HQ_MOE_MANAGED=1`.** 16.9 GiB of the 20.2 GiB of weights are the routed
+**Past 320k tokens, up to the model's 1M: `HOST_KV`.** What runs out on the card is the attention K/V: 512 bytes
+per token in each of the 20 attention layers, 10 GiB for 1M tokens next to 20.2 GiB of weights. With
+`HOST_KV=<GiB>` in front of the serve line the K/V are kept in that much pinned host memory, and the card keeps
+what finds them and what a step reads: the index that the sparse attention searches (32 bytes per token and
+layer, 0.64 GB at 1M tokens), the GDN state, the pages being written and, for each layer, a buffer of the rows
+read last. A decode step takes its rows from that buffer and fetches the ones that are not in it; a prefill chunk
+gathers the rows its queries selected. The weights stay on the card and nothing pages.
+
+    HOST_KV=11 MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh
+
+11 GiB hold 1,153k tokens, so one request can have the model's 1,048,576; a smaller pool gives a shorter limit
+(100,000 tokens per GiB, `MML` overrides). With `HOST_KV` the launcher serves one request at a time (`SEQS=1`),
+keeps 1.5 GB of KV cache on the card, reads prompts in chunks of 4096 tokens and names the batch sizes that get a
+CUDA graph (vLLM's own list for one request at a time would leave a short prompt without one). On the 3090, one
+request at a time, greedy summaries of 600 tokens:
+
+| in front of the serve line | prompt tokens | first token after | decode | most of the card's 24,576 MiB in use |
+|---|---|---|---|---|
+| `HOST_KV=11`, `MODE=conc` | 300k / 500k / 1,000k | 58 / 113 / 295 s | 154 / 148 / 129 tok/s | 23,552 MiB |
+| `HOST_KV=6`, `MODE=mtp` (up to 524,288 tokens) | 300k / 500k | 63 / 124 s | 215 / 211 tok/s | 23,574 MiB |
+
+A 1M-token prompt starts to answer after 295 s where `HQ_MOE_MANAGED=1` (below) takes 825, and is then decoded at
+129 tok/s instead of 27-35.
+
+Twelve codes planted at even distances in the prompt, with the question for all of them at its end, come back
+under their archives' names at 300k, 400k and 1M tokens in `MODE=conc` and at 300k and 400k in `MODE=mtp`.
+At 500k tokens ten of the twelve come back, and the two that are missing are the same with the tier in
+`MODE=conc` and with all of the K/V on the card (`HQ_MOE_MANAGED=1 MML=524288`: the same answer and the same
+log-probabilities, to the last bit). `MODE=mtp` returns eleven there, and ten with prefix caching. That miss is
+the model's on that text, not the tier's. The arithmetic QA is 65/65 in both modes with the tier.
+
+The answers are the card's own. With the same chunk size, the log-probabilities of every token of an answer and
+of the five likeliest alternatives of each are the same to the last bit with the K/V on the card and with most
+of them in host memory: at 300k tokens against a boot without the tier (chunks of 1024: a 276-token summary and
+the list of twelve codes), at 500k tokens against `HQ_MOE_MANAGED=1` with all of the K/V on the card (chunks of
+4096: the list of codes), and in `MODE=mtp` at 90k tokens against a boot with everything on the card and at 300k
+and 500k between card caches of 1.2, 1.4 and 1.5 GB.
+The 4096-token chunk that the launcher sets with `HOST_KV` changes the last bits, as it does without the tier
+(below): `repeat_check.py` against a default boot differs in one of 21 checks, the log-probabilities behind its
+prompt of two 1024-token chunks. An answer does not depend on the requests the server had before it.
+
+What it costs. Host memory: the server's processes hold 48.0 GiB with the 11 GiB pool and 37.3 without it, and
+vLLM refuses the boot when the pool does not fit what the host has free. Short requests: behind a one-line prompt
+`MODE=conc` decodes 185 tok/s with the tier and 194 without, and the first token comes after 92 ms instead of 75.
+With a pool of 11 or 12 GiB a step took three times as long for the first 15 to 30 s after the server answered
+(a one-line prompt at 57 tok/s) and then not again; with 6 GiB it did not show, and we have not found the cause.
+And by default it is one request at a time. `SEQS=4` in front serves several long prompts next to each other
+while the pool holds them: four prompts of 150k to 180k tokens with six planted codes each, sent together, all
+came back complete. They are read one after the other (first tokens after 27, 56, 88 and 121 s); a request that
+is already answering gets one token per chunk of another's prompt, 1 tok/s, and 124-134 tok/s once the prompts
+are read.
+
+`MODE=mtp` takes `HOST_KV` up to 524,288 tokens (90,000 per GiB: `HOST_KV=6`). The MTP layer, the bf16 GDN state
+and the drafts take 1.2 GB more of the card than `MODE=conc`: with that mode's settings a 300k-token prompt left
+400 MiB of the card free and a 1M-token prompt killed the engine. So the launcher stops at half the length,
+keeps 1.2 GB of KV cache on the card and leaves out the LM head's screen (0.5 GB; `HQ_LM_SCREEN=1` puts it
+back), which is how PR #512 ran it. A step drafts up to 3 tokens, not 8: the tier's pages have no room for the
+replay ring (`HQ_GDN_REPLAY=0`: a GDN state block per draft token), and on SM86 the kernel that resolves which
+rows are on the card has shared memory for 3 drafts (`K=4` is refused). A one-line prompt has its first token
+after 0.11 s. With `--enable-prefix-caching` after the line, a 500k-token text that was read once (127 s)
+answers the next question about it after 0.8 s; as without the tier, the answers of a boot with the flag differ
+in the last bits from those of a boot without it. `MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
+
+The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
+1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock
+prefill staging, which copies every page of a request to the card for every layer of every chunk, gathers in
+slices and reuses one buffer instead of running out of memory. `hisparse-prefill-rows` stages the rows a chunk's
+queries selected instead. Past 500k tokens that is about 300,000 rows a call whatever the length, 32% of the
+request's rows at 860k, and the 1M-token prompt is read in 295 s instead of 348, to the same answer bit for bit
+(`HQ_STAGE_SELECTED=0` is the stock staging; the PR measured 364 s on a 3090 Ti at 370 W). The paper this started
+from, MFlashKV (arXiv 2612.09588), goes a tier further: the K/V on NVMe, read through a GPU-driven RDMA engine
+with a trained lookahead indexer. That needs Hopper-class cards, a RoCE NIC and a kernel module, and what it
+compares itself with as the DRAM baseline is this tier.
+
+**The other way past 320k tokens: `HQ_MOE_MANAGED=1`**, slower than `HOST_KV` at both lengths measured and kept
+for comparison. 16.9 GiB of the 20.2 GiB of weights are the routed
 experts, and a decode step reads 8 of the 256 experts of a layer. With `HQ_MOE_MANAGED=1` in front of the serve
 line the experts live in CUDA managed memory: the host keeps a copy of all of them (16-17 GB more RAM), the card
 holds the ones that fit beside the KV cache, and an expert that is read while it is not on the card is paged in.
@@ -436,6 +511,8 @@ re-export and may be edited; the hunks may not.
 | spec-adapt-k | the number of tokens a step drafts follows how the request's own drafts fared. Per request and draft position it keeps a running estimate of how often that draft is accepted, and drafts the count with the most expected tokens per unit of step time; after three steps that kept every draft it looks one draft further, then two. A request's state starts the same every time, so greedy answers repeat to the last bit as with a fixed count. Every count of the range gets its CUDA graphs: the verify step of 1 + k rows and the MTP head's k passes. It is refused at boot next to `num_speculative_tokens_per_batch_size` and with data parallelism. On the 3090 in `MODE=mtp`: HumanEval problems at 589 tok/s against 386 with two drafts in every step, prose at 230-231 against 233 | `HQ_SPEC_ADAPT` (0; `serve.sh`: `ADAPT`, 0.15 in `MODE=mtp`, 0.065 in `MODE=dflash`) |
 | gdn-replay-prefix-cache | fix for gdn-spec-replay: prefix caching in `MODE=mtp` and `MODE=dflash`. The prefix cache's block migration assumed one state block per draft token and did not carry the replay ring, so a migrated request's answer came back corrupted (3 of 12 and 1 of 12 answers flagged in two PR #499 reports). A migration now copies the page with its rings and keeps `num_accepted`, and the Mamba groups cache only prompt blocks when a drafter is active. With `--enable-prefix-caching`: `overlap_check.py` 0 of 12, 0 of 24 and 0 of 16 flagged with cache hits, a 41k-token prompt answers after 0.05 s instead of 5.5 s | none |
 | dflash2-draft-fast | the two parts of a DFlash2 draft that only move bytes. The drafter's 16 candidates per draft position come from the LM head's screen (`lm-head-screen`: each row's exact top-k) instead of seven rows through the whole int8 head and a top-k over 7 x 248k logits, and its 20 projections (0.47 GB in bf16) are rounded to int8 when it is loaded, one scale per output row and 128 inputs, and run through `hq_w8a16`. No kernel of the target changes, and the target verifies every draft as before. On the 3090 in `MODE=dflash`, against both off: HumanEval problems at 692 tok/s against 659 and GSM8K at 544 against 525, with the same tokens per step (6.77, and 5.08 against 5.10) and scores (153 and 152 of 164, 196 of 200 in both); 200 prompts of prose, code and Danish (`bench/al3.py`) at 218 tok/s against 210 with 2.10 against 2.11 tokens per step; a step with seven drafts takes 10.0 ms instead of 10.5, and the drafter 0.2 GB less of the card. With both off the answers are those of before to the last bit | `HQ_DFLASH_SCREEN` (1), `HQ_DFLASH_W8` (0; `serve.sh`: 1 in `MODE=dflash`) |
+| hisparse-sm86 | PR #512: vLLM's HiSparse tier (the attention K/V of a context in pinned host memory, `HiSparseConnector`) on a 24 GB SM86 card. The KV planner keeps HiSparse's own groups where `kv-grouping` would pair the GDN layers, the gather of the rows that are on the card runs in slices of 16,384 rows, and the prefill staging reuses one buffer that grows in steps of 128 MiB: a 1M-token prompt no longer runs out of memory | `HOST_KV` of `serve.sh` (0) |
+| hisparse-prefill-rows | with the tier, a prefill chunk stages the rows its queries selected, not every page of the request: about 300,000 rows a call past 500k tokens of context instead of all of them, the same answer to the last bit, and a 1M-token prompt read in 295 s instead of 348 | `HQ_STAGE_SELECTED` (1), `HQ_HOST_KV_STATS` (0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -555,6 +632,10 @@ What the recipe sets, and why:
   single-token step, and 0.6 GB that goes to the KV cache.
 - `TOOLS=1`. Tool calling: `--enable-auto-tool-choice --tool-call-parser qwen4` (`TOOL_PARSER` overrides, `TOOLS=0`
   turns it off). Requests without tools are not affected.
+- `HOST_KV=<GiB>` (off). The attention K/V of a context in that much pinned host memory, for contexts past the
+  320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
+  chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 3 drafts
+  without the replay ring ([Long contexts](#long-contexts)).
 - `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
   here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
   on the first boot (RTX 5090 report).
@@ -954,6 +1035,8 @@ moves.
   read at 1,190 tokens per second and decoded at 1 tok/s. The sparse attention picks its 512 blocks all over the
   context, so about 16% of a step's picks fault, and an evicted KV page is copied out and back. The experts page
   far more gently (`moe-managed`): a text uses few of them, and the host copy never has to be written back.
+  What works for the K/V is `HOST_KV`: pinned host memory that the card's kernels read row by row, with the
+  index on the card.
 - `moe-fp4-decode` at the 24 routes of an MTP K=2 verify (`HQ_MOE_FP4_MAXR=24`): verify graph 6.37 / 6.62 ms against
   6.04 / 6.40 with Marlin, alternating boots. Duplicate experts across the three tokens share weights through L2
   (their CTAs launch side by side), so an explicit dedup would save little; at one token it reads ~50% of HBM peak
