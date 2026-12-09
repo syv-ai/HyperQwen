@@ -135,7 +135,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 
 | you want | start it with |
 |---|---|
-| the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time, each with up to 2048 tokens of context (80 with a checkpoint that has no int4 sidecar). The KV cache holds 121k tokens: when the running requests need more, vLLM preempts some and resumes them later |
+| the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time (80 with a checkpoint that has no int4 sidecar), each with up to 2048 tokens of context. The requests share the KV cache: 96 at a time have about 560 tokens each, prompt and answer together, 48 have 3k and 16 have 13k ([Streams and context](#streams-and-context)). When the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 692 tok/s against 589), slower on prose (208 against 230) |
 | long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
@@ -249,6 +249,46 @@ HumanEval and GSM8K score alike in the four columns, arithmetic QA is 65/65 in e
 
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
 on a 3090.
+
+### Streams and context
+
+How many requests `MODE=conc` runs at a time and how long each may be come out of the same KV cache. A running
+request takes 17 pages whatever its length (its GDN states and the rest of its fixed state, 20.7 MB) and one page
+more per 112 tokens of context, prompt and answer together. A page is 1.22 MB, and the launcher's 2.6 GB are
+2,133 of them. So the more requests run, the shorter each can be:
+
+| requests at a time | 96 | 64 | 48 | 32 | 24 | 16 | 8 |
+|---|---|---|---|---|---|---|---|
+| tokens of context for each | 560 | 1.8k | 3.0k | 5.5k | 8.0k | 13k | 28k |
+
+96 at a time is for short requests: the 2811-2831 tok/s above are one-line prompts with 512-token answers, 22
+pages each. When the running requests need more pages than there are, vLLM preempts some: it frees their pages and
+reads their context again later. The answers do not change, the reading is done twice. The log's
+`GPU KV cache size: 121,344 tokens` is not a sum that the requests share: it is `MML`, 2048 tokens, times the 59
+requests of that length that fit.
+
+For longer requests set `MML`, the longest request the server accepts, and a `SEQS` that fits, so that a request
+too many waits in the queue instead of being preempted: 2133 / (17 + `MML` / 112), which is `MML=4096 SEQS=39`,
+`MML=8192 SEQS=23` or `MML=16384 SEQS=13` in front of the `conc` line. Measured with `bench/ctx_bench.py` on the
+3090 with `MODE=conc MML=16384`: prompts cut from books and Wikipedia, answers of 256 to 768 tokens, closed loop,
+120 s after 30 s of warm-up (2026-12-09):
+
+| requests at a time | prompt | output tok/s | prompt tok/s | requests a minute | first token, median / p90 | KV cache at most | preemptions |
+|---|---|---|---|---|---|---|---|
+| 96 | 444 tokens | 1570 | 1428 | 193 | 2.39 / 3.27 s | 100% | 87 |
+| 96 | 844 | 1371 | 2349 | 167 | 7.15 / 8.47 s | 100% | 57 |
+| 64 | 1,044 | 1245 | 2540 | 146 | 0.66 / 0.91 s | 89% | 0 |
+| 48 | 1,544 | 943 | 2920 | 114 | 0.59 / 0.95 s | 76% | 0 |
+| 32 | 2,794 | 643 | 3608 | 78 | 0.68 / 1.18 s | 68% | 0 |
+| 24 | 4,043 | 484 | 3807 | 56 | 0.88 / 1.61 s | 64% | 0 |
+| 16 | 6,043 | 326 | 4079 | 40 | 1.23 / 2.34 s | 56% | 0 |
+| 8 | 12,043 | 187 | 4315 | 22 | 2.34 / 3.80 s | 48% | 0 |
+
+With long prompts most of a step is reading them, 1,024 prompt tokens per step next to the streams that decode
+(`--max-num-batched-tokens`), so the output rate falls as the prompts grow and the requests a minute are the
+figure to plan with. The first two rows are what happens past the table above: the server keeps answering, with
+preemptions and a first token after seconds. The same boot ran the one-line shape at 2861 tok/s: a larger `MML`
+costs short requests nothing.
 
 ### Long contexts
 
@@ -480,7 +520,7 @@ in_proj and 4-10x on out_proj, whose inputs have strong outlier channels.
 
 ## Serving
 
-    MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 seqs x 2k, KV 2.6 GB (121k tokens)
+    MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 short requests at a time, KV 2.6 GB
     MODE=mtp  MODEL=<checkpoint> bash qwen4/serve.sh     # single stream: MTP head, 1 to 8 drafts a step
     MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
 
@@ -527,8 +567,8 @@ What the recipe sets, and why:
   Timed on the 3090 with empty FlashInfer and Triton caches: `MODE=conc` 428 s to `/health` and 34 s of warm-up,
   `MODE=mtp` 453 s and 23 s; the second boots 133 s and 5 s, 141 s and 1 s.
   Requests that arrive meanwhile are served, only slower. `WARMUP=0` skips it; it is skipped with `HQ_HCOLLECT`.
-- conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (121k
-  tokens), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
+- conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (2,133
+  pages: [Streams and context](#streams-and-context)), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
   With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
 - Throughput by streams, int8 state, on the full series: 16 1292-1308, 20 1409-1430, 24 1622-1629, 32 1911-1914,
@@ -613,6 +653,9 @@ From the PR #499 field reports:
 - `bench_q4.py --n 1 --out 1024`: single-stream steady decode tok/s (T=0.7 unless `TEMP=0`).
 - `sustain2.py 48 75`: closed-loop concurrency, 48 streams, 75 s; also prints the TTFT median and p90. All streams
   ask for 512 tokens, so they finish and re-arrive together; `SPREAD=1` draws each length from 256-768.
+- `ctx_bench.py 32 2750 DIR...`: the same loop with prompts of a given length, here 32 streams with 2,750 tokens
+  cut from the text files under `DIR`, and answers of 256 to 768 tokens: output and prompt tok/s, requests a
+  minute, the time to the first token, the fullest the KV cache was and the server's preemptions.
 - `al_eval.py 0`: tokens per verify step and tok/s per category (prose, math, code), from `/metrics`, for either
   drafter.
 - `al3.py`: tokens per verify step over 200 greedy prompts (120 of English prose, 40 of code in eight languages,

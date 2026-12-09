@@ -59,7 +59,7 @@ A card runs one mode at a time.
 | --- | --- | --- |
 | `MODE=mtp` | one user | 230 tok/s on prose, 400 on math and code, 589 on HumanEval problems |
 | `MODE=dflash` | one user's code, edits and worked math; it fetches a 0.8 GB drafter | 208 tok/s on prose, 435-452 on math and code, 692 on HumanEval problems |
-| `MODE=conc`, the default | API backends and pipelines: many short requests at once | about 2,820 tok/s over 96 requests, each a one-line prompt and a 512-token answer; requests with more context run fewer at a time |
+| `MODE=conc`, the default | API backends and pipelines: many short requests at once | about 2,820 tok/s over 96 requests, each a one-line prompt and a 512-token answer; requests with more context run [fewer at a time](qwen4/README.md#streams-and-context): 48 with 3k tokens each, 16 with 13k |
 | [long prompts](qwen4/README.md#long-contexts) | tens of thousands of tokens in one prompt | a 26k-token prompt starts to answer after 5 s, then 186 tok/s (`conc`) or 260 (`mtp`); one request can have 320k tokens |
 
 [Everything about Qwen4-35B-A3B](qwen4/README.md) ·
