@@ -125,8 +125,10 @@ case "$MODE" in
     # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
     # target's hidden states (dflash2-drafter), and the target verifies the step's draft count of them in one step.
     # The checkpoint's MTP layer, if it has one, is not used. The drafter keeps its own bf16 KV cache of the
-    # last 2048 tokens on vLLM's FLASH_ATTN backend (the target's is fp8 sparse attention).
-    export HQ_GDN_REPLAY=1
+    # last 2048 tokens on vLLM's FLASH_ATTN backend (the target's is fp8 sparse attention). Its projections are
+    # rounded to int8 at load and its candidates come from the LM head's screen (dflash2-draft-fast): the same
+    # drafts accepted as often, in less time and 0.2 GB less.
+    export HQ_GDN_REPLAY=1 HQ_DFLASH_W8=${HQ_DFLASH_W8:-1}
     DRAFT=${DRAFT:?MODE=dflash needs DRAFT=<directory of the DFlash2 drafter>}
     draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
     adapt 0.065 7 7 20
