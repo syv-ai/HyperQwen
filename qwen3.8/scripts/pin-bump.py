@@ -3,8 +3,8 @@
 
     python scripts/pin-bump.py --from 0.29.0 --to 0.30.0 --fork ../../vllm [--repo ..] [--dry-run]
 
---repo is the repository's root (the default: the one this file is in). The first five files are this track's,
-under its directory there (qwen3.8/); the docs and the README badge are the repository's.
+--repo is the repository's root (the default: the one this file is in). The first six files are this track's,
+under its directory there (qwen3.8/); the two pages of docs/ are the repository's.
 
 What it changes (and only this; narrative docs that describe a past pin are left for a person):
   - docker/requirements.txt  vllm==<old>          -> vllm==<new>
@@ -12,7 +12,7 @@ What it changes (and only this; narrative docs that describe a past pin are left
   - patches/apply.sh         the KVARN array's kvarn-*-<old>.patch names (the list lives here since syv-ai #242)
   - Dockerfile               the header comment's "vLLM <old>"
   - kvarn/install.sh         the "vLLM <old> venv" comment
-  - README.md                the vLLM badge
+  - README.md                the vLLM badge (this track's README)
   - docs/docker.md           "vLLM <old> pinned"
   - docs/install.md          the `pip install vllm==<old>` line, the patches' "written against", and
                              flashinfer-cubin==<x>, read from the cubin pin or matching flashinfer-python pin
@@ -61,7 +61,7 @@ def main():
         t + "Dockerfile": [(rf"# vLLM {o} ", f"# vLLM {new} ")],
         t + "kvarn/install.sh": [(rf"vLLM {o} venv", f"vLLM {new} venv")],
         # (?![.\w]), not \b: "0.6.18\b" also matches inside "0.6.18.post1", so a second run would append ".post1" again
-        "README.md": [(rf'alt="vLLM {o}"', f'alt="vLLM {new}"'), (rf"badge/vLLM-{o}-", f"badge/vLLM-{new}-")],
+        t + "README.md": [(rf'alt="vLLM {o}"', f'alt="vLLM {new}"'), (rf"badge/vLLM-{o}-", f"badge/vLLM-{new}-")],
         "docs/docker.md": [(rf"vLLM {o} pinned", f"vLLM {new} pinned")],
         "docs/install.md": [(rf"pip install vllm=={o} ", f"pip install vllm=={new} "),
                             (rf"written against {o};", f"written against {new};"),
