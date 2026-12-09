@@ -679,6 +679,9 @@ From the PR #499 field reports:
   the LM head's screen are the head's top-k in the head's order, and a projection rounded to int8 answers within
   the rounding error of the bf16 one (0.7%).
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
+- `demo_capture.py` and `demo/`: the recordings and the renderer of the film at the top of the
+  [main README](../README.md): one request per mode with every chunk's arrival, and a 96-stream run with every
+  request's times ([how it is made](bench/demo/README.md)).
 - `qa_eval.py`, `eval_nll.py`: the quality checks used for every variant (`SHOW=1` prints `qa_eval.py`'s misses,
   `CONC=24` asks 24 questions at a time). `eval_nll.py` scores each file in windows of the server's context
   (`WIN` overrides), so the default docs also score at `MODE=conc`'s 2048; compare runs at the same `WIN`.

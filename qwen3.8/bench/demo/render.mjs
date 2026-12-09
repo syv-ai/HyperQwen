@@ -19,7 +19,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const opt = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
 const FPS = Number(opt("--fps", 60));
-const OUT = resolve(opt("--out", join(HERE, "../../docs/media/demo")));
+const OUT = resolve(opt("--out", join(HERE, "../../../docs/media/demo")));
 const JOBS = Number(opt("--jobs", 6));
 const STILLS = opt("--stills", null);
 
