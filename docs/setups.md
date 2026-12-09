@@ -17,7 +17,7 @@ flowchart TD
   Q3 -->|"yes — code edits, RAG,<br/>rewrites, translation"| C["<b>C — reproduction</b>"]
 ```
 
-Starting from the `.env` you copied in the [quick start](../README.md#install), which already ships **B**:
+Starting from the `.env` you copied in the [quick start](../qwen3.8/README.md#quick-start), which already ships **B**:
 
 | | change in `.env` | start with | what you get |
 |---|---|---|---|

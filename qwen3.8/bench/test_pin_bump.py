@@ -11,7 +11,7 @@ import unittest
 TRACK = Path(__file__).resolve().parents[1]
 REPO, T = TRACK.parent, TRACK.name  # the repository, and this track's directory in it
 FILES = (f"{T}/docker/requirements.txt", f"{T}/verify.sh", f"{T}/patches/apply.sh", f"{T}/Dockerfile",
-         f"{T}/kvarn/install.sh", "README.md", "docs/docker.md", "docs/install.md")
+         f"{T}/kvarn/install.sh", f"{T}/README.md", "docs/docker.md", "docs/install.md")
 OLD = re.search(r"^vllm==(\S+)", (TRACK / "docker/requirements.txt").read_text(encoding="utf-8"), re.M).group(1)
 NEW = f"{int(OLD.split('.')[0]) + 100}.0.0"
 

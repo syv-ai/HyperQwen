@@ -1,20 +1,73 @@
 # Qwen3.8-27B
 
-The Qwen3.8-27B side of HyperQwen: vLLM 0.34.0 with a patch series, a one-time model preparation, and launchers
-for five setups on one 24 GB card. What it serves and how fast is in the [main README](../README.md#models); the
-guides are in [docs/](../docs/README.md).
+<div align="center">
+
+<p>
+<a href="https://github.com/vllm-project/vllm"><img alt="vLLM 0.34.0" src="https://img.shields.io/badge/vLLM-0.34.0-5C3EE8"></a>
+</p>
+
+<a href="../docs/media/demo.mp4"><img src="../docs/media/demo.avif" alt="HyperQwen on one RTX 3090: one request against stock vLLM, replayed from recorded token arrivals, then 64 requests at once" width="100%"></a>
+
+<sub>One request against stock vLLM, replayed in real time from recorded token arrivals, then 64 at once.
+<a href="../docs/media/demo.mp4">1080p60 MP4</a> · <a href="bench/demo">how it is made</a></sub>
+
+</div>
+
+**Qwen3.8-27B on one 24 GB consumer GPU, behind an OpenAI-compatible API with key auth.** On an RTX 3090 at
+250 W it decodes 127 tok/s for one user and ~1,035 tok/s over 64 requests, with up to 240k tokens of context.
+Underneath it is vLLM with a patch series and a one-time model preparation. The guides are in
+[docs/](../docs/README.md), the other model in the [main README](../README.md).
+
+## Setups
+
+<a id="which-setup-do-i-want"></a>
+
+| Setup | Made for | Change in `.env` | Start with | On one RTX 3090 at 250 W |
+| --- | --- | --- | --- | --- |
+| **A · batch** | API backends, pipelines, 8+ requests at once | nothing | `--profile batch` | ~1,035 tok/s aggregate at 64 concurrent |
+| **B · single** | one or a few people chatting | nothing | `--profile single` | 127 tok/s single stream, 64k context |
+| **C · reproduction** | answers that quote the prompt: code edits, RAG, rewrites, translation | add `DFLASH_TOKENS=15` | `--profile single` | 381 tok/s while quoting, at 4 slots and 56k |
+| **D · long context** | prompts up to 150k tokens | `SPEC=mtp` and `CTX=long` | `--profile single` | 150k context, ~95-100 tok/s |
+| **E · huge context** | 200k tokens and beyond | add `CTX=huge` | `--profile single` | 240k context, 67 tok/s mixed and 164 while quoting |
+
+[Which setup do I want?](../docs/setups.md) · [single-user/](single-user/) · [batch/](batch/) ·
+[the numbers behind the table](../docs/setups.md#the-numbers-behind-that)
+
+## Quick start
 
 Everything runs from this directory:
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen/qwen3.8
 cp .env.example .env                      # PowerShell: Copy-Item .env.example .env
+
 docker compose --profile single up -d     # one or a few people chatting
 docker compose --profile batch  up -d     # API backend, many concurrent requests
 ```
 
-[Quickstart](../docs/quickstart.md) · [Which setup do I want?](../docs/setups.md) ·
-[Install into a venv](../docs/install.md) · [Docker details](../docs/docker.md)
+First start pulls the image (9.5 GB) and requantizes the model (~20 GB, once,
+into `./models`), then serves on `:18020`. One GPU runs one mode at a time.
+While the model downloads, compose shows `prepare-1 Waiting` and the server
+container stays at `Starting`; on a slow link that is tens of minutes, not a hang.
+Follow it with `docker compose logs -f prepare` (then `make logs` for the server).
+The model needs one card with 24 GB or more, or two cards together: on 16 GB or smaller cards, see
+[docs/multi-gpu.md](../docs/multi-gpu.md) before the first start.
+
+- **Before exposing it** — compose publishes the port on `127.0.0.1` only (`BIND` in `.env`, default `127.0.0.1`), so another machine cannot reach it until you set a key and `BIND=0.0.0.0`; outside a container, no key means the server binds `127.0.0.1` only:
+  `echo "VLLM_API_KEY=$(openssl rand -hex 24)" >> .env && echo BIND=0.0.0.0 >> .env`
+- **A checkout from before `qwen3.8/` existed** — [what to move](#coming-from-an-older-checkout)
+- **Linux** — Docker CE with the NVIDIA Container Toolkit, not the snap Docker;
+  `sudo docker run --rm --gpus all ubuntu nvidia-smi` should list your cards first
+  ([docs/docker.md](../docs/docker.md)). No Docker: [docs/install.md](../docs/install.md)
+- **Docker Desktop on WSL2** — keep `VLLM_WSL2_ENABLE_PIN_MEMORY=1` in `.env`, or
+  the V2 runner aborts with `RuntimeError: UVA is not available`
+- **No compose, or no Docker at all** —
+  [docs/docker.md](../docs/docker.md#plain-docker-no-compose) ·
+  [docs/install.md](../docs/install.md)
+
+[Full quickstart](../docs/quickstart.md) · [Bare-metal venv](../docs/install.md) ·
+[Native Debian 13](../docs/debian-13-native.md) · [Docker details and WSL2](../docs/docker.md) ·
+[Client setup](../docs/clients.md)
 
 ## What is where
 
