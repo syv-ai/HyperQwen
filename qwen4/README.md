@@ -138,7 +138,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time, each with up to 2048 tokens of context (80 with a checkpoint that has no int4 sidecar). The KV cache holds 121k tokens: when the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 657 tok/s against 589), slower on prose (200 against 230) |
-| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 180 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
+| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 192 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](#long-contexts)) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as above |
@@ -175,6 +175,15 @@ words and then confident nonsense; the mode had that from the start. Requests on
 every MTP number on this page measures, and `MODE=conc` were not affected. With the fix
 `bench/overlap_check.py` flags none of 48 answers (2 and 4 prompts of 1k to 13k tokens at once, 29 of them from
 a request that decoded next to another one's prompt); before it, that request was flagged in 3 runs of 3.
+
+**If you serve `MODE=dflash` with prompts of more than 2,048 tokens, update to `gdn-null-state-scatter`**
+(2026-12-08, PR #504). Before it, the drafter read what padded rows had written into the shared null block in
+place of the context that had left its window. The target then rejected nearly every draft (it kept 0.01-0.03 of
+them on a 2,333-token prompt, 0.33-0.49 with the fix): greedy answers were right, but hardly faster than without
+a drafter, and with sampling an answer could turn into a run of `!` (58 to 61 of 64 tokens at temperature 0.6
+and three seeds, none with the fix). Prompts inside the window, which is what the DFlash2 row above measures,
+`MODE=mtp` and `MODE=conc` were not affected. `bench/check_dflash_null_block.py` tells the two apart on a
+running server.
 
 Without the int4 GDN projections (no GPTQ sidecar: what a checkpoint you converted yourself serves until you make one), on the full
 series: 64 streams 2661 tok/s, 48: 2260, 24: 1576, single stream 173, MTP prose 212 / math 290 / code 300 (two
@@ -312,8 +321,9 @@ The `mtp` rows with four streams were measured before `gdn-replay-conv-window`: 
 not change the work of a step), and their answers were not checked.
 On the 3090 with this page's defaults (2026-12-08): `MODE=mtp` with `MML=32768 SEQS=4 KVM=1600000000` answers a
 26k-token prompt after 5.0 s at 259-262 tok/s, takes four 13k-token prompts at once, and `overlap_check.py 6000 2
-2` flags none of 4 answers. `MODE=dflash` with `MML=32768 KVM=1500000000` (holds 105k tokens): 4.8 s, 179-181
-tok/s, two 13k-token prompts at once, none of 4 flagged.
+2` flags none of 4 answers. `MODE=dflash` with `MML=32768 KVM=1500000000` (holds 105k tokens): 4.8 s, 191-193
+tok/s at 1.79 tokens per step (179-181 before `gdn-null-state-scatter`, when the drafts past the drafter's
+window were rejected), two 13k-token prompts at once, none of 4 flagged.
 
 ## Stack
 
