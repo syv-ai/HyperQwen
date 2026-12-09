@@ -173,8 +173,11 @@ fi
 args=(--max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}" --kv-cache-memory "${KVM:-$kvm}")
 [ "$HOST_KV" -gt 0 ] && args+=(--kv-transfer-config
   "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}")
-# with a drafter, a graph for every batch size a verify step can have
-[ -z "$spec" ] || args+=(--speculative-config "$spec"
-                         --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}')
+# With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
+# its own from --max-num-seqs, and for one request at a time that is graphs for 1 and 2 tokens, so a short prompt
+# would be read without one (its first token after 240 ms instead of 75).
+graphs='{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
+if [ -n "$spec" ]; then args+=(--speculative-config "$spec" --compilation-config "$graphs")
+elif [ "$HOST_KV" -gt 0 ]; then args+=(--compilation-config "$graphs"); fi
 warm "${SEQS:-$seqs}"
 exec vllm serve "$MODEL" "${common[@]}" "${args[@]}" "$@"

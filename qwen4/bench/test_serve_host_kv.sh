@@ -45,6 +45,7 @@ has "  the packed layout" "$OUT" "layout=BLHNC replay=unset screen=1 argv: serve
 has "  prompts in chunks of 1024 tokens" "$OUT" "--max-num-batched-tokens 1024 "
 has "  the throughput defaults" "$OUT" "--max-model-len 2048 --max-num-seqs 96 --kv-cache-memory 2600000000"
 hasnot "  no connector" "$OUT" "--kv-transfer-config"
+hasnot "  vLLM's own list of graph sizes" "$OUT" "--compilation-config"
 PLAIN=$OUT
 run HOST_KV=0 --
 check "HOST_KV=0 is the same line" "$PLAIN" "$OUT"
@@ -58,6 +59,8 @@ has "  prompts in chunks of 4096 tokens" "$OUT" "--max-num-batched-tokens 4096 "
 has "  one request of up to the model's 1M tokens, 1.5 GB of cache on the card" "$OUT" \
   "--max-model-len 1048576 --max-num-seqs 1 --kv-cache-memory 1500000000"
 has "  the connector with the pool's size" "$OUT" "$(connector 11)"
+has "  graphs for short prompts, which one request at a time would not get" "$OUT" \
+  "$(connector 11) --compilation-config {\"cudagraph_capture_sizes\":[1,2,4,8,16,24,32,48,64,96,128,192,256]}"
 JSON=$(printf '%s\n' "$OUT" | sed -n 's/.*--kv-transfer-config \({.*}}\).*/\1/p')
 check "  its configuration is JSON" 11 \
   "$(printf '%s' "$JSON" | python3 -c 'import json, sys; print(json.load(sys.stdin)["kv_connector_extra_config"]["host_pool_gib"])' 2>&1)"
@@ -74,7 +77,7 @@ has "a pool larger than the model's context: 1M tokens" "$OUT" "--max-model-len 
 run HOST_KV=11 MML=600000 SEQS=2 KVM=1200000000 --
 has "MML, SEQS and KVM still decide" "$OUT" "--max-model-len 600000 --max-num-seqs 2 --kv-cache-memory 1200000000"
 run HOST_KV=11 -- --max-num-batched-tokens 2048
-has "an argument for vllm serve comes last, so it wins" "$OUT" "host_pool_gib\":11}} --max-num-batched-tokens 2048"
+has "an argument for vllm serve comes last, so it wins" "$OUT" "192,256]} --max-num-batched-tokens 2048"
 
 mkdir -p "$T/drafter"
 run MODE=dflash DRAFT="$T/drafter" HOST_KV=11 --
@@ -92,6 +95,7 @@ check "MODE=mtp with HOST_KV=12: exit 0" 0 $RC
 has "  3 drafts" "$OUT" '"num_speculative_tokens":3'
 has "  token rows in BLNHC order, a GDN state block per draft token, no LM-head screen" "$OUT" "layout=BLNHC replay=0 screen=0 argv: serve $T/w4 "
 has "  up to 524,288 tokens, 1.2 GB of card cache" "$OUT" "--max-model-len 524288 --max-num-seqs 1 --kv-cache-memory 1200000000 $(connector 12)"
+check "  one list of graph sizes, the drafter's" 1 "$(printf '%s\n' "$OUT" | grep -o -e '--compilation-config' | wc -l | tr -d ' ')"
 run MODE=mtp HOST_KV=4 --
 has "MODE=mtp with HOST_KV=4: 90,000 tokens a GiB" "$OUT" "--max-model-len 360000 --max-num-seqs 1 "
 run MODE=mtp HOST_KV=4 HQ_LM_SCREEN=1 --
