@@ -43,8 +43,8 @@ docker compose -f qwen4/docker-compose.yml up -d             # or: many short re
 
 The first start gets the image and the checkpoint (43 GB, once, into `./models`), then serves the model `qwen4`
 on `http://127.0.0.1:8000/v1` to anything that speaks the OpenAI API, with tool calling on. It needs one NVIDIA
-card with 24 GB, 40 GB of free host memory, 45 GB of disk, and Docker with the NVIDIA Container Toolkit on Linux
-or WSL2.
+card with 24 GB and a driver for CUDA 13, 40 GB of free host memory, 45 GB of disk, and Docker with the NVIDIA
+Container Toolkit on Linux or WSL2.
 
 [What it needs, a first request, how to expose it, an install without Docker](qwen4/README.md#quick-start) ·
 [Client setup](docs/clients.md)
@@ -92,8 +92,8 @@ Qwen4-35B-A3B rows, 250 W for Qwen3.8-27B.
 | | Qwen4-35B-A3B | Qwen3.8-27B |
 | --- | --- | --- |
 | **Other cards with 24 GB or more** | RTX 3090 Ti, 4090, 5090: [field reports](qwen4/README.md#results) | RTX 4090, 5090, A5000, L40S, data-centre cards: [results from other hardware](docs/reproductions/README.md#results-from-other-hardware) |
-| **Smaller cards together** | two 16 GB cards: [other cards and shared cards](qwen4/README.md#on-other-cards-and-shared-cards) | 2x 12 GB, 4x 8 GB, 16 and 20 GB pairs: [more than one GPU](docs/multi-gpu.md) · RTX 2080 Ti 22 GB: [Turing launcher](docs/turing.md) |
-| **Windows** | Docker Desktop on WSL2 | Docker Desktop on WSL2: [quickstart](docs/quickstart.md) · [RTX 4090 under WSL2](docs/wsl2-4090.md) |
+| **Smaller cards** | none documented yet: it is built for one card with 24 GB | two or four together (2x 12 GB, 4x 8 GB, 16 and 20 GB pairs): [more than one GPU](docs/multi-gpu.md) · RTX 2080 Ti 22 GB: [Turing launcher](docs/turing.md) |
+| **Windows** | WSL2, with or without Docker Desktop: [field reports](qwen4/README.md#results) · [notes](qwen4/README.md#on-other-cards-and-shared-cards) | Docker Desktop on WSL2: [quickstart](docs/quickstart.md) · [RTX 4090 under WSL2](docs/wsl2-4090.md) |
 
 ## Help
 
@@ -102,7 +102,8 @@ Qwen4-35B-A3B rows, 250 W for Qwen3.8-27B.
 <a id="roadmap-more-qwen-models-more-cards"></a>
 
 The repository is three directories: [`qwen4/`](qwen4/) and [`qwen3.8/`](qwen3.8/), one per model, each with
-its launchers, image, patches and benchmarks, and [`docs/`](docs/) with the guides.
+its launchers, image, patches and benchmarks, and [`docs/`](docs/) with the guides, most of them written for
+Qwen3.8-27B.
 
 [All guides](docs/README.md) · [Client setup](docs/clients.md) · [Gotchas](docs/gotchas.md) ·
 [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [How it works](docs/optimizations.md) ·
