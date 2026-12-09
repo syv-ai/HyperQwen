@@ -1,0 +1,497 @@
+Enable hybrid HiSparse + Mamba/GDN prefix-cache offloading to host RAM via PerGroupCPUOffloadingSpec.
+
+On hybrid Qwen4 (QSA + GDN/Mamba) with HiSparse (`HOST_KV`), large host source pools (e.g. 18-160 GiB)
+outgrow GPU VRAM capacity for the QSA indexer and GDN checkpoints. Two gaps in stock vLLM 0.35 prevented
+`MultiConnector([HiSparseConnector, OffloadingConnector])` from waking VRAM-evicted chats from host RAM:
+
+1. distributed/kv_transfer/kv_connector/v1/offloading/config.py: `get_offloading_group_ids()` under HiSparse
+   only selected `HISPARSE_INDEXER`, leaving GDN/Mamba groups in `_bounding_group_ids` so any VRAM eviction
+   of a GDN checkpoint forced `bound = 0` and prevented external prefix-cache hits. Including
+   `or is_mamba_group(group)` offloads the single boundary GDN checkpoint (`sliding_window_size_in_chunks=1`)
+   alongside the indexer while bounding hits to `HISPARSE_SOURCE` in `HOST_KV` RAM.
+2. v1/kv_offload/cpu/per_group_spec.py (registered in factory.py + `page_size_bytes` on OffloadingGroupConfig):
+   stock `CPUOffloadingSpec` allocates one uniform `sum(group.page_size_bytes)` (~44.6 MiB) slot per chunk,
+   causing ~45x RAM bloat for ~1 MiB indexer blocks (only 47 chunks / 113K tokens in 2 GiB).
+   `PerGroupCPUOffloadingSpec` gives each offloaded group its own `CPUOffloadingManager` (routed by
+   `group.group_id`) and non-aliased pinned CPU tensors, fitting ~4.57M fp8 indexer tokens + 36 sleeping
+   GDN chats in 2.90 GiB RAM.
+
+Verified on RTX 3090 Ti (880K GPU pool, 18 GiB HOST_KV, 2.90 GiB PerGroup CPU offload, 3x360K chats):
+VRAM-evicted 345K-360K chats wake from RAM in 1.15-1.53s (vs 88-95s cold, 72-77x faster), 298.8 tok/s
+decode, 3/3 needles across all three chats, 0 preemptions.
+
+Kind: feature
+What: Per-group CPU offloading for HiSparse + GDN/Mamba (wake evicted 360K chats from RAM in 1.2s)
+
+diff --git a/distributed/kv_transfer/kv_connector/v1/offloading/config.py b/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+--- a/distributed/kv_transfer/kv_connector/v1/offloading/config.py
++++ b/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+@@ -42,6 +42,7 @@
+         group_id
+         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
++        or is_mamba_group(group)
+     )
+ 
+ 
+@@ -151,6 +152,7 @@
+             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
+                 group, tokens_per_block * blocks_per_chunk
+             ),
++            page_size_bytes=group.page_size_bytes,
+         )
+         for (group_id, group), tokens_per_block in zip(
+             selected_groups, group_tokens_per_block
+diff --git a/v1/kv_offload/config.py b/v1/kv_offload/config.py
+--- a/v1/kv_offload/config.py
++++ b/v1/kv_offload/config.py
+@@ -64,6 +64,7 @@
+     # Chunks of this group the tier keeps for one request, or None when
+     # attention reaches back without a bound (a full layer).
+     sliding_window_size_in_chunks: int | None = None
++    page_size_bytes: int = 0
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/v1/kv_offload/factory.py b/v1/kv_offload/factory.py
+--- a/v1/kv_offload/factory.py
++++ b/v1/kv_offload/factory.py
+@@ -70,3 +70,8 @@
+ OffloadingSpecFactory.register_spec(
+     "FSOffloadingSpec", "vllm.v1.kv_offload.fs.spec", "FSOffloadingSpec"
+ )
++OffloadingSpecFactory.register_spec(
++    "PerGroupCPUOffloadingSpec",
++    "vllm.v1.kv_offload.cpu.per_group_spec",
++    "PerGroupCPUOffloadingSpec",
++)
+diff --git a/v1/kv_offload/cpu/per_group_spec.py b/v1/kv_offload/cpu/per_group_spec.py
+new file mode 100644
+--- /dev/null
++++ b/v1/kv_offload/cpu/per_group_spec.py
+@@ -0,0 +1,425 @@
++# Per-group CPU offloading spec for hybrid HiSparse + Mamba (GDN) models.
++# Avoids allocating a uniform sum(group.page_size_bytes) slot per chunk when
++# indexer blocks (~0.1-1 MB) and Mamba/GDN blocks (~40 MB) differ by 40-350x.
++from __future__ import annotations
++
++import functools
++import threading
++import time
++from collections import defaultdict
++from collections.abc import Collection, Mapping, Sequence
++from typing import Any
++
++import torch
++from typing_extensions import override
++
++from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
++    OffloadingConnectorStats,
++)
++from vllm.logger import init_logger
++from vllm.utils.torch_utils import PIN_MEMORY
++from vllm.v1.kv_offload.base import (
++    CanonicalKVCacheRef,
++    CanonicalKVCaches,
++    CompletedTransfer,
++    ConfigInfoMapping,
++    LoadStoreSpec,
++    LookupResult,
++    OffloadingManager,
++    OffloadingMetricMetadata,
++    OffloadingSpec,
++    OffloadingWorker,
++    OffloadKey,
++    PrepareStoreOutput,
++    ReqContext,
++    RequestOffloadingContext,
++    ScheduleEndContext,
++    StepEndContext,
++    StepResult,
++    StoreTrigger,
++    get_offload_group_idx,
++)
++from vllm.v1.kv_offload.config import OffloadingConfig
++from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
++from vllm.v1.kv_offload.cpu.gpu_worker import (
++    CPUOffloadingWorker,
++    SingleDirectionOffloadingHandler,
++)
++from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
++from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
++from vllm.v1.metrics.cache_hit_source import CacheHitSource
++
++logger = init_logger(__name__)
++
++
++class _GroupReqContextProxy:
++    """Isolates per-manager get_state/set_state on a shared ReqContext."""
++
++    def __init__(self, base: ReqContext, group_idx: int):
++        self._base = base
++        self._group_idx = group_idx
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._base, name)
++
++    def _bucket(self) -> dict[tuple[int, type], Any]:
++        store = self._base.get_state(dict)
++        if store is None:
++            store = {}
++            self._base.set_state(store)
++        return store
++
++    def get_state(self, cls: type) -> Any:
++        return self._bucket().get((self._group_idx, cls))
++
++    def set_state(self, val: Any) -> None:
++        self._bucket()[(self._group_idx, type(val))] = val
++
++
++class PerGroupCPUOffloadingManager(OffloadingManager):
++    """Routes each OffloadKey to a dedicated CPUOffloadingManager per group."""
++
++    def __init__(
++        self,
++        managers_by_gid: dict[int, CPUOffloadingManager],
++        primary_gid: int,
++        info: CPUOffloadingInfo,
++    ):
++        self._by_gid = managers_by_gid
++        self._primary_gid = primary_gid
++        self._info = info
++
++    def _ctx(self, req_context: ReqContext, g: int) -> Any:
++        return _GroupReqContextProxy(req_context, g)
++
++    @override
++    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
++        for g, mgr in self._by_gid.items():
++            mgr.on_new_request(self._ctx(req_context, g))
++        return RequestOffloadingContext()
++
++    @override
++    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
++        g = get_offload_group_idx(key)
++        return self._by_gid[g].lookup(key, self._ctx(req_context, g))
++
++    @override
++    def commit_hits(
++        self, keys: Collection[OffloadKey], req_context: ReqContext
++    ) -> Mapping[OffloadKey, CacheHitSource] | None:
++        if not keys:
++            return None
++        by_g: dict[int, list[OffloadKey]] = defaultdict(list)
++        for k in keys:
++            by_g[get_offload_group_idx(k)].append(k)
++        result: dict[OffloadKey, CacheHitSource] = {}
++        for g, gkeys in by_g.items():
++            sub = self._by_gid[g].commit_hits(gkeys, self._ctx(req_context, g))
++            if sub is None:
++                return None
++            result.update(sub)
++        return result
++
++    @override
++    def prepare_load(
++        self, keys: Collection[OffloadKey], req_context: ReqContext
++    ) -> LoadStoreSpec:
++        keys_list = list(keys)
++        by_g: dict[int, list[tuple[int, OffloadKey]]] = defaultdict(list)
++        for pos, k in enumerate(keys_list):
++            by_g[get_offload_group_idx(k)].append((pos, k))
++        block_ids = [0] * len(keys_list)
++        for g, items in by_g.items():
++            gkeys = [k for _, k in items]
++            spec = self._by_gid[g].prepare_load(gkeys, self._ctx(req_context, g))
++            assert isinstance(spec, CPULoadStoreSpec)
++            for (pos, _), bid in zip(items, spec.block_ids.tolist()):
++                block_ids[pos] = bid
++        return CPULoadStoreSpec(block_ids)
++
++    @override
++    def prepare_store(
++        self,
++        keys: Collection[OffloadKey],
++        req_context: ReqContext,
++        *,
++        trigger: StoreTrigger,
++    ) -> PrepareStoreOutput | None:
++        keys_list = list(keys)
++        by_g: dict[int, list[OffloadKey]] = defaultdict(list)
++        for k in keys_list:
++            by_g[get_offload_group_idx(k)].append(k)
++
++        stored_by_key: dict[OffloadKey, int] = {}
++        evicted_keys: list[OffloadKey] = []
++        keys_to_retry: list[OffloadKey] = []
++        for g, gkeys in by_g.items():
++            out = self._by_gid[g].prepare_store(
++                gkeys, self._ctx(req_context, g), trigger=trigger
++            )
++            if out is None:
++                continue
++            if out.evicted_keys:
++                evicted_keys.extend(out.evicted_keys)
++            if out.keys_to_retry:
++                keys_to_retry.extend(out.keys_to_retry)
++            if not out.keys_to_store:
++                continue
++            assert isinstance(out.store_spec, CPULoadStoreSpec)
++            for k, bid in zip(out.keys_to_store, out.store_spec.block_ids.tolist()):
++                stored_by_key[k] = bid
++
++        if not stored_by_key and not evicted_keys and not keys_to_retry:
++            return None
++        ordered_keys = [k for k in keys_list if k in stored_by_key]
++        ordered_ids = [stored_by_key[k] for k in ordered_keys]
++        return PrepareStoreOutput(
++            keys_to_store=ordered_keys,
++            store_spec=CPULoadStoreSpec(ordered_ids),
++            evicted_keys=evicted_keys,
++            keys_to_retry=keys_to_retry,
++        )
++
++    @override
++    def on_request_finished(self, req_context: ReqContext) -> None:
++        for g, mgr in self._by_gid.items():
++            mgr.on_request_finished(self._ctx(req_context, g))
++
++    @override
++    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
++        changed = False
++        for mgr in self._by_gid.values():
++            if mgr.on_schedule_end(context):
++                changed = True
++        return changed
++
++    @override
++    def on_step_end(self, context: StepEndContext) -> StepResult:
++        per_g_transfers: dict[int, list[CompletedTransfer]] = {
++            g: [] for g in self._by_gid
++        }
++        for tr in context.transfers:
++            by_g: dict[int, list[OffloadKey]] = defaultdict(list)
++            for k in tr.keys:
++                by_g[get_offload_group_idx(k)].append(k)
++            for g, gkeys in by_g.items():
++                per_g_transfers[g].append(
++                    CompletedTransfer(
++                        keys=gkeys,
++                        req_context=self._ctx(tr.req_context, g),
++                        trigger=tr.trigger,
++                        success=tr.success,
++                    )
++                )
++
++        events = []
++        merged_stats: OffloadingConnectorStats | None = None
++        for g, mgr in self._by_gid.items():
++            res = mgr.on_step_end(StepEndContext(transfers=per_g_transfers[g]))
++            if res.events:
++                events.extend(res.events)
++            if g == self._primary_gid and res.stats is not None:
++                merged_stats = res.stats
++        return StepResult(events=events, stats=merged_stats)
++
++    @override
++    def reset_cache(self) -> None:
++        for mgr in self._by_gid.values():
++            mgr.reset_cache()
++
++    @override
++    def on_reset_flushed(self) -> None:
++        for mgr in self._by_gid.values():
++            mgr.on_reset_flushed()
++
++    @override
++    def config_info(self) -> Sequence[ConfigInfoMapping]:
++        return [self._info.as_config_info()]
++
++    @override
++    def shutdown(self) -> None:
++        for mgr in self._by_gid.values():
++            mgr.shutdown()
++
++
++class PerGroupCPUOffloadingWorker(CPUOffloadingWorker):
++    """Allocates pinned CPU tensors sized per-group (no cross-group slot bloat)."""
++
++    def __init__(
++        self,
++        kv_caches: CanonicalKVCaches,
++        blocks_per_chunk: int,
++        group_num_chunks: list[int],
++    ):
++        self._mmap_region = None
++        self._pin_memory = PIN_MEMORY
++        self._worker_slot_only = True
++        self._defer_host_setup = False
++        self._prefault_shard = None
++        self._pin_pace = 2.0
++        self._setup_stop = threading.Event()
++        self._ready = threading.Event()
++        self._ready.set()
++
++        total_bytes = 0
++        cpu_tensors: list[torch.Tensor] = []
++        per_group_refs: list[list[CanonicalKVCacheRef]] = []
++        t0 = time.monotonic()
++        for g_idx, refs in enumerate(kv_caches.group_data_refs):
++            n_chunks = max(1, group_num_chunks[g_idx])
++            new_refs: list[CanonicalKVCacheRef] = []
++            for ref in refs:
++                cpu_page_size_bytes = ref.page_size_bytes * blocks_per_chunk
++                total_bytes += n_chunks * cpu_page_size_bytes
++                new_idx = len(cpu_tensors)
++                cpu_tensor = torch.zeros(
++                    (n_chunks, cpu_page_size_bytes),
++                    dtype=torch.int8,
++                    device="cpu",
++                    pin_memory=self._pin_memory,
++                )
++                cpu_tensors.append(cpu_tensor)
++                new_refs.append(
++                    CanonicalKVCacheRef(
++                        tensor_idx=new_idx,
++                        page_size_bytes=ref.page_size_bytes,
++                        mapping=ref.mapping,
++                    )
++                )
++            per_group_refs.append(new_refs)
++
++        logger.info(
++            "PerGroupCPUOffloadingWorker allocated %d non-aliased pinned CPU tensors (%.2f GiB total) in %.2f s; group_num_chunks=%s",
++            len(cpu_tensors),
++            total_bytes / (1024**3),
++            time.monotonic() - t0,
++            group_num_chunks,
++        )
++
++        make_handler = functools.partial(
++            SingleDirectionOffloadingHandler,
++            cpu_tensors=cpu_tensors,
++            blocks_per_chunk=blocks_per_chunk,
++            layer_refs_per_group=per_group_refs,
++            canonical_layout=False,
++            host_memory_is_pinned=self._pin_memory,
++        )
++        self._store_handler = make_handler(gpu_to_cpu=True)
++        self._load_handler = make_handler(gpu_to_cpu=False)
++        self._expedited_load_handler = make_handler(gpu_to_cpu=False)
++
++
++class PerGroupCPUOffloadingSpec(OffloadingSpec):
++    """Per-group CPU offloading spec for hybrid HiSparse+Mamba models."""
++
++    @classmethod
++    def build_metric_definitions(
++        cls, extra_config: dict[str, Any]
++    ) -> dict[str, OffloadingMetricMetadata]:
++        return CPUOffloadingSpec.build_metric_definitions(extra_config)
++
++    @classmethod
++    def config_info_keys(cls, extra_config: dict[str, Any]) -> tuple[str, ...]:
++        return CPUOffloadingInfo.config_info_keys()
++
++    def __init__(self, config: OffloadingConfig):
++        super().__init__(config)
++        cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use", 0))
++        if cpu_bytes_to_use <= 0:
++            raise ValueError("cpu_bytes_to_use must be > 0")
++
++        self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
++        self.cache_policy_module_path: str | None = self.extra_config.get(
++            "cache_policy_module_path"
++        )
++        mamba_share = float(self.extra_config.get("mamba_budget_share", 0.5))
++
++        groups = config.groups
++        sw_indices = [
++            i for i, g in enumerate(groups) if g.sliding_window_size_in_chunks is not None
++        ]
++        full_indices = [
++            i for i, g in enumerate(groups) if g.sliding_window_size_in_chunks is None
++        ]
++
++        group_budgets = [0] * len(groups)
++        if sw_indices and full_indices:
++            sw_total = int(cpu_bytes_to_use * mamba_share)
++            full_total = cpu_bytes_to_use - sw_total
++            for i in sw_indices:
++                group_budgets[i] = sw_total // len(sw_indices)
++            for i in full_indices:
++                group_budgets[i] = full_total // len(full_indices)
++        else:
++            for i in range(len(groups)):
++                group_budgets[i] = cpu_bytes_to_use // max(1, len(groups))
++
++        self.group_num_chunks: list[int] = []
++        for i, g in enumerate(groups):
++            bpb = g.page_size_bytes * self.blocks_per_chunk
++            n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
++            self.group_num_chunks.append(n_chunks)
++            logger.info(
++                "PerGroupCPUOffloadingSpec group %d (%d layers, sw=%s): %d bytes/chunk, budget=%.2f MiB -> %d chunks (~%d tokens)",
++                i,
++                len(g.layer_names),
++                g.sliding_window_size_in_chunks,
++                bpb,
++                group_budgets[i] / (1024**2),
++                n_chunks,
++                n_chunks * g.tokens_per_block * self.blocks_per_chunk,
++            )
++
++        primary_chunks = (
++            self.group_num_chunks[full_indices[0]]
++            if full_indices
++            else self.group_num_chunks[0]
++        )
++        primary_bpb = (
++            groups[full_indices[0]].page_size_bytes * self.blocks_per_chunk
++            if full_indices
++            else groups[0].page_size_bytes * self.blocks_per_chunk
++        )
++        self.cpu_info = CPUOffloadingInfo.from_config(
++            config, primary_chunks, primary_bpb
++        )
++        self._manager: OffloadingManager | None = None
++        self._worker: OffloadingWorker | None = None
++
++    @override
++    def get_manager(self) -> OffloadingManager:
++        if self._manager is None:
++            store_threshold = int(self.extra_config.get("store_threshold", 0))
++            max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
++            managers_by_gid = {
++                g.group_id: CPUOffloadingManager(
++                    num_chunks=n_chunks,
++                    cache_policy=self.eviction_policy,
++                    cache_policy_module_path=self.cache_policy_module_path,
++                    enable_events=self.kv_events_config.enable_kv_cache_events,
++                    store_threshold=store_threshold,
++                    max_tracker_size=max_tracker_size,
++                    info=self.cpu_info,
++                )
++                for g, n_chunks in zip(self.config.groups, self.group_num_chunks)
++            }
++            primary_gid = self.config.groups[0].group_id
++            logger.info(
++                "PerGroupCPUOffloadingManager group_ids=%s (primary=%d)",
++                list(managers_by_gid.keys()),
++                primary_gid,
++            )
++            self._manager = PerGroupCPUOffloadingManager(
++                managers_by_gid, primary_gid, self.cpu_info
++            )
++        return self._manager
++
++    @override
++    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
++        if self._worker is None:
++            self._worker = PerGroupCPUOffloadingWorker(
++                kv_caches=kv_caches,
++                blocks_per_chunk=self.blocks_per_chunk,
++                group_num_chunks=self.group_num_chunks,
++            )
++        return self._worker
