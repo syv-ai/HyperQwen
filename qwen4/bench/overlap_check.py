@@ -3,8 +3,8 @@
     python overlap_check.py [PROMPT_TOKENS [STREAMS (2) [RUNS (3) [FILE ...]]]]
 
 Each of STREAMS requests asks for a summary of its own slice of PROMPT_TOKENS tokens of the files (default: the
-repo's README.md, docs/*.md and qwen4/README.md; PROMPT_TOKENS defaults to 3500, or what the server's context
-leaves), greedy, MAXTOK (160) tokens, thinking off. Every request first runs alone. Then all are sent together,
+repo's README.md, docs/*.md, qwen4/README.md and qwen4/docs/*.md; PROMPT_TOKENS defaults to 3500, or what the
+server's context leaves), greedy, MAXTOK (160) tokens, thinking off. Every request first runs alone. Then all are sent together,
 RUNS times, STAGGER (0) seconds apart: the first to finish its prompt decodes while the others still read theirs,
 which is the step shape a busy server has all the time and a test with one request at a time never has.
 
@@ -50,7 +50,7 @@ N = int(args.pop(0)) if args and args[0].isdigit() else min(3500, MML - MAXTOK -
 S = int(args.pop(0)) if args and args[0].isdigit() else 2
 RUNS = int(args.pop(0)) if args and args[0].isdigit() else 3
 files = args or [os.path.join(ROOT, "README.md")] + sorted(glob.glob(os.path.join(ROOT, "docs", "*.md"))) + [
-    os.path.join(ROOT, "qwen4", "README.md")]
+    os.path.join(ROOT, "qwen4", "README.md")] + sorted(glob.glob(os.path.join(ROOT, "qwen4", "docs", "*.md")))
 if N + MAXTOK + 100 > MML:
     sys.exit(f"{N} prompt tokens and {MAXTOK} answer tokens do not fit the server's context of {MML}")
 

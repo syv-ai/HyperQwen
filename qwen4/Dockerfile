@@ -3,7 +3,7 @@
 # patches/series applied by qwen4/apply.sh, and the track's CPU tests run at build time: a patch that stops
 # applying fails the build.
 #
-#   docker compose -f qwen4/docker-compose.yml up -d            (qwen4/README.md, "Quick start")
+#   cd qwen4 && docker compose up -d                            (qwen4/README.md, "Quick start")
 #   docker build -f qwen4/Dockerfile -t hyperqwen-qwen4 .       (the build context is the repository root)
 #
 # The base image is CUDA "base" plus nvcc, cudart-dev and curand-dev, not "devel". The wheels bring their own CUDA
