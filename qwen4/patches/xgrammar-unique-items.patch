@@ -1,0 +1,70 @@
+Opt-in, HQ_UNIQUE_ITEMS=1: a json_schema with uniqueItems goes to xgrammar, which compiles the schema and does not
+enforce the uniqueness (items, enum and the length bounds still bind; a warning is logged once). Without it vLLM
+counts uniqueItems as unsupported by xgrammar and falls back to guidance, which has no uniqueItems either and
+rejects Qwen4's tokenizer (not a fast tokenizer): the request fails with HTTP 400. The client checks uniqueness.
+
+Kind: feature
+What: uniqueItems served unenforced by xgrammar instead of an HTTP 400 (HQ_UNIQUE_ITEMS=1)
+Upstream: none (xgrammar tracking issue mlc-ai/xgrammar#968)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: xgrammar enforces uniqueItems, or guidance takes both Qwen4's tokenizer and uniqueItems
+
+--- exported from 74d5314 (xgrammar-unique-items); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/structured_output/backend_xgrammar.py b/v1/structured_output/backend_xgrammar.py
+index d2f889f..015b865 100644
+--- a/v1/structured_output/backend_xgrammar.py
++++ b/v1/structured_output/backend_xgrammar.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import json
++import os
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -33,6 +34,8 @@
+ 
+ logger = init_logger(__name__)
+ 
++_HQ_UNIQUE_ITEMS = os.environ.get("HQ_UNIQUE_ITEMS", "0") == "1"
++
+ 
+ @dataclass
+ class XgrammarBackend(StructuredOutputBackend):
+@@ -354,6 +357,8 @@
+ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
+     """Check if JSON schema contains features unsupported by xgrammar."""
+ 
++    unenforced: list[bool] = []
++
+     def check_object(obj: dict[str, Any]) -> bool:
+         if not isinstance(obj, dict):
+             return False
+@@ -375,8 +380,13 @@
+         if "array" in schema_types and any(
+             key in obj
+             for key in ("uniqueItems", "contains", "minContains", "maxContains")
++            if not (key == "uniqueItems" and _HQ_UNIQUE_ITEMS)
+         ):
+             return True
++        # HyperQwen (xgrammar-unique-items): xgrammar compiles uniqueItems and ignores it (items, enum and the
++        # length bounds still bind); the fallback, guidance, has no uniqueItems either.
++        if _HQ_UNIQUE_ITEMS and "array" in schema_types and obj.get("uniqueItems"):
++            unenforced.append(True)
+ 
+         # string + format with unsupported keywords
+         # is unsupported by xgrammar
+@@ -465,7 +475,11 @@
+ 
+         return False
+ 
+-    return check_object(schema)
++    if check_object(schema):
++        return True
++    if unenforced:
++        logger.warning_once("JSON schema uniqueItems is not enforced (HQ_UNIQUE_ITEMS=1): an array may repeat items")
++    return False
+ 
+ 
+ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
