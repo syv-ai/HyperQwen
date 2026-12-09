@@ -141,6 +141,9 @@ jobs:
           grep -A1 -E '^    command:' "$RUNNER_TEMP/default.yaml" | grep -q -- '- serve$'
           [ "$(args "$RUNNER_TEMP/default.yaml")" = 1 ]
           grep -q -E '^    init: true$' "$RUNNER_TEMP/default.yaml"
+          # the quick start runs Compose inside qwen4/, without -f: the same file, resolved to the same thing
+          (cd qwen4 && docker compose config) > "$RUNNER_TEMP/inside.yaml"
+          diff "$RUNNER_TEMP/default.yaml" "$RUNNER_TEMP/inside.yaml"
           # the shell's CUDA_VISIBLE_DEVICES numbers the host's cards: it stays out of a container with one card
           CUDA_VISIBLE_DEVICES=1 docker compose -f qwen4/docker-compose.yml config > "$RUNNER_TEMP/cvd.yaml"
           if grep CUDA_VISIBLE_DEVICES "$RUNNER_TEMP/cvd.yaml"; then exit 1; fi
@@ -160,15 +163,29 @@ jobs:
           grep -q 'CUDA_VISIBLE_DEVICES: "1"' "$RUNNER_TEMP/resolved.yaml"
           grep -q -E 'source: /tmp/elsewhere$' "$RUNNER_TEMP/resolved.yaml"
           grep -q -E 'count: -1$' "$RUNNER_TEMP/resolved.yaml"
+          # qwen4/.env.example with the "#" taken off every setting: a file Compose resolves, and they arrive
+          sed -E 's/^#([A-Z_]+=)/\1/' qwen4/.env.example > qwen4/.env
+          [ "$(grep -c -E '^[A-Z_]+=' qwen4/.env)" = 11 ]
+          docker compose -f qwen4/docker-compose.yml config | tee "$RUNNER_TEMP/example.yaml"
+          grep -q 'MODE: mtp$' "$RUNNER_TEMP/example.yaml"
+          grep -q 'MML: "32768"' "$RUNNER_TEMP/example.yaml"
+          grep -q 'KVM: "1600000000"' "$RUNNER_TEMP/example.yaml"
+          grep -q -- '- --enable-prefix-caching$' "$RUNNER_TEMP/example.yaml"
+          [ "$(args "$RUNNER_TEMP/example.yaml")" = 2 ]
+          grep -q -E 'source: /data/models$' "$RUNNER_TEMP/example.yaml"
+          grep -q -E 'count: -1$' "$RUNNER_TEMP/example.yaml"
           rm qwen4/.env
 
       # the entrypoint against a stub Hub: the image build runs it too, here it fails before the build starts
       - name: Entrypoint test
         run: bash qwen4/bench/test_docker_entrypoint.sh
 
-      # what serve.sh hands to `vllm serve` with and without HOST_KV, against a stub vllm
+      # what serve.sh hands to `vllm serve` with and without HOST_KV, and where it looks for the checkpoint and the
+      # drafter when MODEL and DRAFT are not given, against a stub vllm
       - name: Launcher test
-        run: bash qwen4/bench/test_serve_host_kv.sh
+        run: |
+          bash qwen4/bench/test_serve_host_kv.sh
+          bash qwen4/bench/test_serve_defaults.sh
 
       - uses: docker/setup-buildx-action@v3
 

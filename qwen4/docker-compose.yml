@@ -1,10 +1,12 @@
-# Qwen4-35B-A3B on one 24 GB card, in a container (qwen4/README.md, "Quick start").
+# Qwen4-35B-A3B on one 24 GB card, in a container (README.md, "Quick start"). In this directory:
 #
-#   docker compose -f qwen4/docker-compose.yml up -d                # MODE=conc: many requests at once
-#   MODE=mtp docker compose -f qwen4/docker-compose.yml up -d       # one user, the fastest single answer
-#   MODE=dflash docker compose -f qwen4/docker-compose.yml up -d    # one user's code and worked math (fetches the drafter)
-#   docker compose -f qwen4/docker-compose.yml logs -f
-#   docker compose -f qwen4/docker-compose.yml run --rm qwen4 prepare    # only fetch the checkpoint
+#   docker compose up -d                   # MODE=conc: many requests at once
+#   MODE=mtp docker compose up -d          # one user, the fastest single answer
+#   MODE=dflash docker compose up -d       # one user's code and worked math (fetches the drafter)
+#   docker compose logs -f
+#   docker compose run --rm qwen4 prepare  # only fetch the checkpoint
+#
+# From the top of the checkout the same commands take `-f qwen4/docker-compose.yml`.
 #
 # The first start fetches the checkpoint (43 GB) into ../models, the directory the venv install uses too, and
 # compiles the kernels into the qwen4-cache volume; a later start does neither. MODELS_DIR=<host directory> in
@@ -12,9 +14,9 @@
 #
 # Knobs are serve.sh's. The ones listed under `environment` below pass from the shell, as MODE does above;
 # qwen4/.env (never committed) goes into the container whole, so any other variable goes there. A variable given
-# in front of `up` is gone at the next `up` without it: what should stay goes into qwen4/.env. The port is
-# published on 127.0.0.1; BIND=0.0.0.0 serves other machines, and then set VLLM_API_KEY. SERVE_ARGS holds
-# arguments for `vllm serve` (SERVE_ARGS="--gpu-memory-utilization 0.85").
+# in front of `up` is gone at the next `up` without it: what should stay goes into qwen4/.env (.env.example has
+# the usual ones to copy from). The port is published on 127.0.0.1; BIND=0.0.0.0 serves other machines, and then
+# set VLLM_API_KEY. SERVE_ARGS holds arguments for `vllm serve` (SERVE_ARGS="--gpu-memory-utilization 0.85").
 #
 # GPU_COUNT=1 hands the container the first card the runtime lists, as its device 0. To pick another, put
 # GPU_COUNT=all and CUDA_VISIBLE_DEVICES=<index> into qwen4/.env. The shell's CUDA_VISIBLE_DEVICES is not passed

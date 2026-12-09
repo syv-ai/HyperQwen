@@ -5,7 +5,7 @@
 [Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
 
 `docker compose` is run in `qwen4/`, where `docker-compose.yml` is. From the top of the checkout the same
-commands take `-f qwen4/docker-compose.yml`.
+commands take `-f qwen4/docker-compose.yml`; CI resolves the file both ways and compares what comes out.
 
 The host needs Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),

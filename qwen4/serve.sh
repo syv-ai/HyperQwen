@@ -1,25 +1,32 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B on one 24 GB SM86 card with the measured recipe (qwen4/README.md).
 #
-#   MODE=conc   MODEL=<checkpoint> bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
-#   MODE=mtp    MODEL=<checkpoint> bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
-#   MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh
-#                                                        # single stream, code and structured text: DFlash2, 1 to 7
+#   MODE=conc   bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
+#   MODE=mtp    bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
+#   MODE=dflash bash qwen4/serve.sh   # single stream, code and structured text: DFlash2, 1 to 7
 #
-# MODEL is a converted checkpoint's directory. The published one (syvai/Qwen4-35B-A3B-HyperQwen) and a conversion
-# with `--mtp quant` serve every mode; a conversion without the MTP layer serves conc and dflash.
+# MODEL is a converted checkpoint's directory, and DRAFT (MODE=dflash) the DFlash2 drafter's. Without them it is
+# models/Qwen4-35B-A3B-HyperQwen and models/Qwen4-35B-A3B-Dflash2 at the top of the checkout, where the README's
+# `hf download` lines put the published ones. The published checkpoint (syvai/Qwen4-35B-A3B-HyperQwen) and a
+# conversion with `--mtp quant` serve every mode; a conversion without the MTP layer serves conc and dflash.
 #
 # Knobs: PORT (8000), K (the most draft tokens of a step: 8 in mtp, 7 in dflash), ADAPT (what one more draft token
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
 # then 2 in mtp), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
-# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, README "Long contexts");
+# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md);
 # extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
-MODEL=${MODEL:?MODEL=<converted checkpoint dir>}
+TOP=$(cd -- "$HERE/.." && pwd)
+if [ -z "${MODEL:-}" ]; then
+  MODEL=$TOP/models/Qwen4-35B-A3B-HyperQwen
+  [ -f "$MODEL/config.json" ] || {
+    echo "no checkpoint in $MODEL: give MODEL=<converted checkpoint dir>, or fetch the published one:" >&2
+    echo "  hf download syvai/Qwen4-35B-A3B-HyperQwen --local-dir $MODEL" >&2; exit 2; }
+fi
 [ -n "${VENV:-}" ] && source "$VENV/bin/activate"
 # host-kv: with HOST_KV=<GiB> the attention K/V of a context is kept in that much pinned host memory (vLLM's
 # HiSparse tier, 10,240 bytes a token); the card keeps the selection index, the pages being written and the rows
@@ -134,7 +141,7 @@ case "$MODE" in
       # token, and on sm_86 the kernel that resolves which rows are on the card has shared memory for 3 drafts
       export HQ_GDN_REPLAY=0
       adapt 0.15 3 2 22
-      [ "$K" -le 3 ] || { echo "K=$K: with HOST_KV a step drafts at most 3 tokens (README \"Long contexts\")" >&2; exit 2; }
+      [ "$K" -le 3 ] || { echo "K=$K: with HOST_KV a step drafts at most 3 tokens (qwen4/docs/long-contexts.md)" >&2; exit 2; }
     else
       export HQ_GDN_REPLAY=1
       adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
@@ -149,7 +156,12 @@ case "$MODE" in
     # rounded to int8 at load and its candidates come from the LM head's screen (dflash2-draft-fast): the same
     # drafts accepted as often, in less time and 0.2 GB less.
     export HQ_GDN_REPLAY=1 HQ_DFLASH_W8=${HQ_DFLASH_W8:-1}
-    DRAFT=${DRAFT:?MODE=dflash needs DRAFT=<directory of the DFlash2 drafter>}
+    if [ -z "${DRAFT:-}" ]; then
+      DRAFT=$TOP/models/Qwen4-35B-A3B-Dflash2
+      [ -f "$DRAFT/config.json" ] || {
+        echo "MODE=dflash: no drafter in $DRAFT: give DRAFT=<directory of the DFlash2 drafter>, or fetch it:" >&2
+        echo "  hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir $DRAFT" >&2; exit 2; }
+    fi
     draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
     adapt 0.065 7 7 20
     mml=4096 seqs=2 kvm=700000000
@@ -158,7 +170,7 @@ case "$MODE" in
 esac
 if [ "$HOST_KV" -gt 0 ]; then
   # MODE=dflash drafts 7 tokens, and with 3 its drafter is the slower of the two (see mtp above for the limit).
-  [ "$MODE" != dflash ] || { echo "HOST_KV serves MODE=conc and MODE=mtp (README \"Long contexts\")" >&2; exit 2; }
+  [ "$MODE" != dflash ] || { echo "HOST_KV serves MODE=conc and MODE=mtp (qwen4/docs/long-contexts.md)" >&2; exit 2; }
   # One request as long as the pool holds: a token takes 10,240 bytes of it in conc and 11,264 with the MTP
   # layer's two attention layers, and 100,000 or 90,000 tokens a GiB leave room for the pool's whole pages. Read
   # in chunks of 4096 tokens (the rows a chunk brings to the card shrink little with the chunk, so larger chunks

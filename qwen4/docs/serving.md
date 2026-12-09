@@ -33,6 +33,9 @@ under [The recipe](#the-recipe).
     MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
 
 `<checkpoint>` is the published directory or a `-v2m` conversion; a `-v2` conversion serves `conc` and `dflash`.
+Without `MODEL` and `DRAFT` the launcher takes `models/Qwen4-35B-A3B-HyperQwen` and `models/Qwen4-35B-A3B-Dflash2`
+at the top of the checkout, the directories the [setup guide](../README.md#without-docker)'s `hf download` lines
+make.
 
 What the recipe sets, and why:
 

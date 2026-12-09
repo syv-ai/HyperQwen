@@ -68,7 +68,8 @@ downloads a 0.8 GB drafter as well. [All results, and field reports from other c
 ## Options
 
 Each goes in front of the `up` line, as `MODE` does. An `up` without it starts the server without it, so what
-should stay goes into a file named `.env` next to `docker-compose.yml`, one `NAME=value` a line.
+should stay goes into a file named `.env` next to `docker-compose.yml`: `cp .env.example .env`, and take the `#`
+off the lines you want.
 
 | to | use |
 |---|---|
@@ -93,14 +94,14 @@ Instead of Docker you need a CUDA toolkit with `nvcc` on `PATH`, [uv](https://do
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
 bash qwen4/install.sh && source venv-qwen4/bin/activate
 hf download syvai/Qwen4-35B-A3B-HyperQwen --local-dir models/Qwen4-35B-A3B-HyperQwen
-MODE=mtp MODEL=$PWD/models/Qwen4-35B-A3B-HyperQwen bash qwen4/serve.sh
+MODE=mtp bash qwen4/serve.sh
 ```
 
 The first start compiles for 7 to 8 minutes, a later one takes 2. `MML`, `SEQS`, `KVM` and `PORT` go in front of
 `bash qwen4/serve.sh` as `MODE` does, and arguments for `vllm serve` go behind it: `--enable-prefix-caching`, or
-`--host 0.0.0.0` (with `VLLM_API_KEY=<key>` in front) to serve other machines. `MODE=dflash` needs its drafter:
-`hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2`, then
-`DRAFT=$PWD/models/Qwen4-35B-A3B-Dflash2` in front.
+`--host 0.0.0.0` (with `VLLM_API_KEY=<key>` in front) to serve other machines. `MODE=dflash` needs its drafter
+first: `hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2`. A checkpoint or a
+drafter in another place is `MODEL=<directory>` or `DRAFT=<directory>` in front.
 
 ## If it does not start
 
