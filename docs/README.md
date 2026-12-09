@@ -14,7 +14,7 @@ and name files relative to it: `single-user/start_qwen.sh` is `qwen3.8/single-us
 | [docs/quickstart.md](quickstart.md) | The Docker path to a running Qwen3.8-27B server, step by step. |
 | [docs/setups.md](setups.md) | Which of the five Qwen3.8-27B setups (A to E) fits, and the numbers behind each. |
 | [batch/](../qwen3.8/batch/) · [single-user/](../qwen3.8/single-user/) | The two serving modes: full benchmark tables, every env knob, systemd units. |
-| [qwen4/](../qwen4/README.md) | Qwen4-35B-A3B on one 24 GB card: quick start, the recipe and its knobs, the patch series, benchmarks. |
+| [qwen4/](../qwen4/README.md) | Qwen4-35B-A3B on one 24 GB card: the setup guide. Its [results, long contexts, knobs, patch series and benchmarks](../qwen4/README.md#more) are pages of their own under `qwen4/docs/`. |
 | [docs/install.md](install.md) | The bare-metal venv install, for when you are not using the container. |
 | [docs/debian-13-native.md](debian-13-native.md) | Native Debian 13 install: managed Python, pip CUDA and a verified two-card TP=2 DFlash2 service; one-card example unverified. |
 | [docs/docker.md](docker.md) | The container image, and an independent WSL2 reproduction. |
