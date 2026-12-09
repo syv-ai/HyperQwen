@@ -1,8 +1,9 @@
 # Long contexts
 
 [← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · **Long contexts** · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
 The model takes up to 1,048,576 tokens of context. `MML` is what the server accepts, and the KV cache (`KVM`, in
 bytes) has to hold it: a token of context costs 10.9 KB in `MODE=conc`, 12.2 KB in `MODE=mtp` and 11.1 KB

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # CPU test of where qwen4/serve.sh looks for the checkpoint and the drafter when MODEL and DRAFT are not given:
-# models/ at the top of the checkout, the directories the README's `hf download` lines make. serve.sh runs from a
-# copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments, so this
-# needs no GPU, model or network.
+# models/ at the top of the checkout, the directories the README's `hf download` lines make. And of the draft rows
+# it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). serve.sh runs from a
+# copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and what
+# it was given of the environment, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -11,7 +12,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var is a link)
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
-printf '#!/usr/bin/env bash\necho "argv: $*"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 CK=$T/co/models/Qwen4-35B-A3B-HyperQwen
 DR=$T/co/models/Qwen4-35B-A3B-Dflash2
@@ -19,6 +20,7 @@ FAILS=0; N=0
 # run [VAR=value ...]: OUT is what the stub printed (or serve.sh's message), RC the exit code
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
+        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV PATH="$T/bin:$PATH" WARMUP=0 "$@" bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
 }
@@ -81,6 +83,38 @@ has "  with the drafter under models/" "$OUT" "\"model\":\"$DR\""
 run MODE=dflash DRAFT="$T/other/draft"
 check "a DRAFT that is given: exit 0" 0 $RC
 has "  is the one used" "$OUT" "\"model\":\"$T/other/draft\""
+
+# The draft rows of a step: the drafter's K, and KCOPY (63) for requests that repeat their text. The KV pages and
+# the attention block are sized for the larger of the two.
+rows() {  # what, the rows wanted, HQ_SPEC_LOOKUP wanted, the attention block wanted
+  check "$1: exit 0" 0 $RC
+  N=$((N + 1))   # the count ends there: 4 is not 48
+  if printf '%s\n' "$OUT" | grep -q -E -e "\"num_speculative_tokens\":$2[,}]"; then echo "ok      $2 draft rows"
+  else FAILS=$((FAILS + 1)); echo "FAIL    $2 draft rows: [$OUT]"; fi
+  has "  HQ_SPEC_LOOKUP $3, attention block $4" "$OUT" "env: lookup=$3 block=$4"
+}
+run MODE=mtp;                    rows "MODE=mtp" 63 16:8:24 784
+run MODE=mtp KCOPY=48;           rows "MODE=mtp KCOPY=48" 48 16:8:24 640
+run MODE=mtp KCOPY=24;           rows "MODE=mtp KCOPY=24" 24 16:8:24 416
+run MODE=mtp LOOKUP=0;           rows "MODE=mtp LOOKUP=0: the drafter's eight" 8 none 256
+run MODE=mtp KCOPY=8;            rows "MODE=mtp KCOPY=8: no more rows than K, and MTP keeps its slots" 8 none 256
+run MODE=mtp ADAPT=0;            rows "MODE=mtp ADAPT=0: K rows in every step" 2 none 192
+run MODE=mtp K=4 LOOKUP=24;      rows "MODE=mtp K=4 LOOKUP=24" 63 24:4:24 784
+run MODE=mtp HOST_KV=4;          rows "MODE=mtp HOST_KV=4: the tier's three drafts" 3 none 208
+run MODE=dflash;                 rows "MODE=dflash: the most rows" 63 16:7:24 864
+run MODE=dflash KCOPY=48;        rows "MODE=dflash KCOPY=48" 48 16:7:24 704
+run MODE=dflash KCOPY=7;         rows "MODE=dflash KCOPY=7: the text in the drafter's slots" 7 16:7:24 272
+run MODE=dflash ADAPT=0;         rows "MODE=dflash ADAPT=0: the same" 7 16:7:24 272
+run MODE=dflash LOOKUP=0;        rows "MODE=dflash LOOKUP=0" 7 none 272
+run MODE=mtp HQ_ATTN_BLOCK=128;  rows "an HQ_ATTN_BLOCK that is given stays" 63 16:8:24 128
+run;                             check "the default mode has no drafter: exit 0" 0 $RC
+has "  and no lookup" "$OUT" "env: lookup=none block=112"
+run MODE=mtp LOOKUP= KCOPY=;     rows "empty values are the defaults (a compose file passes them so)" 63 16:8:24 784
+for bad in KCOPY=64 KCOPY=x LOOKUP=-1 LOOKUP=1.5; do
+  run MODE=mtp "$bad"
+  check "MODE=mtp $bad: exit 2" 2 $RC
+  hasnot "  and starts no server" "$OUT" "argv:"
+done
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]

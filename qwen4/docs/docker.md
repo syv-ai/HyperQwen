@@ -1,8 +1,9 @@
 # Docker
 
-[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-**Docker** · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) ·
+[Serving](serving.md) · [Copies and edits](spec-lookup.md) · **Docker** · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
 `docker compose` is run in `qwen4/`, where `docker-compose.yml` is. From the top of the checkout the same
 commands take `-f qwen4/docker-compose.yml`; CI resolves the file both ways and compares what comes out.

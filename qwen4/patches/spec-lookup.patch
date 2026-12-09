@@ -1,0 +1,1142 @@
+A request that repeats an earlier part of its own text drafts that text, and a step in which it does verifies
+more tokens than a drafter makes. HQ_SPEC_LOOKUP=match[:drafter[:rows]], off by default; serve.sh sets it in
+MODE=mtp and MODE=dflash (LOOKUP, KCOPY).
+
+A file sent back with an edit, a passage quoted word for word, a table written out again with one column
+changed: most of such an answer stands in the request already, behind the earlier occurrence of what it has
+just written. No drafter predicts those tokens better than the text does, and a draft taken from the text costs
+a verify row and nothing else. The DFlash2 drafter does not see the text at all once it is further back than its
+window: sending back a 220-line file it keeps 4.2 tokens per step, against 7.6 on a 30-line one.
+
+The worker (v1/worker/gpu/spec_decode/hq_spec_lookup.py): two Triton kernels over the token table the sampler
+keeps, so nothing leaves the device. After the drafter has proposed, they look for where the request's text goes
+on: behind the longest earlier occurrence of its last tokens, `match` (16) of them at least, the latest one among
+equals. An edit breaks such a repeat, and by that rule alone it takes 16 tokens to find the text again. The copy
+goes on sooner, a few tokens to the left or right of where it was: after a break, four tokens that repeat within
+48 tokens of the place the text had reached are enough, for the 96 tokens behind the last step that found the
+text. Where the text and the drafter propose different tokens one of them is wrong: the drafter, which copies
+less well than a copy does, or the text, because the request changes it there (an edit, which a drafter that has
+read the instruction gets right). So a step's drafts are one of two chains: the text in every slot, or the
+drafter's drafts with the text behind them, from the place the drafter's last tokens lead to (the drafter writes
+the edit and the copy goes on behind it). It is the drafter's chain until the text was right where the two
+differed, and from then on whichever of the two was ahead in the last such cases. A drafter that makes its block
+in one pass (DFlash2) is overlaid in every step; one that drafts token by token from the target's state (the MTP
+head) keeps its drafts in a step within its own count.
+
+The scheduler (v1/core/sched/hq_spec_adapt.py, next to spec-adapt-k) decides how many draft rows a step has:
+num_speculative_tokens at most (serve.sh: 63), one of the smaller counts in `rows` (24), or what the drafter
+makes (`drafter`: 8 or 7, within which spec-adapt-k stays). It follows each request's text on the CPU, one or
+two steps behind the worker: a request is on a source when its last 16 tokens stand earlier in its text, stays on
+it while its new tokens are the ones behind that place, and is back on it after a break by the worker's rule.
+From how long the runs between two breaks have been it takes the chance p that the text goes on, per token. A
+step of R rows then keeps p + p^2 + ... + p^R of them, a row costs 0.055 of a step without drafts (0.028 beyond
+48 rows), and the count with the most tokens per unit of time is drafted, the drafter's own when that is it.
+Right after a break a request that came back to its source before gets the smallest count: the worker puts the
+drafter's drafts in such a step and the text behind them. A source in the prompt ends where the prompt does, and
+the rows of a step end there too. A request whose text only happens to repeat leaves its source before the rows
+have paid for themselves: the tokens it has to stay on a source before its steps get rows again double each
+time, and a place found again by four tokens counts once the request has followed its source for 16 (an
+equation written out a second time is no copy that goes on after an edit). Requests that share a step share its
+count, so a step has the many rows only when every request in it that is past its prompt wants them.
+
+It rides on the per-step draft count of vLLM's dynamic speculative decoding, as spec-adapt-k does. The verify
+step gets its CUDA graphs for the wide counts too; the drafter's graphs stay those of its own counts
+(autoregressive/cudagraph_utils.py), a block drafter keeps its block (qwen3_dflash2.py, dflash/speculator.py),
+the draft logits cache has a row for every slot of a step (speculator.py), and the token table is kept dense
+(model_runner.py). Unset, empty or 0 changes nothing. Without HQ_SPEC_ADAPT a step's count is fixed and all of
+it the drafter's: the text then goes into a block drafter's slots and nowhere else.
+
+Limits. 63 draft rows a step: the sparse attention's index kernel takes 64 query rows of one request (with 65
+its Triton kernel asks for 151,552 bytes of shared memory where an RTX 3090 has 101,376). A drafter that hands
+the probabilities of its drafts to the rejection sampler (DFlash2) is overlaid for greedy requests only, since a
+copied token has no draft probability; with the MTP head a draft from the text is a deterministic proposal,
+accepted with the target's probability of it, and sampled requests take it too. The replay ring keeps a record
+per draft slot, so the page of the KV cache grows from 2,195,456 + 116,736 x 8 bytes to 2,195,456 + 116,736 x
+63, and serve.sh sizes the attention block to it (784 tokens in MODE=mtp, 864 in MODE=dflash): the default
+700 MB at MML=8192 hold 19,721 tokens instead of 37,281 in MODE=mtp and 17,625 instead of 29,239 in MODE=dflash
+(24 rows: 30,996 and 24,401; 48 rows: 24,302 and 20,252).
+
+The constants come from a replay, not from tok/s runs: the drafter's drafts at every position of 293 recorded
+greedy answers (nine copy tasks, the board, al_eval, al3, HumanEval and GSM8K problems; either drafter) go
+through the scheduler's module itself and the worker's rule in Python, in the engine's order (a step's count is
+chosen knowing the steps up to two before it), with the step time measured by rows: 7.3 ms without drafts, 10.5
+at 7, 17.2 at 24, 25.2 at 48 and 28.0 at 63 with DFlash2; 6.0, 12.5, 18.6, 26.5 and 29.2 with the MTP head. The
+replay's tok/s are within a few percent of the measured ones below, and the constants sit on a plateau in it
+(PATIENCE 8 to 20, RUN_PRIOR 120 to 400, ROW 0.045 to 0.065, ROW_FAR 0.02 to 0.04, a lower count of 24 to 40:
+all within 1%). Left out after the replay: a third count, one count of 63 alone, the end of a run predicted from
+the spread or the longest of the last runs, the smallest count for a source that was not followed yet (HumanEval
+6 to 7% slower), no drafter pass in a wide step (each break then costs two wide steps of one token).
+
+Measured on the 3090 at 270 W, 2026-12-09, one request at a time, greedy, MML=8192, decode tok/s
+(qwen4/bench/copy_bench.py), with the lookup against LOOKUP=0:
+                                                           MODE=dflash          MODE=mtp
+  220 lines of Python sent back as they are (2,256 tokens) 2,125 against 398    1,974 against 639
+  the same with one comment line added                     2,048 against 391    1,925 against 645
+  the same with an identifier renamed                      1,526 against 398    1,643 against 635
+  60 lines with that rename                                1,547 against 667    1,569 against 660
+  60 lines of a README sent back as they are               1,900 against 657    1,732 against 609
+  166 lines with type hints added                          1,258 against 685    1,170 against 655
+  140 lines of prose with the spelling fixed               1,151 against 377    1,502 against 615
+  40 JSON records with one field changed in some           1,275 against 687    1,150 against 642
+  a paragraph quoted from a 200-line text, then explained  333 against 288      344 against 338
+  board.py: the rename in a 30-line file                   946 against 734      754 against 624
+  board.py: essay / quicksort / JSON                       263 / 449 / 450 against 263 / 450 / 450
+                                                           286 / 421 / 462 against 286 / 422 / 462 (MODE=mtp)
+  al3.py, 200 prompts with nothing to copy                 228 against 230      254 against 256
+  HumanEval-164 (mean of the problems' rates)              152 solved, 881.4 against 153, 690.6
+                                                           152 solved, 756.6 against 151, 592.2 (MODE=mtp)
+  GSM8K-200                                                196 right, 545.4 against 196, 546.7
+                                                           194 right, 470.1 against 194, 473.3 (MODE=mtp)
+Every task came back with the same lines as with LOOKUP=0. HumanEval answers repeat the prompt's signature and
+docstring, which is where their tokens per step go from 6.8 to 9.7 and from 6.3 to 8.7. As with any other number
+of drafts in a step, an answer can part from the LOOKUP=0 run's at a token whose two best candidates are close (a
+step with other rows rounds differently): 20 of the 164 HumanEval answers and 2 of the 200 GSM8K answers did, in
+either mode. By the log-probabilities of a separate request the two tokens are within 1.2 nats of each other in
+42 of those 44 answers; in the other two (2.3 and 2.1 nats) the run with the lookup has the likelier token once
+and the run without it once.
+Slower with it than without, because a step gets its rows for a repeat that breaks at the next line: the 220
+lines sent back four spaces deeper, 362 against 397 tok/s in MODE=dflash and 549 against 633 in MODE=mtp, and
+with `# ` in front of every line, 366 against 408 and 580 against 641 (60 lines indented: 660 against 667 and
+630 against 664). And one of al_eval's two code answers, a class whose methods look alike, by 6% in MODE=dflash
+(both together 415-417 against 426-431 tok/s): it copies nothing and gets six steps with rows that keep little.
+By the most rows of a step, the 220-line rename and the plain copy (an earlier build of this patch): 24 rows
+1,218 and 1,332 tok/s in MODE=dflash (1,238 and 1,304 in MODE=mtp), 24 or 48 rows 1,437 and 1,813 (1,530 and
+1,674), 24 or 63 rows as above. A step without a copy takes 0.02 to 0.06 ms longer (the token table and the two
+kernels). At boot the two wide counts take 4 to 7 s and 0.33 to 0.36 GiB (their graphs and buffers).
+
+Checks, on the 3090 with the patch on the series and the launcher's defaults: arithmetic QA
+65/65, repeat_check.py and overlap_check.py pass in MODE=dflash, MODE=mtp and MODE=conc; al_eval prose / math /
+code 205 / 433-435 / 417 tok/s in MODE=dflash and 224-226 / 384-388 / 394-400 in MODE=mtp (LOOKUP=0 on the same
+day: 205 / 441 / 428 and 226 / 389 / 401); 96 streams in MODE=conc 2,742 and 2,759 tok/s, where nothing of this
+runs. qwen4/bench/test_spec_lookup.py compares the kernels with a plain model of the rule on the GPU (random
+histories at every setting, 56 cases); qwen4/bench/test_spec_adapt.py runs the scheduler's rule on the CPU.
+
+Kind: feature
+What: a request that repeats its own text drafts that text, up to 63 tokens a step (`HQ_SPEC_LOOKUP`; `LOOKUP`, `KCOPY`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM drafts a request's own text next to a model drafter, with the rows of a step following it
+
+--- exported from 5aedd4eae (spec-lookup); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+index 54bc86632..742d463b0 100644
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -247,6 +247,7 @@
+             quant_config=quant_config,
+             prefix=prefix,
+         )
++        from vllm.v1.core.sched.hq_spec_adapt import drafter_tokens
+         from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+             DFlashSpeculatorConfig,
+         )
+@@ -260,7 +261,8 @@
+             hidden_size=config.hidden_size,
+             taps=int(draft_config["conv_kernel_size"]),
+             group_size=int(draft_config["conv_group_size"]),
+-            block_size=speculator_config.num_query_tokens,
++            # HyperQwen (spec-lookup): the drafter's own block; num_query_tokens counts a step's draft rows
++            block_size=drafter_tokens(vllm_config) + (0 if speculator_config.sample_from_anchor else 1),
+             params_dtype=vllm_config.model_config.dtype,
+             quant_config=quant_config,
+         )
+diff --git a/v1/core/sched/hq_spec_adapt.py b/v1/core/sched/hq_spec_adapt.py
+index 9dcf2f460..99586ec17 100644
+--- a/v1/core/sched/hq_spec_adapt.py
++++ b/v1/core/sched/hq_spec_adapt.py
+@@ -23,9 +23,37 @@
+ num_speculative_tokens. Unset, empty or 0 is off, and so is a server without a drafter or with one draft token.
+ It is refused next to num_speculative_tokens_per_batch_size, which sets the count by batch size, and with data
+ parallelism, whose ranks have to draft the same count.
++
++HyperQwen (spec-lookup): a request that repeats an earlier part of its own text (a file sent back with an edit,
++a quoted passage) drafts that text (worker: spec_decode/hq_spec_lookup.py), and such drafts cost a verify row
++each and nothing else. HQ_SPEC_LOOKUP=match[:drafter[:rows]] with a `drafter` below num_speculative_tokens
++splits the count in two: the drafter drafts at most `drafter` tokens in a step and the rule above stays within
++that, and a step has num_speculative_tokens draft rows, or one of the smaller counts in `rows` (24 or 16,24),
++while the requests in it repeat their text.
++
++The scheduler follows each request's text itself, one or two steps behind the worker (the steps in flight): it
++is on a source when its last `match` tokens stand earlier in the text, and stays on it while its new tokens are
++the ones behind that place. An edit breaks that. The copy usually goes on a few tokens later and a few tokens to
++the left or right of where it was, and four tokens that repeat there put the request back on its source. (Four
++tokens repeat near the place of any repeat, so that counts for a step's rows once the request has followed its
++source for 16 tokens.) How long the runs between two breaks have been says how many rows pay: a step of R rows
++on a text that goes on with chance p per token keeps p + p^2 + ... + p^R of them, and the count with the most
++tokens per unit of time is drafted, the drafter's own when that is it. Right after a break the smallest of the
++counts is drafted for a request that came back to its source before: the worker puts the drafter's drafts in
++such a step and the text behind them. A source in the prompt ends where the prompt does, and the rows of a step
++end there too.
++
++A request whose text only happens to repeat (a common phrase, a signature) leaves its source for good before
++the rows have paid for themselves; the tokens it then has to stay on a source before its steps get more rows
++double each time, and return to `match` when a copy paid. Requests that share a step share its count, so a step
++has the many rows only when every request in it that is past its prompt wants them.
+ """
+ import math
+ import os
++from array import array
++from typing import NamedTuple
++
++import numpy as np
+ 
+ # A draft position's acceptance before the request has shown any, and how many observations that guess is worth.
+ # Optimistic: a request starts with many drafts and drops to few within a few steps of prose, which costs less
+@@ -35,6 +63,32 @@
+ # A request's state goes once no step was scheduled with it for this many steps (looked at every so many steps):
+ # it has ended, or it has waited long enough to start again.
+ FORGET_STEPS = 256
++# spec-lookup: the most tokens a repeat is measured by
++LOOKUP_MAX_MATCH = 32
++# How a request's text is followed after a break. It is back on its source when its last LOCAL tokens (up to
++# LOCAL_DEPTH count) repeat within WINDOW tokens to the left or right of where the source would have gone on,
++# while the break is at most REACH tokens back. The worker's kernel looks in the same places.
++LOCAL = 4
++LOCAL_DEPTH = 16
++WINDOW = 48
++REACH = 96
++# The tokens after a break for which a request that came back to its source before keeps the smallest count.
++PATIENCE = 12
++# The tokens a request has to have followed its source for before a place found again after a break counts for
++# its rows. Without it a repeat that is no copy (an equation written out again, the second of two methods that
++# start alike) is taken for one that goes on after an edit, by the next four tokens that repeat near its place.
++HELD = 16
++# The run between two breaks a request is taken to have before it has shown one, in tokens.
++RUN_PRIOR = 200.0
++# A draft row taken from the text costs a verify row: this much of a step without drafts, for the rows up to FAR
++# and for those beyond (an RTX 3090, either drafter: a step of 24 rows takes 17 to 19 ms, one of 48 rows 25 to
++# 27 ms and one of 63 rows 28 to 29 ms, where a step without drafts takes 6 to 7 ms; the experts that the rows
++# of one text read are more and more the same ones).
++ROW = 0.055
++ROW_FAR = 0.028
++FAR = 48
++# The most tokens a request can come to need on a source before its steps get more rows.
++NEED_MAX = 4096
+ 
+ 
+ def _parse(spec: str, kmax: int) -> tuple[float, int, float] | None:
+@@ -58,10 +112,50 @@
+     return (r, min(kmin, kmax), alpha) if r > 0 else None
+ 
+ 
+-def adapt_params(vllm_config) -> tuple[int, float, int, float] | None:
+-    """The most drafts of a step, r, kmin and alpha when this server's draft count follows acceptance; None when
+-    it stays as configured: HQ_SPEC_ADAPT unset or 0, no drafter, a drafter with one draft token or with no
+-    drafts to verify, a diffusion model."""
++def lookup_params(kmax: int) -> tuple[int, int, tuple[int, ...]] | None:
++    """match, the drafter's most drafts and the draft rows a step can have above that, of
++    HQ_SPEC_LOOKUP=match[:drafter[:rows]]; None where it says off (unset, empty, or match = 0). The drafter's
++    count is at most `kmax`, which it is when not given; the rows are `kmax` and the counts of `rows` between the
++    drafter's and that, none when the drafter's count is `kmax`."""
++    spec = os.environ.get("HQ_SPEC_LOOKUP", "").strip()
++    if not spec:
++        return None
++    parts = spec.split(":")
++    try:
++        match = int(parts[0])
++        drafter = int(parts[1]) if len(parts) > 1 and parts[1].strip() else kmax
++        rows = [int(x) for x in parts[2].split(",") if x.strip()] if len(parts) > 2 else []
++        ok = len(parts) <= 3 and 0 <= match <= LOOKUP_MAX_MATCH and drafter >= 1 and all(x >= 1 for x in rows)
++    except ValueError:
++        ok = False
++    if not ok:
++        raise ValueError(
++            f"HQ_SPEC_LOOKUP={spec!r}: want match[:drafter[:rows]], match the tokens that have to repeat before "
++            f"they are drafted (1 to {LOOKUP_MAX_MATCH}, 0 is off), drafter the most tokens the drafter drafts "
++            "in a step (1 or more), rows the smaller counts of draft rows a step can have while a request repeats "
++            "its text, next to num_speculative_tokens (one, or several with commas)"
++        )
++    if match <= 0:
++        return None
++    drafter = min(drafter, kmax)
++    levels = tuple(sorted({x for x in rows if drafter < x < kmax} | ({kmax} if drafter < kmax else set())))
++    return match, drafter, levels
++
++
++class Params(NamedTuple):
++    kmax: int       # the most tokens the drafter drafts in a step
++    r: float
++    kmin: int
++    alpha: float
++    levels: tuple[int, ...] = ()  # spec-lookup: the draft rows a step can have while its requests repeat their text
++    match: int = 0
++    greedy: bool = False  # the drafter's drafts carry probabilities: only greedy requests draft their own text
++
++
++def adapt_params(vllm_config) -> Params | None:
++    """The most drafts of a drafter's step, r, kmin and alpha when this server's draft count follows acceptance,
++    and what HQ_SPEC_LOOKUP adds to that; None when the count stays as configured: HQ_SPEC_ADAPT unset or 0, no
++    drafter, a drafter with one draft token or with no drafts to verify, a diffusion model."""
+     spec_config = vllm_config.speculative_config
+     if spec_config is None or getattr(vllm_config.model_config, "is_diffusion", False):
+         return None
+@@ -78,15 +172,30 @@
+         raise ValueError(
+             "HQ_SPEC_ADAPT does not work with data parallelism: its ranks have to draft the same count"
+         )
+-    return (kmax, *params)
++    lookup = lookup_params(kmax)
++    if lookup is not None and lookup[2]:
++        match, drafter, levels = lookup
++        r, kmin, alpha = params
++        greedy = getattr(spec_config, "draft_sample_method", None) == "probabilistic"
++        return Params(drafter, r, min(kmin, drafter), alpha, levels, match, greedy)
++    return Params(kmax, *params)
+ 
+ 
+-def adapt_range(vllm_config) -> range | None:
++def adapt_range(vllm_config) -> list[int] | None:
+     """The draft counts a step can have under HQ_SPEC_ADAPT, or None when the count stays as configured. Every
+-    one of them needs its CUDA graphs: the target's verify step of 1 + k rows and an autoregressive drafter's k
+-    passes."""
++    one of them needs its CUDA graphs: the target's verify step of 1 + k rows and, up to `drafter_tokens`, an
++    autoregressive drafter's k passes."""
++    params = adapt_params(vllm_config)
++    if params is None:
++        return None
++    return list(range(params.kmin, params.kmax + 1)) + list(params.levels)
++
++
++def drafter_tokens(vllm_config) -> int:
++    """The most tokens the drafter drafts in a step: num_speculative_tokens, or less where HQ_SPEC_LOOKUP keeps
++    the steps above its count for requests that repeat their text."""
+     params = adapt_params(vllm_config)
+-    return None if params is None else range(params[2], params[0] + 1)
++    return vllm_config.num_speculative_tokens if params is None else params.kmax
+ 
+ 
+ def controller(vllm_config) -> "SpecAdaptK | None":
+@@ -95,35 +204,167 @@
+     return None if params is None else SpecAdaptK(*params)
+ 
+ 
++def local_repeat(tok, n: int, center: int, least: int = LOCAL) -> tuple[int, int]:
++    """(tokens, pos): among the positions within WINDOW of `center`, the one behind the longest repeat of the
++    last tokens of tok[:n] (LOCAL_DEPTH of them at most, `least` at least); among equals the nearest to `center`,
++    then the later one. (0, 0) when there is none. The worker's kernel has the same rule."""
++    lo, hi = max(1, center - WINDOW), min(n - 1, center + WINDOW)
++    if hi < lo:
++        return 0, 0
++    pos = np.arange(lo, hi + 1)
++    length = np.zeros(pos.size, dtype=np.int64)
++    alive = np.ones(pos.size, dtype=bool)
++    for t in range(min(LOCAL_DEPTH, n)):
++        idx = pos - 1 - t
++        alive &= idx >= 0
++        alive[alive] = tok[idx[alive]] == tok[n - 1 - t]
++        if not alive.any():
++            break
++        length += alive
++    best = int(length.max())
++    if best < least:
++        return 0, 0
++    cand = pos[length == best]
++    dist = np.abs(cand - center)
++    return best, int(cand[dist == dist.min()][-1])
++
++
++class _Text:
++    """A request's text as far as the scheduler has seen it, and whether it repeats an earlier part of itself."""
++
++    __slots__ = (
++        "match", "paid", "tok", "n", "src", "run", "lost_at", "lost_src", "resyncs", "copied", "gap", "need",
++    )
++
++    def __init__(self, match: int, paid: int) -> None:
++        self.match = match
++        self.paid = paid  # the tokens a copy has to be long for its rows to have paid
++        self.tok = np.empty(4096, dtype=np.int32)
++        self.gap = 0.0  # the run between two breaks, in tokens: a running mean; 0 before the first break
++        self._start()
++
++    def _start(self) -> None:
++        self.n = 0          # tokens seen
++        self.src = -1       # where the source goes on; -1 off a source
++        self.run = 0        # tokens on the source since it was found, or found again
++        self.lost_at = -1   # the text's length at the last break, while the copy may still go on; else -1
++        self.lost_src = -1  # and where the source would have gone on
++        self.resyncs = 0    # the times this copy came back to its source after a break
++        self.copied = 0     # the tokens of this copy
++        self.need = self.match  # the tokens a new source has to hold before it counts
++
++    def _anywhere(self) -> int:
++        """Where the text went on after the latest earlier occurrence of its last `match` tokens, or -1."""
++        tok, n, match = self.tok, self.n, self.match
++        if n <= match:
++            return -1
++        cand = np.flatnonzero(tok[: n - 1] == tok[n - 1])
++        for t in range(1, match):
++            if cand.size == 0:
++                return -1
++            cand = cand[cand >= t]
++            cand = cand[tok[cand - t] == tok[n - 1 - t]]
++        return int(cand[-1]) + 1 if cand.size else -1
++
++    def update(self, token_ids) -> None:
++        """Take in the request's new tokens."""
++        n = len(token_ids)
++        if n < self.n:  # not the text that was seen
++            self._start()
++        old = self.n
++        if n <= old:
++            return
++        if n > len(self.tok):
++            tok = np.empty(max(n, 2 * len(self.tok)), dtype=np.int32)
++            tok[:old] = self.tok[:old]
++            self.tok = tok
++        tok = self.tok
++        if isinstance(token_ids, array):  # a TokenBuffer, whose own slices are lists
++            tok[old:n] = np.frombuffer(array.__getitem__(token_ids, slice(old, n)), dtype=np.int32)
++        else:
++            tok[old:n] = token_ids[old:n]
++        self.n = n
++        if self.src >= 0:
++            # the new tokens are in place, so a source that runs into them (a text with a period) compares too
++            differ = np.flatnonzero(tok[self.src : self.src + n - old] != tok[old:n])
++            good = int(differ[0]) if differ.size else n - old
++            self.src += good
++            self.run += good
++            self.copied += good
++            if not differ.size:
++                return
++            self.gap = 0.5 * (self.gap + self.run) if self.gap else float(self.run)
++            self.lost_at, self.lost_src = old + good, self.src
++            self.src, self.run = -1, 0
++        if self.lost_at >= 0:
++            if n - self.lost_at <= REACH:
++                run, pos = local_repeat(tok, n, self.lost_src + n - self.lost_at)
++                if run:
++                    self.src, self.run, self.lost_at = pos, run, -1
++                    self.resyncs += 1
++                    return
++            else:  # the copy is over: did its rows pay?
++                self.need = self.match if self.copied >= self.paid else min(2 * self.need, NEED_MAX)
++                self.lost_at, self.resyncs, self.copied = -1, 0, 0
++        pos = self._anywhere()
++        if pos >= 0:
++            if self.lost_at >= 0:  # within reach of the break: the same copy, from another place
++                self.resyncs += 1
++            else:
++                self.copied = 0
++            self.src, self.run, self.lost_at = pos, self.match, -1
++
++
+ class _Request:
+-    __slots__ = ("q", "n", "all_accepted", "step")
++    __slots__ = ("q", "n", "all_accepted", "step", "text", "sent")
+ 
+     def __init__(self, kmax: int) -> None:
+         self.q = [1.0] + [PRIOR] * kmax  # q[j]: draft j accepted, given that draft j - 1 was
+         self.n = [0] * (kmax + 1)        # how often draft j was seen
+         self.all_accepted = 0            # the last steps that kept every draft
+         self.step = 0                    # the last step that was scheduled with it
++        self.text = None                 # spec-lookup: its _Text, once a step asked for one
++        self.sent = (0, 0)               # the counts of its last two steps: the scheduler has not seen their tokens
+ 
+ 
+ class SpecAdaptK:
+-    def __init__(self, kmax: int, r: float, kmin: int = 1, alpha: float = 0.1) -> None:
++    def __init__(
++        self,
++        kmax: int,
++        r: float,
++        kmin: int = 1,
++        alpha: float = 0.1,
++        levels: tuple[int, ...] = (),
++        match: int = 0,
++        greedy: bool = False,
++    ) -> None:
+         self.kmax, self.r, self.kmin, self.alpha = kmax, r, min(kmin, kmax), alpha
++        # spec-lookup: the draft rows of a step whose requests repeat their text. With `greedy` (a drafter whose
++        # drafts carry probabilities) only in a step whose requests are all greedy: the slots behind the
++        # drafter's have no probabilities for the rejection sampler of a sampled request.
++        self.levels = tuple(sorted(x for x in levels if x > kmax)) if match > 0 else ()
++        self.match = match if self.levels else 0
++        self.greedy = greedy
++        self.most = max((kmax, *self.levels))  # the most drafts of any step
+         self.requests: dict[str, _Request] = {}
+         self.step = 0
+ 
+-    def _best(self, states: list[_Request], kmin: int, kmax: int) -> int:
+-        """The count with the most tokens per unit of time for these requests."""
+-        best, best_value = kmin, 0.0
++    def _tokens(self, states: list[_Request], kmax: int) -> list[float]:
++        """The tokens a step keeps for these requests, by its draft count 0..kmax."""
+         survive = [1.0] * len(states)
+-        tokens = float(len(states))
++        tokens = [float(len(states))]
+         for k in range(1, kmax + 1):
++            total = tokens[-1]
+             for i, s in enumerate(states):
+                 survive[i] *= s.q[k]
+-                tokens += survive[i]
+-            value = tokens / (1.0 + self.r * k)
+-            if k >= kmin and value > best_value:
+-                best, best_value = k, value
+-        return best
++                total += survive[i]
++            tokens.append(total)
++        return tokens
++
++    def _best(self, states: list[_Request], kmin: int, kmax: int) -> int:
++        """The count with the most tokens per unit of time for these requests."""
++        tokens = self._tokens(states, kmax)
++        return max(range(kmin, kmax + 1), key=lambda k: tokens[k] / (1.0 + self.r * k))
+ 
+     def observe(self, request_id: str, drafted: int, accepted: int) -> None:
+         """One request's verified step: `accepted` of its `drafted` tokens were kept."""
+@@ -142,8 +383,74 @@
+             s.n[j] += 1
+         s.all_accepted = s.all_accepted + 1 if accepted == drafted else 0
+ 
+-    def choose(self, limit: int, request_ids) -> int:
+-        """The number of tokens to draft in the step being scheduled for these requests, at most `limit`."""
++    def _wish(self, s: _Request, request) -> tuple[float, float, int] | None:
++        """For a request whose text repeats, (w, p, n): its text goes on behind the drafter's drafts of the step
++        being scheduled with chance w, from there token by token with chance p, and for n tokens at most. None
++        for a request that keeps the drafter's count."""
++        t = s.text
++        if t is None:
++            t = s.text = _Text(self.match, 2 * self.levels[-1])
++        t.update(request._all_token_ids)
++        if t.src >= 0:
++            if t.resyncs == 0 and t.copied + t.match < t.need and t.run < t.need:
++                return None  # a source that still has to hold
++            if t.resyncs > 0 and t.copied < HELD:
++                return None  # found again by a few tokens, and not followed for long before: no copy yet
++            at, most = t.src, self.levels[-1]
++        elif t.lost_at >= 0 and t.resyncs > 0 and t.copied >= HELD and t.n - t.lost_at <= PATIENCE:
++            # a break in a copy that came back to its source before: the smallest count, for the drafter's
++            # drafts and the text that the worker lines up behind them
++            at, most = t.lost_src + t.n - t.lost_at, self.levels[0]
++        else:
++            return None
++        if at < request.num_prompt_tokens:
++            # a source in the prompt ends with it; the two steps the scheduler has not seen may have kept all
++            # their drafts
++            most = min(most, request.num_prompt_tokens - at - s.sent[0] - s.sent[1] - 2)
++        most -= self.kmax
++        if most <= 0:
++            return None
++        run = t.gap or RUN_PRIOR
++        run = max(run, 0.5 * (run + t.run))  # the run under way counts once it is the longer one
++        p = 1.0 - 1.0 / max(run, 2.0)
++        return p**self.kmax if t.src >= 0 else 1.0, p, most
++
++    def _rows(self, limit: int, request_ids, states: list[_Request], requests) -> int:
++        """The draft rows of a step whose requests repeat their text, or 0 for the drafter's count."""
++        wishes, wishing = [], []
++        for r, s in zip(request_ids, states):
++            request = requests.get(r)
++            if request is None:
++                return 0
++            if request.num_computed_tokens < request.num_prompt_tokens:
++                continue  # still reading its prompt: it drafts nothing yet
++            if self.greedy and getattr(request.sampling_params, "temperature", 0.0) != 0.0:
++                return 0
++            wish = self._wish(s, request)
++            if wish is None:
++                return 0
++            wishes.append(wish)
++            wishing.append(s)
++        if not wishes:
++            return 0
++        kmax = min(self.kmax, limit)
++        drafter = self._tokens(wishing, kmax)
++        best, best_value = 0, max(drafter[k] / (1.0 + self.r * k) for k in range(min(self.kmin, kmax), kmax + 1))
++        for rows in self.levels:
++            if rows > limit:
++                break
++            # what the drafter's count keeps, and of the rows behind it what the text gives
++            tokens = drafter[kmax]
++            for w, p, most in wishes:
++                tokens += w * p * (1.0 - p ** min(rows - kmax, most)) / (1.0 - p)
++            value = tokens / (1.0 + self.r * kmax + ROW * (min(rows, FAR) - kmax) + ROW_FAR * max(rows - FAR, 0))
++            if value > best_value:
++                best, best_value = rows, value
++        return best
++
++    def choose(self, limit: int, request_ids, requests=None) -> int:
++        """The number of tokens to draft in the step being scheduled for these requests, at most `limit`.
++        `requests` are the scheduler's requests by id, whose token ids say whether one repeats its text."""
+         self.step += 1
+         states = []
+         for r in request_ids:
+@@ -155,10 +462,15 @@
+         if self.step % FORGET_STEPS == 0:  # requests that ended: their ids do not come back
+             keep = self.step - FORGET_STEPS
+             self.requests = {r: s for r, s in self.requests.items() if s.step > keep}
+-        kmax = min(self.kmax, limit)
+-        if kmax <= 1 or not states:
+-            return kmax
+-        best = self._best(states, min(self.kmin, kmax), kmax)
+-        # the drafts behind `best` are not seen: look at one more, two more, ... while every draft is kept
+-        run = min(s.all_accepted for s in states)
+-        return min(kmax, best + run - 2) if run >= 3 else best
++        count = self._rows(limit, request_ids, states, requests) if self.levels and requests is not None else 0
++        if not count:
++            count = kmax = min(self.kmax, limit)
++            if kmax > 1 and states:
++                count = self._best(states, min(self.kmin, kmax), kmax)
++                # the drafts behind it are not seen: look at one more, two more, ... while every draft is kept
++                run = min(s.all_accepted for s in states)
++                if run >= 3:
++                    count = min(kmax, count + run - 2)
++        for s in states:
++            s.sent = (s.sent[1], count)
++        return count
+diff --git a/v1/core/sched/scheduler.py b/v1/core/sched/scheduler.py
+index 3f69ae1b7..2e6e8793c 100644
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -381,7 +381,7 @@
+ 
+         self._hq_spec_adapt = hq_spec_adapt(vllm_config)
+         if self._hq_spec_adapt is not None:
+-            self.dynamic_sd_lookup = [0] + [self._hq_spec_adapt.kmax] * (
++            self.dynamic_sd_lookup = [0] + [self._hq_spec_adapt.most] * (
+                 self.scheduler_config.max_num_seqs
+             )
+             logger.info(
+@@ -391,6 +391,12 @@
+                 self._hq_spec_adapt.r,
+                 self._hq_spec_adapt.alpha,
+             )
++            if self._hq_spec_adapt.levels:
++                logger.info(
++                    "HQ_SPEC_LOOKUP: %s draft rows in a step whose requests repeat their text (%d tokens or more)",
++                    " or ".join(map(str, self._hq_spec_adapt.levels)),
++                    self._hq_spec_adapt.match,
++                )
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+ 
+@@ -1807,7 +1813,7 @@
+             if self._hq_spec_adapt is not None:
+                 # HyperQwen (spec-adapt-k)
+                 num_spec_tokens_to_schedule = self._hq_spec_adapt.choose(
+-                    num_spec_tokens_to_schedule, num_scheduled_tokens
++                    num_spec_tokens_to_schedule, num_scheduled_tokens, self.requests
+                 )
+ 
+         scheduler_output = SchedulerOutput(
+diff --git a/v1/worker/gpu/model_runner.py b/v1/worker/gpu/model_runner.py
+index dfd753e03..4e85e48e8 100644
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -302,6 +302,11 @@
+             self.speculative_config is not None
+             and self.speculative_config.speculator_config.prefer_dense_token_history
+         )
++        # HyperQwen (spec-lookup): its scan reads the token table in every step
++        from vllm.v1.core.sched.hq_spec_adapt import drafter_tokens, lookup_params
++
++        hq_lookup = lookup_params(self.num_speculative_steps) if self.speculative_config is not None else None
++        use_dense_all_token_ids |= hq_lookup is not None
+ 
+         # General request states.
+         self.req_states = RequestState(
+@@ -328,6 +333,33 @@
+                 self.speculative_config.uses_aux_hidden_states
+             )
+ 
++        # HyperQwen (spec-lookup): a request that repeats its own text drafts that text. A drafter that hands the
++        # probabilities of its drafts to the rejection sampler is only overruled for greedy requests. The drafter
++        # drafts at most `_hq_drafter_tokens` tokens in a step; a step with more draft rows than that is one for
++        # requests that repeat their text (the scheduler's choice: hq_spec_adapt.py), and a request in it that
++        # does not has its last token in the rows behind the drafter's. Where the text and the drafter have a
++        # different token for a row, the step's drafts are the drafter's with the text behind them, or the text's
++        # once the text was right where the two differed (hq_spec_lookup.py). That holds in every step for a
++        # drafter that drafts a block in one pass (it does not see the text further back than its window); one
++        # that drafts token by token from the target's state keeps its drafts in a step within its count.
++        self._hq_lookup = None
++        self._hq_drafter_tokens = self.num_speculative_steps
++        self._hq_lookup_in_block = False
++        if self.speculator is not None and hq_lookup is not None:
++            from vllm.v1.worker.gpu.spec_decode.hq_spec_lookup import Lookup
++
++            self._hq_drafter_tokens = drafter_tokens(vllm_config)
++            self._hq_lookup_in_block = bool(getattr(self.speculator, "hq_drafts_a_block", False))
++            self._hq_lookup = Lookup(
++                self.req_states,
++                self.max_num_reqs,
++                self.max_model_len,
++                self.num_speculative_steps,
++                hq_lookup[0],
++                greedy_only=bool(getattr(self.speculator, "use_draft_logits", False)),
++                device=self.device,
++            )
++
+         # Draft tokens propagation - for spec-dec + struct outputs.
+         self.draft_tokens_handler = DraftTokensHandler(self.device)
+ 
+@@ -1331,6 +1363,8 @@
+             req_index = self.req_states.req_id_to_index[req_id]
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
++            if self._hq_lookup is not None:
++                self._hq_lookup.add_request(req_index)  # HyperQwen (spec-lookup)
+             if self.speculator is not None:
+                 self.speculator.add_request(req_index, new_req_data)
+ 
+@@ -2474,10 +2508,24 @@
+                     self.req_states.next_prefill_tokens,
+                     self.sampler.sampling_states.temperature.gpu,
+                     self.sampler.sampling_states.seeds.gpu,
+-                    num_speculative_tokens=num_spec_tokens,
++                    num_speculative_tokens=min(num_spec_tokens, self._hq_drafter_tokens),
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            # HyperQwen (spec-lookup): also where only the width differs (a block drafter's drafts are its block)
++            if self._hq_lookup is not None and (
++                num_spec_tokens > self._hq_drafter_tokens
++                or (self._hq_lookup_in_block and num_spec_tokens > 0)
++                or draft_tokens.shape[1] != self.num_speculative_steps
++            ):
++                draft_tokens = self._hq_lookup.overlay(
++                    draft_tokens,
++                    input_batch.idx_mapping,
++                    num_sampled,
++                    self.sampler.sampling_states.temperature.gpu,
++                    num_spec_tokens,
++                    min(num_spec_tokens, self._hq_drafter_tokens),
++                )
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+diff --git a/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py b/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+index a4743c75a..e6f91b60f 100644
+--- a/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
++++ b/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py
+@@ -6,7 +6,7 @@
+ import torch
+ 
+ from vllm.config.compilation import CUDAGraphMode
+-from vllm.v1.core.sched.hq_spec_adapt import adapt_range
++from vllm.v1.core.sched.hq_spec_adapt import adapt_range, drafter_tokens
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.worker.gpu.block_table import BlockTables
+@@ -62,10 +62,11 @@
+         if specialize_spec_tokens:
+             speculative_config = self.vllm_config.speculative_config
+             assert speculative_config is not None
+-            # HyperQwen (spec-adapt-k): every count of the range, whatever the batch size
++            # HyperQwen (spec-adapt-k): every count of the range, whatever the batch size (spec-lookup: of the
++            # counts the drafter drafts; a step above them takes its further drafts from the request's text)
+             hq_counts = adapt_range(self.vllm_config)
+             dense_schedule = (
+-                list(hq_counts)
++                [k for k in hq_counts if k <= drafter_tokens(self.vllm_config)]
+                 if hq_counts is not None
+                 else build_dynamic_sd_schedule_lookup(
+                     speculative_config.num_speculative_tokens_per_batch_size,
+diff --git a/v1/worker/gpu/spec_decode/dflash/speculator.py b/v1/worker/gpu/spec_decode/dflash/speculator.py
+index c809eb98c..e0b737f8d 100644
+--- a/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -39,6 +39,7 @@
+ 
+ class DFlashSpeculator(DraftModelSpeculator):
+     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
++    hq_drafts_a_block = True  # HyperQwen (spec-lookup)
+ 
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         parallel_config = vllm_config.parallel_config
+@@ -69,7 +70,11 @@
+         speculator_config = speculative_config.speculator_config
+         assert isinstance(speculator_config, DFlashSpeculatorConfig)
+         self.sample_from_anchor = speculator_config.sample_from_anchor
+-        self.num_query_per_req = speculator_config.num_query_tokens
++        # HyperQwen (spec-lookup): the queries of the drafter's own block (speculator_config.num_query_tokens
++        # counts a step's rows, which can be more)
++        self.num_query_per_req = self.num_speculative_steps + (
++            0 if self.sample_from_anchor else 1
++        )
+ 
+         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
+             self.draft_model_config.hf_config
+diff --git a/v1/worker/gpu/spec_decode/hq_spec_lookup.py b/v1/worker/gpu/spec_decode/hq_spec_lookup.py
+new file mode 100644
+index 000000000..09c8ddfcd
+--- /dev/null
++++ b/v1/worker/gpu/spec_decode/hq_spec_lookup.py
+@@ -0,0 +1,339 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen (spec-lookup): where a request repeats its own text, the drafts are that text.
++
++A whole file sent back with an edit, a quoted passage, a table written out again: the next tokens stand in the
++request's own history, behind the earlier occurrence of what it has just written. No drafter predicts them
++better, and the DFlash2 drafter does not see them at all once they are further back than its window (a 220-line
++file to rename an identifier in: 4.2 tokens per step against 7.6 on a 30-line one).
++
++After a drafter has proposed, `Lookup.overlay` looks for where the request's text goes on: behind the longest
++earlier occurrence of its last tokens (`match` of them at least, up to MAX_DEPTH, the latest one among equals).
++An edit breaks such a repeat, and it takes `match` tokens until the text is found again that way. The copy goes
++on sooner than that, a few tokens to the left or right of where it was: after a break, LOCAL tokens that repeat
++within WINDOW tokens of the place the text had reached are enough (the nearest place among the longest repeats),
++for the REACH tokens behind the last step that found the text.
++
++The text and the drafter mostly propose the same tokens for a passage that repeats. Where they differ, one of
++them is wrong: the drafter (it copies less well than a copy does), or the text, because the request changes it
++there (an edit, which a drafter that has read the instruction gets right). A step's drafts are one of two
++chains. The text: its tokens in every slot. Or the drafter's drafts and the text behind them, from the place
++that the drafter's last tokens lead to (looked for like the place after a break: the drafter writes the edit,
++and the text goes on behind it). Which of the two: the drafter's chain until the text was right where the two
++differed, and from then on whichever of the two is ahead in such cases (LEAD_MOST of them at most, so that two
++cases the other way change it). A request that has left its text altogether has its last token in the slots
++behind the drafter's.
++
++Nothing leaves the device: two kernels over the token table the sampler already keeps. The target verifies a
++draft whoever made it, so greedy answers are the target's own either way; a sampled request keeps its
++distribution because a draft taken from the text is a deterministic proposal (accepted with the target's
++probability of it). A drafter that samples its drafts and hands their probabilities to the rejection sampler
++(DFlash2) is only overlaid for greedy requests: a copied token has no draft probability.
++
++HQ_SPEC_LOOKUP=match[:drafter[:rows]] turns it on (0, empty or unset: off), `match` being the tokens that have
++to repeat. Its other two fields let a step draft more tokens than the drafter makes while a request repeats its
++text; they are the scheduler's (core/sched/hq_spec_adapt.py), which decides a step's rows.
++"""
++import torch
++
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.v1.core.sched.hq_spec_adapt import LOCAL, LOCAL_DEPTH, REACH, WINDOW
++from vllm.v1.core.sched.hq_spec_adapt import LOOKUP_MAX_MATCH as MAX_DEPTH  # the longest repeat told from a longer
++
++logger = init_logger(__name__)
++
++HEAD = 4        # the tokens a block of positions is first tried with
++BLOCK = 256     # history positions per program of the scan
++LEAD_MOST = 2   # the most cases the text or the drafter can be ahead by, of those in which they differed
++# a request's state: the case of its last call (5 fields, see the kernel), the lead, and where its text went on
++# in the last step that found it (the position, and the text's length then; 0: nowhere)
++STATE = 8
++
++
++@triton.jit
++def _extend(row, pos, seq_len, active, match_len, T0: tl.constexpr, T1: tl.constexpr):
++    """Compare the tokens T0..T1-1 before the end of the text with those before each position."""
++    for t in tl.static_range(T0, T1):
++        tail_pos = seq_len - 1 - t
++        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
++        src_pos = pos - 1 - t
++        ok = active & (src_pos >= 0) & (tail_pos >= 0)
++        tok = tl.load(row + src_pos, mask=ok, other=-1)
++        active = ok & (tok == tail_tok)
++        match_len += active.to(tl.int64)
++    return active, match_len
++
++
++@triton.jit(do_not_specialize=["token_ids_stride", "scratch_stride", "Lp1"])
++def _scan_kernel(
++    token_ids_ptr,  # *int32 [max_num_reqs, token_ids_stride]
++    token_ids_stride,
++    idx_mapping_ptr,  # [B] batch index -> request state index
++    total_len_ptr,  # *int32 [max_num_reqs]
++    num_sampled_ptr,  # [B]
++    scratch_ptr,  # *int64 [B, scratch_stride], out
++    scratch_stride,
++    Lp1,  # more than any position
++    HEAD: tl.constexpr,
++    MIN_MATCH: tl.constexpr,
++    DEPTH: tl.constexpr,
++    BLOCK_L: tl.constexpr,
++):
++    """Per (request, block of positions): the best `match_len * Lp1 + pos` of the block, 0 where fewer than
++    MIN_MATCH tokens repeat. `pos` is the position behind an earlier occurrence of the request's last `match_len`
++    tokens: the text went on from there. Most blocks are done after HEAD tokens."""
++    b = tl.program_id(0).to(tl.int64)
++    blk = tl.program_id(1).to(tl.int64)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    # a masked entry of the batch (-1) has no history
++    seq_len = tl.load(total_len_ptr + req, mask=req >= 0, other=0).to(tl.int64)
++    num_sampled = tl.load(num_sampled_ptr + b)
++    row = token_ids_ptr + req * token_ids_stride
++    pos = blk * BLOCK_L + tl.arange(0, BLOCK_L).to(tl.int64)
++    active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
++    match_len = tl.zeros([BLOCK_L], dtype=tl.int64)
++    best = tl.zeros((), tl.int64)
++    if blk * BLOCK_L < seq_len:
++        active, match_len = _extend(row, pos, seq_len, active, match_len, 0, HEAD)
++        if tl.max(active.to(tl.int32), axis=0) > 0:
++            active, match_len = _extend(row, pos, seq_len, active, match_len, HEAD, MIN_MATCH)
++            if tl.max(active.to(tl.int32), axis=0) > 0:
++                active, match_len = _extend(row, pos, seq_len, active, match_len, MIN_MATCH, DEPTH)
++                best = tl.max(tl.where(match_len >= MIN_MATCH, match_len * Lp1 + pos, 0), axis=0)
++    tl.store(scratch_ptr + b * scratch_stride + blk, best)
++
++
++@triton.jit
++def _near(row, seq_len, drafts, n_drafts, center, top, on, LOCAL: tl.constexpr, DEPTH: tl.constexpr,
++          WINDOW: tl.constexpr, SPAN: tl.constexpr):
++    """(tokens, pos): among the positions within WINDOW of `center` (from 1, below `top`), the one behind the
++    longest repeat of the text's last tokens, the text being the request's with the first `n_drafts` of
++    `drafts` behind it; DEPTH tokens at most and LOCAL at least, among equals the nearest to `center`, then the
++    later one. (0, 0) where there is none, or `on` is not set."""
++    i = tl.arange(0, SPAN).to(tl.int64)
++    pos = center - WINDOW + i
++    alive = on & (i <= 2 * WINDOW) & (pos >= 1) & (pos < top)
++    length = tl.zeros([SPAN], dtype=tl.int64)
++    for t in tl.static_range(0, DEPTH):
++        in_drafts = n_drafts > t
++        tail_pos = seq_len - 1 - (t - n_drafts)
++        in_text = (n_drafts <= t) & (tail_pos >= 0)
++        tail = tl.where(
++            in_drafts,
++            tl.load(drafts + n_drafts - 1 - t, mask=in_drafts, other=0).to(tl.int64),
++            tl.load(row + tail_pos, mask=in_text, other=0).to(tl.int64),
++        )
++        src = pos - 1 - t
++        ok = alive & (src >= 0) & (in_drafts | in_text)
++        alive = ok & (tl.load(row + src, mask=ok, other=-1).to(tl.int64) == tail)
++        length += alive.to(tl.int64)
++    # the longest; the nearest; the later
++    key = tl.where(
++        length >= LOCAL,
++        length * (4 * WINDOW + 4) + 2 * (WINDOW - tl.abs(pos - center)) + (pos > center).to(tl.int64),
++        0,
++    )
++    best = tl.max(key, axis=0)
++    at = tl.max(tl.where((key == best) & (best > 0), pos, 0), axis=0)
++    return best // (4 * WINDOW + 4), at
++
++
++@triton.jit(
++    do_not_specialize=[
++        "token_ids_stride", "scratch_stride", "in_stride", "out_stride", "Lp1", "N_BLOCKS", "K", "K_IN", "WIDTH",
++    ]
++)
++def _draft_kernel(
++    token_ids_ptr,  # *int32 [max_num_reqs, token_ids_stride]
++    token_ids_stride,
++    idx_mapping_ptr,  # [B]
++    total_len_ptr,  # *int32 [max_num_reqs]
++    num_sampled_ptr,  # [B]
++    temp_ptr,  # *float32 [max_num_reqs]
++    scratch_ptr,  # *int64 [B, scratch_stride]
++    scratch_stride,
++    in_ptr,  # *int64 [B, in_stride]: the drafter's drafts
++    in_stride,
++    out_ptr,  # *int64 [B, out_stride], out
++    out_stride,
++    match_ptr,  # *int32 [B], out: the tokens that repeat, 0 where the text was not found
++    state_ptr,  # *int32 [max_num_reqs, STATE]
++    Lp1,
++    N_BLOCKS,
++    K,  # the draft slots of the step
++    K_IN,  # the leading slots the drafter filled, K at most
++    WIDTH,  # the slots of a row of `out`
++    MIN_MATCH: tl.constexpr,
++    GREEDY_ONLY: tl.constexpr,
++    K_PO2: tl.constexpr,
++    N_BLOCKS_PO2: tl.constexpr,
++    LEAD_MOST: tl.constexpr,
++    LOCAL: tl.constexpr,
++    LOCAL_DEPTH: tl.constexpr,
++    WINDOW: tl.constexpr,
++    REACH: tl.constexpr,
++    SPAN: tl.constexpr,
++    STATE: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    live = req >= 0
++    seq_len = tl.load(total_len_ptr + req, mask=live, other=0).to(tl.int64)
++    row = token_ids_ptr + req * token_ids_stride
++    drafts = in_ptr + b * in_stride
++    state = state_ptr + req * STATE
++    # a request drafts its text if it sampled in this step (a masked entry of the batch did not)
++    on = live & (tl.load(num_sampled_ptr + b) > 0)
++    if GREEDY_ONLY:
++        on = on & (tl.load(temp_ptr + req, mask=live, other=1.0) == 0.0)
++
++    # Where the text goes on. Anywhere, behind `MIN_MATCH` tokens that repeat (the scan):
++    nb = tl.arange(0, N_BLOCKS_PO2).to(tl.int64)
++    score = tl.max(tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < N_BLOCKS, other=0), axis=0)
++    match_len = score // Lp1
++    pos = score - match_len * Lp1
++    anywhere = on & (match_len >= MIN_MATCH)
++    # or, after a break, near the place it had reached: the last step that found the text noted where it went on
++    # and how long the text was
++    was_pos = tl.load(state + 6, mask=live, other=0).to(tl.int64)
++    was_len = tl.load(state + 7, mask=live, other=0).to(tl.int64)
++    reach = on & (was_len > 0) & (seq_len - was_len <= REACH)
++    near_len, near_pos = _near(
++        row, seq_len, drafts, 0, was_pos + seq_len - was_len, seq_len, reach & ~anywhere,
++        LOCAL, LOCAL_DEPTH, WINDOW, SPAN,
++    )
++    use = anywhere | (near_len > 0)
++    match_len = tl.where(anywhere, match_len, near_len)
++    pos = tl.where(anywhere, pos, near_pos)
++    # the place is noted while the text is found, and dropped once the break is out of reach
++    tl.store(state + 6, tl.where(use, pos, tl.where(reach, was_pos, 0)).to(tl.int32), mask=live)
++    tl.store(state + 7, tl.where(use, seq_len, tl.where(reach, was_len, 0)).to(tl.int32), mask=live)
++
++    k = tl.arange(0, K_PO2).to(tl.int64)
++    in_k = k < K
++    # the text went on from `pos`; where that runs into the end of the text, the text repeats with the period
++    # `seq_len - pos` and the drafts go round it
++    period = tl.maximum(seq_len - pos, 1)
++    tok = tl.load(row + pos + k % period, mask=use & in_k, other=0).to(tl.int64)
++    cur = tl.load(drafts + k, mask=k < K_IN, other=0).to(tl.int64)
++
++    # Which of the two was right where they differed. The request's last call noted the first slot in which
++    # they did: the text's length then, the slot, where the text went on from, and the two tokens. The text has
++    # grown since. If it reached that slot with the tokens both had for the slots before it, the token the
++    # target put there says who was right (or neither), and the lead moves by one.
++    p_len = tl.load(state, mask=live, other=0).to(tl.int64)
++    p_slot = tl.load(state + 1, mask=live, other=0).to(tl.int64)
++    p_pos = tl.load(state + 2, mask=live, other=0).to(tl.int64)
++    p_text = tl.load(state + 3, mask=live, other=0).to(tl.int64)
++    p_draft = tl.load(state + 4, mask=live, other=0).to(tl.int64)
++    lead = tl.load(state + 5, mask=live, other=0)
++    at = p_len + p_slot
++    settle = (p_len > 0) & (at < seq_len)
++    before = settle & (k < p_slot)
++    was = tl.load(row + p_pos + k % tl.maximum(p_len - p_pos, 1), mask=before, other=0)
++    came = tl.load(row + p_len + k, mask=before, other=0)
++    kept = tl.sum((before & (was != came)).to(tl.int32), axis=0) == 0
++    actual = tl.load(row + at, mask=settle, other=-1).to(tl.int64)
++    outcome = (actual == p_text).to(tl.int32) - (actual == p_draft).to(tl.int32)
++    lead = tl.where(settle & kept, tl.minimum(tl.maximum(lead + outcome, -LEAD_MOST), LEAD_MOST), lead)
++    tl.store(state + 5, lead, mask=live)
++    # and the first slot in which they differ now, for the next call
++    differ = use & in_k & (k < K_IN) & (tok != cur)
++    first = tl.min(tl.where(differ, k, K_PO2), axis=0)
++    tl.store(state, tl.where(first < K_PO2, seq_len, 0).to(tl.int32), mask=live)
++    tl.store(state + 1, first.to(tl.int32), mask=live)
++    tl.store(state + 2, pos.to(tl.int32), mask=live)
++    tl.store(state + 3, tl.sum(tl.where(k == first, tok, 0), axis=0).to(tl.int32), mask=live)
++    tl.store(state + 4, tl.sum(tl.where(k == first, cur, 0), axis=0).to(tl.int32), mask=live)
++
++    # The text in every slot where the two agree in the drafter's slots, or the text is ahead.
++    whole = use & ((first == K_PO2) | (lead > 0))
++    # Else the drafter's drafts, and behind them the text from where the drafts' last tokens lead: near where
++    # the text would be behind them, or would be had it gone on from the place noted.
++    behind = on & ~whole & (K > K_IN) & (use | reach)
++    center = tl.where(use, pos, was_pos + seq_len - was_len) + K_IN
++    led_len, led_pos = _near(
++        row, seq_len, drafts, K_IN, center, seq_len + 1, behind, LOCAL, LOCAL_DEPTH, WINDOW, SPAN
++    )
++    led = led_len > 0
++    # the text there runs into the drafter's drafts, and round the two
++    j = led_pos + (k - K_IN) % tl.maximum(seq_len + K_IN - led_pos, 1)
++    back = led & in_k & (k >= K_IN)
++    led_tok = tl.where(
++        j < seq_len,
++        tl.load(row + j, mask=back & (j < seq_len), other=0).to(tl.int64),
++        tl.load(drafts + j - seq_len, mask=back & (j >= seq_len), other=0).to(tl.int64),
++    )
++    # A step can have more slots than the drafter filled (the scheduler gave it the count of a request that
++    # repeats its text, and this one does not, or no longer). Every slot of a step is a row of the next forward,
++    # so it holds a token: the request's last one, a draft like any other, which the target keeps or not.
++    last = tl.load(row + seq_len - 1, mask=seq_len > 0, other=0).to(tl.int64)
++    rest = tl.where(led, led_tok, tl.where(use, tok, last))
++    out = tl.where(whole, tok, tl.where(k < K_IN, cur, rest))
++    tl.store(out_ptr + b * out_stride + k, tl.where(in_k, out, -1), mask=k < WIDTH)
++    tl.store(match_ptr + b, tl.where(use, match_len, 0).to(tl.int32))
++
++
++class Lookup:
++    def __init__(self, req_states, max_num_reqs: int, max_model_len: int, num_speculative_steps: int, match: int,
++                 greedy_only: bool, device: torch.device) -> None:
++        self.req_states = req_states
++        self.match = match
++        self.greedy_only = greedy_only
++        self.k = num_speculative_steps
++        self.lp1 = max_model_len + 1
++        self.n_blocks = triton.cdiv(max_model_len, BLOCK)
++        self.scratch = torch.zeros((max_num_reqs, self.n_blocks), dtype=torch.int64, device=device)
++        self.drafts = torch.full((max_num_reqs, num_speculative_steps), -1, dtype=torch.int64, device=device)
++        self.matched = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
++        self.state = torch.zeros((max_num_reqs, STATE), dtype=torch.int32, device=device)
++        # compile the two kernels now, not in a request's first step that repeats: a batch of one entry that is
++        # masked out reads nothing
++        none = torch.full((1,), -1, dtype=torch.int64, device=device)
++        self.overlay(
++            self.drafts[:1].clone(),
++            none,
++            torch.zeros(1, dtype=torch.int32, device=device),
++            torch.zeros(1, dtype=torch.float32, device=device),
++            num_speculative_steps,
++        )
++        logger.info(
++            "HQ_SPEC_LOOKUP: a request whose last %d tokens repeat drafts its own text (%d near the place it had "
++            "reached, after a break), in the drafter's slots once the text was right against the drafter%s",
++            match, LOCAL, " (greedy requests)" if greedy_only else "",
++        )
++
++    def add_request(self, req_index: int) -> None:
++        """A new request in this place: its drafts are the drafter's until its text was right against them."""
++        self.state[req_index] = 0
++
++    @torch.inference_mode()
++    def overlay(self, drafts: torch.Tensor, idx_mapping: torch.Tensor, num_sampled: torch.Tensor,
++                temperature: torch.Tensor, k: int, k_in: int | None = None) -> torch.Tensor:
++        """The drafts of the next step, [num_reqs, num_speculative_steps] in batch order, for a step of `k` draft
++        slots: `drafts` (whose first `k_in` slots the drafter filled, all `k` by default), or the text of a
++        request that repeats its text: in every slot, or in the slots behind the drafter's (see the module's
++        description). Behind the drafter's slots a request that does not repeat has its last token, and every
++        row has -1 behind the step's slots."""
++        num_reqs = drafts.shape[0]
++        states = self.req_states
++        token_ids = states.all_token_ids.gpu
++        # one compiled variant of each kernel, whatever the caller's integer types
++        drafts, idx_mapping = drafts.to(torch.int64), idx_mapping.to(torch.int64)
++        num_sampled, temperature = num_sampled.to(torch.int32), temperature.to(torch.float32)
++        _scan_kernel[(num_reqs, self.n_blocks)](
++            token_ids, token_ids.stride(0), idx_mapping, states.total_len.gpu, num_sampled, self.scratch,
++            self.scratch.stride(0), self.lp1, HEAD=min(HEAD, self.match), MIN_MATCH=self.match, DEPTH=MAX_DEPTH,
++            BLOCK_L=BLOCK,
++        )
++        out = self.drafts[:num_reqs]
++        _draft_kernel[(num_reqs,)](
++            token_ids, token_ids.stride(0), idx_mapping, states.total_len.gpu, num_sampled, temperature,
++            self.scratch, self.scratch.stride(0), drafts, drafts.stride(0), out, out.stride(0), self.matched,
++            self.state, self.lp1, self.n_blocks, k, k if k_in is None else k_in, self.k, MIN_MATCH=self.match,
++            GREEDY_ONLY=self.greedy_only, K_PO2=triton.next_power_of_2(self.k),
++            N_BLOCKS_PO2=triton.next_power_of_2(self.n_blocks), LEAD_MOST=LEAD_MOST, LOCAL=LOCAL,
++            LOCAL_DEPTH=LOCAL_DEPTH, WINDOW=WINDOW, REACH=REACH, SPAN=triton.next_power_of_2(2 * WINDOW + 1),
++            STATE=STATE,
++        )
++        return out
+diff --git a/v1/worker/gpu/spec_decode/speculator.py b/v1/worker/gpu/spec_decode/speculator.py
+index 8ce2229fc..250573d1a 100644
+--- a/v1/worker/gpu/spec_decode/speculator.py
++++ b/v1/worker/gpu/spec_decode/speculator.py
+@@ -166,6 +166,8 @@
+     # Draft prefill runs on the target's batch, so it can reuse the target
+     # forward's attention metadata. Otherwise the drafter rebuilds it.
+     can_reuse_target_attn_metadata: bool = True
++    # HyperQwen (spec-lookup): the drafter drafts a block of tokens in one pass (its size is not a step's rows)
++    hq_drafts_a_block: bool = False
+ 
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         assert vllm_config.speculative_config is not None
+@@ -183,6 +185,12 @@
+         self.speculative_config = vllm_config.speculative_config
+         self.method = self.speculative_config.method
+         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
++        if self.hq_drafts_a_block:
++            # HyperQwen (spec-lookup): a step can verify more tokens than this drafter drafts in its one pass
++            # (a request that repeats its text); the block stays the drafter's own
++            from vllm.v1.core.sched.hq_spec_adapt import drafter_tokens
++
++            self.num_speculative_steps = drafter_tokens(vllm_config)
+         self.draft_model_config = self.speculative_config.draft_model_config
+ 
+         self.scheduler_config = vllm_config.scheduler_config
+@@ -364,7 +372,9 @@
+         dtype, fill = self.draft_logits_spec(self.vllm_config)
+         self.draft_logits = DraftLogitsCache(
+             self.max_num_reqs,
+-            self.num_speculative_steps,
++            # HyperQwen (spec-lookup): the rejection sampler reads a row for every draft slot of a step, also
++            # the ones behind the drafter's block (placeholders, which it rejects)
++            self.speculative_config.num_speculative_tokens,
+             self.vocab_size,
+             dtype=dtype,
+             fill=fill,

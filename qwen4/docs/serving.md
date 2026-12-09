@@ -1,8 +1,9 @@
 # Serving
 
 [← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · **Serving** ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
 The server listens on `127.0.0.1:8000` once it logs `Application startup complete.`, and `[qwen4 warm-up] done`
 follows when the first-use kernels are compiled (on our 3090 box two minutes to the first line and 5 s more to the second; the first boot of a fresh install compiles the kernels and takes 7 to 8 minutes and half a minute). It is `vllm serve`'s OpenAI API with the model name
@@ -51,7 +52,9 @@ What the recipe sets, and why:
   and attention layer, in steps of 16 (192 tokens at K=2, 256 at K=8 in `MODE=mtp`, 272 at K=7 in `MODE=dflash`).
   At K=8 with 192-token blocks a quarter of every attention page was padding: the default cache of `MODE=mtp` held
   23,420 tokens and holds 27,679 with 256-token blocks (`MODE=dflash`: 15,326 and 19,005). The answers are the
-  same to the last bit with either block size (`repeat_check.py` with `COMPARE=`).
+  same to the last bit with either block size (`repeat_check.py` with `COMPARE=`). The ring has a record for
+  every draft row a step can have, so with the 63 rows of a step that copies (`KCOPY`, below) the block is 784
+  tokens in `MODE=mtp` and 864 in `MODE=dflash`.
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
@@ -102,6 +105,16 @@ What the recipe sets, and why:
   The graphs of the eight counts take 10 s and 0.61 GiB at boot (one count: 6 s and 0.46 GiB).
   With the MTP weights of before 2026-12-07 a third draft did not pay (2026-12-06, alternating boots: K=2 prose
   208-225 / math 293-306 / code 317-320, K=3 209-210 / 291-305 / 307-318).
+- MTP and DFlash: an answer that repeats the request's own text is drafted from that text (`spec-lookup`,
+  [Copies and edits](spec-lookup.md)). `LOOKUP` is how many tokens have to repeat before the text is drafted (16;
+  `0` turns it off) and `KCOPY` the most draft rows of a step for a request that repeats its text (63, which is
+  also the most a step verifies; `K` or less keeps every step at the drafter's count). The cost is KV cache: a
+  page grows with `KCOPY` (9.5 MB at 63 rows, 5.0 at 24, 3.1 with `LOOKUP=0`), and a request holds a fixed number
+  of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in `MODE=mtp` and
+  10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`); at `MML=8192` 19,721 and 17,625 (37,281 and 29,239
+  with `LOOKUP=0`, 30,996 and 24,401 with `KCOPY=24`, which has about two thirds of the speed on a long copy).
+  With `ADAPT=0` and with `HOST_KV` a step keeps the drafter's count: `MODE=dflash` then still takes the text
+  into the drafter's seven slots, `MODE=mtp` does without.
 - DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,
   `HQ_GDN_REPLAY=1` and the drafter named by `DRAFT`. The drafter runs on vLLM's FLASH_ATTN backend with a bf16
   cache of its own, which the speculative config has to say (`attention_backend`, `kv_cache_dtype`): the target's
@@ -109,8 +122,8 @@ What the recipe sets, and why:
   The drafter's projections are int8 (`HQ_DFLASH_W8=1`, which `serve.sh` sets; `HQ_DFLASH_W8=0` keeps them bf16) and
   its candidates come from the LM head's screen (`HQ_DFLASH_SCREEN=0` takes them from the whole head):
   `dflash2-draft-fast`, about 4% more tokens per second with the same drafts kept.
-  The drafter's window of 2,048 tokens sits in the same KV cache: the default 700 MB hold 19,005 tokens of context
-  (27,679 in `MODE=mtp`).
+  The drafter's window of 2,048 tokens sits in the same KV cache: the default 700 MB hold 10,386 tokens of context
+  (12,101 in `MODE=mtp`), and with `LOOKUP=0` 19,005 (27,679).
   vLLM's adaptive verification (`enable_adaptive_verification`), which would verify fewer rows where the drafter
   is unsure, is refused at boot: the PLE short-conv backend cannot trim a step's rows on the device.
 - MTP: `HQ_GDN_REPLAY=1` makes drafts affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of

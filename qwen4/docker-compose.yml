@@ -40,6 +40,8 @@ services:
       - MODE
       - K
       - ADAPT
+      - LOOKUP
+      - KCOPY
       - KVM
       - SEQS
       - MML

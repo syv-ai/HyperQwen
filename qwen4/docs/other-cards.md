@@ -1,8 +1,9 @@
 # On other cards and shared cards
 
-[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-[Docker](docker.md) · **Other cards** · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) ·
+[Serving](serving.md) · [Copies and edits](spec-lookup.md) · [Docker](docker.md) · **Other cards** ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
 From the PR #499 field reports:
 
