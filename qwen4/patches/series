@@ -42,3 +42,4 @@ spec-adapt-k.patch
 gdn-null-state-scatter.patch
 dflash2-draft-fast.patch
 hisparse-sm86.patch
+hisparse-prefill-rows.patch

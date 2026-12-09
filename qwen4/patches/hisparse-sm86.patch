@@ -15,8 +15,12 @@ Kind: feature
 What: HiSparse support on 24 GB SM86 cards (1M context at 130.7 tok/s without MTP, 258K at 278 tok/s with MTP K=3 + Vision + prefix caching)
 Upstream: partial (fixes 2 & 3 apply to upstream vLLM HiSparse on memory-constrained cards)
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 + HyperQwen main (67203f1)
+Retires-when: upstreamed
+
+--- exported from 6e5903eea (hisparse-sm86); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
+index 57c0e0db7..772087be1 100644
 --- a/v1/core/kv_cache_planning.py
 +++ b/v1/core/kv_cache_planning.py
 @@ -1602,11 +1602,7 @@
@@ -33,6 +37,7 @@ diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
              vllm_config.model_config.architectures,
              vllm_config.model_config,
 diff --git a/v1/hisparse/backend.py b/v1/hisparse/backend.py
+index bfdd59622..af60d703c 100644
 --- a/v1/hisparse/backend.py
 +++ b/v1/hisparse/backend.py
 @@ -62,12 +62,16 @@
@@ -58,6 +63,7 @@ diff --git a/v1/hisparse/backend.py b/v1/hisparse/backend.py
      def is_current_stream_capturing(self) -> bool:
          raise NotImplementedError
 diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
+index e58dbab30..bcb39ad74 100644
 --- a/v1/hisparse/runtime.py
 +++ b/v1/hisparse/runtime.py
 @@ -822,11 +822,22 @@
