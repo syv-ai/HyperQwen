@@ -1,0 +1,8 @@
+{
+  "name": "hyperqwen-qwen4-demo",
+  "private": true,
+  "type": "module",
+  "description": "Renders docs/media/qwen4.{mp4,avif} from real recordings. See render.mjs.",
+  "scripts": { "render": "node render.mjs" },
+  "dependencies": { "puppeteer": "^24.0.0" }
+}

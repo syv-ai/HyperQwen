@@ -18,10 +18,12 @@
 <a href="https://ko-fi.com/mhenrichsen"><img alt="support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20GPU%20time-FF5E5B?logo=kofi&logoColor=white"></a>
 </p>
 
-<a href="docs/media/demo.mp4"><img src="docs/media/demo.avif" alt="HyperQwen on one RTX 3090, Qwen3.8-27B: one request against stock vLLM, replayed from recorded token arrivals, then 64 requests at once" width="100%"></a>
+<a href="docs/media/qwen4.mp4"><img src="docs/media/qwen4.avif" alt="HyperQwen on one RTX 3090, Qwen4-35B-A3B: one request with and without draft tokens, replayed from recorded token arrivals, then 96 requests at once" width="100%"></a>
 
-<sub>Qwen3.8-27B: one request against stock vLLM, replayed in real time from recorded token arrivals, then 64 at once.
-<a href="docs/media/demo.mp4">1080p60 MP4</a> · <a href="qwen3.8/bench/demo">how it is made</a></sub>
+<sub>Qwen4-35B-A3B: one request with and without draft tokens, replayed in real time from recorded token arrivals,
+then a recorded run of 96 at once.
+<a href="docs/media/qwen4.mp4">1080p60 MP4</a> · <a href="qwen4/bench/demo">how it is made</a> ·
+<a href="qwen3.8/README.md">the Qwen3.8-27B film</a></sub>
 
 </div>
 
