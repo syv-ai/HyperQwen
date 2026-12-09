@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Move every mechanical vLLM pin in this repo from one release to the next, in one pass.
 
-    python scripts/pin-bump.py --from 0.29.0 --to 0.30.0 --fork ../vllm [--repo .] [--dry-run]
+    python scripts/pin-bump.py --from 0.29.0 --to 0.30.0 --fork ../../vllm [--repo ..] [--dry-run]
+
+--repo is the repository's root (the default: the one this file is in). The first five files are this track's,
+under its directory there (qwen3.8/); the docs and the README badge are the repository's.
 
 What it changes (and only this; narrative docs that describe a past pin are left for a person):
   - docker/requirements.txt  vllm==<old>          -> vllm==<new>
@@ -9,6 +12,8 @@ What it changes (and only this; narrative docs that describe a past pin are left
   - patches/apply.sh         the KVARN array's kvarn-*-<old>.patch names (the list lives here since syv-ai #242)
   - Dockerfile               the header comment's "vLLM <old>"
   - kvarn/install.sh         the "vLLM <old> venv" comment
+  - README.md                the vLLM badge
+  - docs/docker.md           "vLLM <old> pinned"
   - docs/install.md          the `pip install vllm==<old>` line, the patches' "written against", and
                              flashinfer-cubin==<x>, read from the cubin pin or matching flashinfer-python pin
                              in vLLM's own requirements/cuda.txt at the NEW tag
@@ -19,6 +24,7 @@ import argparse, re, subprocess, sys
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
+TRACK = Path(__file__).resolve().parent.parent.name  # this track's directory in the repository: qwen3.8
 
 
 def flashinfer_at(fork, tag):
@@ -38,7 +44,7 @@ def main():
     ap.add_argument("--from", dest="old", required=True)
     ap.add_argument("--to", dest="new", required=True)
     ap.add_argument("--fork", required=True, help="vLLM fork repo (bare or checkout) with the release tags")
-    ap.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
+    ap.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]))
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     old, new, root = a.old, a.new, Path(a.repo)
@@ -47,12 +53,13 @@ def main():
     # Every KVarN patch is named kvarn-[<part>-]<pin>.patch (four at 0.30.0: kvarn, kvarn-v2-runner,
     # kvarn-recycled-pages, kvarn-fp16-dequant), so one pattern follows the list as it grows.
     kv = (rf"\bkvarn-((?:[a-z0-9]+-)*){o}\.patch", rf"kvarn-\g<1>{new}.patch")
+    t = TRACK + "/"
     edits = {
-        "docker/requirements.txt": [(rf"^vllm=={o}(?=\r?$)", f"vllm=={new}"), (rf"# vllm=={o} ", f"# vllm=={new} ")],
-        "verify.sh": [(rf'\[ "\$VER" = "{o}" \]', f'[ "$VER" = "{new}" ]'), (rf"written against {o}\)", f"written against {new})")],
-        "patches/apply.sh": [kv],
-        "Dockerfile": [(rf"# vLLM {o} ", f"# vLLM {new} ")],
-        "kvarn/install.sh": [(rf"vLLM {o} venv", f"vLLM {new} venv")],
+        t + "docker/requirements.txt": [(rf"^vllm=={o}(?=\r?$)", f"vllm=={new}"), (rf"# vllm=={o} ", f"# vllm=={new} ")],
+        t + "verify.sh": [(rf'\[ "\$VER" = "{o}" \]', f'[ "$VER" = "{new}" ]'), (rf"written against {o}\)", f"written against {new})")],
+        t + "patches/apply.sh": [kv],
+        t + "Dockerfile": [(rf"# vLLM {o} ", f"# vLLM {new} ")],
+        t + "kvarn/install.sh": [(rf"vLLM {o} venv", f"vLLM {new} venv")],
         # (?![.\w]), not \b: "0.6.18\b" also matches inside "0.6.18.post1", so a second run would append ".post1" again
         "README.md": [(rf'alt="vLLM {o}"', f'alt="vLLM {new}"'), (rf"badge/vLLM-{o}-", f"badge/vLLM-{new}-")],
         "docs/docker.md": [(rf"vLLM {o} pinned", f"vLLM {new} pinned")],
@@ -85,9 +92,9 @@ def main():
     # pass because nothing listed them. docs/vllm-<old>.md and PATCHES.md are history and are skipped.
     tracked = subprocess.run(["git", "-C", str(root), "ls-files", "*.md", "*.sh", "*.txt", "Dockerfile*"],
                              capture_output=True, text=True, encoding="utf-8").stdout.split()
-    skip = set(edits) | {f"docs/vllm-{old.rsplit('.', 1)[0]}.md", "PATCHES.md"}
+    skip = set(edits) | {f"docs/vllm-{old.rsplit('.', 1)[0]}.md", t + "PATCHES.md"}
     for rel in tracked:
-        if rel in skip or rel.startswith(("patches/", "kvarn/files/")):
+        if rel in skip or rel.startswith((t + "patches/", t + "kvarn/files/")):
             continue
         try:
             n = len(re.findall(rf"(?<![\d.]){o}(?![\d])", (root / rel).read_bytes().decode("utf-8", "replace")))
@@ -105,7 +112,7 @@ def main():
             reqs[m.group(1).lower().replace("_", "-")] = (m.group(2), m.group(3))
     def ver(v):
         return tuple(int(x) if x.isdigit() else x for x in re.split(r"[.+-]", v))
-    ours = (root / "docker/requirements.txt").read_bytes().decode("utf-8")
+    ours = (root / t / "docker/requirements.txt").read_bytes().decode("utf-8")
     for m in re.finditer(r"^([A-Za-z0-9_.-]+)==([^\s#]+)", ours, re.M):
         name, pinned = m.group(1).lower().replace("_", "-"), m.group(2)
         if name == "vllm" or name not in reqs:

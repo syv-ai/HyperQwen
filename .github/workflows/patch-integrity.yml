@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Every job here checks the Qwen3.8-27B track, so its steps run in that track's directory.
+defaults:
+  run:
+    working-directory: qwen3.8
+
 jobs:
   model-verification:
     runs-on: ubuntu-latest
@@ -199,7 +204,7 @@ jobs:
           fetch-depth: 1
 
       - name: Validate patch series with git apply
-        run: bash patches/check_vllm_series.sh .ci/vllm/vllm
+        run: bash patches/check_vllm_series.sh ../.ci/vllm/vllm
 
   prepare-crash:
     runs-on: ubuntu-latest

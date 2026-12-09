@@ -369,7 +369,7 @@ model plus speculation on one 3090, not something DFlash2 does wrong — what is
 DFlash2's own is running out of state pages at five residents where MTP holds eight
 and reaches 383 tok/s aggregate at C8. For **one person** with normal context — what single-user mode is
 for — it is the fastest config in this repo. Full table in
-[single-user/README.md](../single-user/README.md).
+[single-user/README.md](../qwen3.8/single-user/README.md).
 
 ## What each step buys
 

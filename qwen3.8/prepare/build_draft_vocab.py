@@ -14,7 +14,7 @@ as `mtp.draft_lm_head.*` in model_extra_tensors.safetensors, plus the id map in
 `mtp_draft_vocab_ids.pt`. Needs the matching vLLM patch
 (patches/qwen3_5-mtp-draft-vocab.patch) to be used.
 
-Usage (from the repo root):
+Usage (from qwen3.8/):
   python prepare/build_draft_vocab.py /path/to/model --ids prepare/draft_vocab_ids.json  # shipped id list
   python prepare/build_draft_vocab.py /path/to/model --n 40960 --corpus f1 f2 ...        # or count your own
   python prepare/build_draft_vocab.py /path/to/model --stats                           # coverage per script

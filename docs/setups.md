@@ -33,8 +33,8 @@ back to MTP speculation on purpose, because DFlash2 past 64k is worth it only fo
 reproduction and loses to `SPEC=mtp CTX=long` about 2:1 on everything else; at E
 the KVarN cache buys the context instead, so DFlash2 stays on. A needs no edit at
 all — batch ignores `SPEC` and says so on startup. Every knob, and what each costs:
-[single-user/README.md](../single-user/README.md#if-you-are-the-only-user-do-this) ·
-[batch/README.md](../batch/README.md).
+[single-user/README.md](../qwen3.8/single-user/README.md#if-you-are-the-only-user-do-this) ·
+[batch/README.md](../qwen3.8/batch/README.md).
 
 On a compute capability 8.6 GPU (RTX 3090-class), `SPEC=mtp CTX=long` and `SPEC=dflash2 CTX=long` run on an int8 KV cache read by the
 [pth-flash-attn](https://github.com/noon-at-cgn/pth-flash-attn) kernel by default (`PTH_FA=1`, source vendored in `pthfa/`): the target and the
@@ -56,7 +56,7 @@ an explicit `FA2_FP8KV=1` refuses it, and refuses any other `SPEC`/`CTX`. The ev
 ## The numbers behind that
 
 
-| | **batch** → [batch/](../batch/) | **single** → [single-user/](../single-user/) |
+| | **batch** → [batch/](../qwen3.8/batch/) | **single** → [single-user/](../qwen3.8/single-user/) |
 |---|---|---|
 | **best for** | API backends, pipelines, many concurrent requests | one or a few people chatting |
 | **64 concurrent** (128 in / 512 out) | **~1,035 tok/s** decode, 948 e2e — ~1,222 with every layer int8 | n/a — 8 slots |
@@ -68,5 +68,5 @@ an explicit `FA2_FP8KV=1` refuses it, and refuses any other `SPEC`/`CTX`. The ev
 Speculation wins below ~8 concurrent users, plain batching above — earlier on long
 sessions, where a speculating request reserves recurrent-state pages the pool has
 few of ([measurement](long-context.md)). Both modes share one install.
-[Full prefill matrix](../batch/README.md#prefill) ·
+[Full prefill matrix](../qwen3.8/batch/README.md#prefill) ·
 [how each number was won](optimizations.md).

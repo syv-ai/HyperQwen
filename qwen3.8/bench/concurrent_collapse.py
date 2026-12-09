@@ -22,10 +22,12 @@ LABEL = sys.argv[1]
 TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 LONG = int(sys.argv[3]) if len(sys.argv) > 3 else 9000
 HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(HERE)
-# Filler from the repo's own docs, so the script needs nothing but a checkout.
+# Filler from the repo's own docs (this track's pages and the repository's docs/), so the script needs nothing but
+# a checkout.
+GUIDES = os.path.join(os.path.dirname(REPO), "docs")
 DOCS = "\n\n".join(open(os.path.join(REPO, f)).read() for f in sorted(os.listdir(REPO)) if f.endswith(".md"))
-DOCS += "\n\n" + "\n\n".join(open(os.path.join(REPO, "docs", f)).read()
-                            for f in sorted(os.listdir(os.path.join(REPO, "docs"))) if f.endswith(".md"))
+DOCS += "\n\n" + "\n\n".join(open(os.path.join(GUIDES, f)).read()
+                            for f in sorted(os.listdir(GUIDES)) if f.endswith(".md"))
 BANG = re.compile(r"!{8,}")
 
 

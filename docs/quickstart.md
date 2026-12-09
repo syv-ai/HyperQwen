@@ -7,7 +7,7 @@ for a verified two-RTX-3090 TP=2 DFlash2 service and an unverified one-card exam
 [← back to the main README](../README.md)
 
 ```bash
-git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
+git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen/qwen3.8
 cp .env.example .env                      # PowerShell: Copy-Item .env.example .env
 make keygen                               # or: echo "VLLM_API_KEY=$(openssl rand -hex 24)" >> .env
 docker compose --profile single up -d     # chatting; `--profile batch` for an API backend
@@ -23,8 +23,8 @@ NVIDIA driver and the NVIDIA Container Toolkit.
 One GPU runs one mode at a time (`docker compose --profile single down`
 before switching). The shipped `.env` is the single-user DFlash2 profile
 (`SPEC=dflash2`, `PREFIX_CACHE=1`); every knob is documented in
-[single-user/README.md](../single-user/README.md) and
-[batch/README.md](../batch/README.md).
+[single-user/README.md](../qwen3.8/single-user/README.md) and
+[batch/README.md](../qwen3.8/batch/README.md).
 
 First boot usually takes **2–15 min** once the image is pulled (the entrypoint warns it can pass 30 min on a slow link or disk): it pulls the image (~9.5 GB), downloads and
 requantizes the model (~20 GB, once, into `./models`), then compiles

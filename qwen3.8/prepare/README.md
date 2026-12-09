@@ -2,7 +2,7 @@
 
 The published W4A16 quant of Qwen3.8-27B is not servable on 24 GB as it ships: two
 2.5 GB bf16 embedding matrices and an unquantized MTP draft module. These scripts
-fix that in place, on the CPU, once. They are the [Setup](../docs/install.md) steps,
+fix that in place, on the CPU, once. They are the [Setup](../../docs/install.md) steps,
 and `docker compose run --rm prepare` (see [docker/prepare.sh](../docker/prepare.sh))
 runs exactly them, each skipped when its result is already in the model dir.
 
@@ -35,7 +35,7 @@ Every in-place script runs that check before it opens a shard, and exits with on
 if it does not match (`prepare/quant_schema.py`). A wrong checkpoint costs a second and
 writes nothing, instead of a `KeyError: 'ignore'` after the shard has been replaced (#241).
 
-Run from the repo root, in order — `quant_lm_head.py` first, because
+Run from `qwen3.8/`, in order — `quant_lm_head.py` first, because
 `build_draft_vocab.py` slices its rows:
 
 ```bash
@@ -77,7 +77,7 @@ to `--out`. An ordinary `--ids` head build still ignores `--corpus`.
 ## A different checkpoint
 
 For an already prepared Arete-27B checkpoint, its provenance and a measured
-single-RTX-3090 batch profile, see [the Arete recipe](../docs/arete.md). Arete has
+single-RTX-3090 batch profile, see [the Arete recipe](../../docs/arete.md). Arete has
 no MTP head, so its preparation omits the MTP and draft-vocabulary steps.
 
 
@@ -113,7 +113,7 @@ rebuildable from scratch — that is what [drafter/](../drafter/) is.
 the script to run for whatever is missing. Each in-place script backs up what it
 rewrites next to the original (`.bak*`), so a step can be undone without re-downloading
 19.5 GB. Why each one is worth doing, with measurements:
-[docs/optimizations.md](../docs/optimizations.md).
+[docs/optimizations.md](../../docs/optimizations.md).
 
 `docker/prepare.sh` runs on every container start, so a file that a killed run leaves
 half-written stops every later start (#195). `atomic_publish.py` holds the write protocol

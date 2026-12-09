@@ -24,7 +24,7 @@
 # a restart loop. The wrapper's exit code is the server's, so Restart=on-failure
 # behaves as before. To enable it in the unit:
 #   Environment=WARMUP=1
-#   ExecStart=/bin/bash %h/qwen-serving/single-user/qwen-server.sh
+#   ExecStart=/bin/bash %h/qwen-serving/qwen3.8/single-user/qwen-server.sh
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"

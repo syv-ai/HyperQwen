@@ -23,7 +23,7 @@
 <a href="docs/media/demo.mp4"><img src="docs/media/demo.avif" alt="HyperQwen on one RTX 3090: one request against stock vLLM, replayed from recorded token arrivals, then 64 requests at once" width="100%"></a>
 
 <sub>One request against stock vLLM, replayed in real time from recorded token arrivals, then 64 at once.
-<a href="docs/media/demo.mp4">1080p60 MP4</a> · <a href="bench/demo">how it is made</a></sub>
+<a href="docs/media/demo.mp4">1080p60 MP4</a> · <a href="qwen3.8/bench/demo">how it is made</a></sub>
 
 </div>
 
@@ -47,7 +47,7 @@ pipeline on top.
 | **D · long context** | prompts up to 150k tokens | `SPEC=mtp` and `CTX=long` | `--profile single` | 150k context, ~95-100 tok/s |
 | **E · huge context** | 200k tokens and beyond | add `CTX=huge` | `--profile single` | 240k context, 67 tok/s mixed and 164 while quoting |
 
-[Which setup do I want?](docs/setups.md) · [single-user/](single-user/) · [batch/](batch/) ·
+[Which setup do I want?](docs/setups.md) · [single-user/](qwen3.8/single-user/) · [batch/](qwen3.8/batch/) ·
 [the numbers behind the table](docs/setups.md#the-numbers-behind-that)
 
 </details>
@@ -67,7 +67,13 @@ pipeline on top.
 
 </details>
 
-Each model has its own install below; a card runs one model and one mode at a time.
+Each model has its own directory and its own install below; a card runs one model and one mode at a time.
+
+| | |
+| --- | --- |
+| [`qwen3.8/`](qwen3.8/) | Qwen3.8-27B: the container and the launchers, the patch series for vLLM 0.34.0, model preparation, benchmarks |
+| [`qwen4/`](qwen4/) | Qwen4-35B-A3B: its own launcher, image and patch series on a newer vLLM |
+| [`docs/`](docs/) | the guides: install, setups, hardware, clients, benchmarks, field reports |
 
 ## Install
 
@@ -76,13 +82,14 @@ Each model has its own install below; a card runs one model and one mode at a ti
 ### Qwen3.8-27B · Docker
 
 ```bash
-git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
+git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen/qwen3.8
 cp .env.example .env                      # PowerShell: Copy-Item .env.example .env
 
 docker compose --profile single up -d     # one or a few people chatting
 docker compose --profile batch  up -d     # API backend, many concurrent requests
 ```
 
+Everything for this model is in [`qwen3.8/`](qwen3.8/), and its commands run from there.
 First start pulls the image (9.5 GB) and requantizes the model (~20 GB, once,
 into `./models`), then serves on `:18020`. One GPU runs one mode at a time.
 While the model downloads, compose shows `prepare-1 Waiting` and the server
@@ -93,6 +100,9 @@ The model needs one card with 24 GB or more, or two cards together: on 16 GB or 
 
 - **Before exposing it** — compose publishes the port on `127.0.0.1` only (`BIND` in `.env`, default `127.0.0.1`), so another machine cannot reach it until you set a key and `BIND=0.0.0.0`; outside a container, no key means the server binds `127.0.0.1` only:
   `echo "VLLM_API_KEY=$(openssl rand -hex 24)" >> .env && echo BIND=0.0.0.0 >> .env`
+- **A checkout from before `qwen3.8/` existed** — these files were at the top of the repository then, and
+  after `git pull` your `.env`, `models/`, `venv/` and `api_key.txt` are still there:
+  [what to move](qwen3.8/README.md#coming-from-an-older-checkout)
 - **Linux** — Docker CE with the NVIDIA Container Toolkit, not the snap Docker;
   `sudo docker run --rm --gpus all ubuntu nvidia-smi` should list your cards first
   ([docs/docker.md](docs/docker.md)). No Docker: [docs/install.md](docs/install.md)
@@ -155,7 +165,7 @@ models.
 [All guides](docs/README.md) · [Gotchas](docs/gotchas.md) ·
 [Report a field test](https://github.com/syv-ai/HyperQwen/issues/new?template=field-report.yml) ·
 [Benchmarks](docs/benchmarks.md) · [Quality](docs/quality.md) · [How it works](docs/optimizations.md) ·
-[Patches](PATCHES.md) · [Roadmap](docs/roadmap.md)
+[Patches](qwen3.8/PATCHES.md) · [Roadmap](docs/roadmap.md)
 
 ## Field tests wanted
 

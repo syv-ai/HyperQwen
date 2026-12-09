@@ -1,0 +1,13 @@
+# What this track makes next to its sources (venv, models, .env, api_key.txt, qwen.log: the repository's .gitignore)
+bench/quality-data/
+bench/results/
+bench/results-prefill-ab/
+drafter/data/
+drafter/runs/
+# fa2/build.py run in place, instead of through fa2/install.sh
+fa2/build-*/
+fa2/third_party/
+fa2/python/**/*.so
+
+# Turing launcher server logs
+/logs/

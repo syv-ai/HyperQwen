@@ -1,11 +1,9 @@
-# build context = the repo, minus everything that is local state
+# build context = this directory (the Qwen3.8-27B track), minus everything that is local state
 .git
 venv
-venv-qwen4
 hfvenv
 models
 .env
-qwen4/.env
 api_key.txt
 *.log
 __pycache__
@@ -23,6 +21,5 @@ marlin-tune/cuda13-home
 fa2/build-*
 fa2/third_party
 fa2/python/**/*.so
-# the README film and its renderer's npm tree are not needed at runtime
-docs/media
+# the README film's renderer's npm tree is not needed at runtime
 bench/demo/node_modules

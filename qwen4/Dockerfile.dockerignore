@@ -1,0 +1,6 @@
+# What qwen4/Dockerfile's build sends to the builder. Its context is the repository root; BuildKit reads this
+# file, named after the Dockerfile, in place of a .dockerignore there. Only qwen4/ goes, without local state.
+*
+!qwen4
+qwen4/.env
+**/__pycache__

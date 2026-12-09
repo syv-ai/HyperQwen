@@ -18,7 +18,7 @@ resume repair or model loading, and stays held through all writes. The sidecar
 file remains after the lock is released; its presence does not mean a run is
 active. Normal completion unlocks it. On Linux, if the generator is killed before
 cleanup, forked engine children can retain the inherited lock until their last
-descriptor closes. From the repository root, `fuser -v drafter/data/gen.jsonl.lock`
+descriptor closes. From `qwen3.8/`, `fuser -v drafter/data/gen.jsonl.lock`
 shows processes still using the sidecar. Wait for those holders to exit before
 retrying. Do not delete the sidecar while it is in use: a new process could lock
 a different inode and bypass exclusion.

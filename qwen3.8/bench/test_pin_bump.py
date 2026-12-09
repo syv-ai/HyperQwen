@@ -8,10 +8,11 @@ import sys
 import tempfile
 import unittest
 
-REPO = Path(__file__).resolve().parents[1]
-FILES = ("docker/requirements.txt", "verify.sh", "patches/apply.sh", "Dockerfile", "kvarn/install.sh",
-         "README.md", "docs/docker.md", "docs/install.md")
-OLD = re.search(r"^vllm==(\S+)", (REPO / "docker/requirements.txt").read_text(encoding="utf-8"), re.M).group(1)
+TRACK = Path(__file__).resolve().parents[1]
+REPO, T = TRACK.parent, TRACK.name  # the repository, and this track's directory in it
+FILES = (f"{T}/docker/requirements.txt", f"{T}/verify.sh", f"{T}/patches/apply.sh", f"{T}/Dockerfile",
+         f"{T}/kvarn/install.sh", "README.md", "docs/docker.md", "docs/install.md")
+OLD = re.search(r"^vllm==(\S+)", (TRACK / "docker/requirements.txt").read_text(encoding="utf-8"), re.M).group(1)
 NEW = f"{int(OLD.split('.')[0]) + 100}.0.0"
 
 
@@ -48,7 +49,7 @@ class PinTests(unittest.TestCase):
             git(fork, "commit", "-qm", "new")
             git(fork, "tag", f"v{NEW}")
             before = {name: (root / name).read_bytes() for name in FILES}
-            args = [sys.executable, str(REPO / "scripts/pin-bump.py"), "--from", source_pin, "--to", NEW,
+            args = [sys.executable, str(TRACK / "scripts/pin-bump.py"), "--from", source_pin, "--to", NEW,
                     "--fork", str(fork), "--repo", str(root)] + (["--dry-run"] if dry_run else [])
             result = subprocess.run(args, capture_output=True, text=True)
             after = {name: (root / name).read_bytes() for name in FILES}
@@ -75,7 +76,7 @@ class PinTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(before == after, dry)
                 if not dry:
-                    self.assertIn(f"vllm=={NEW}".encode(), after["docker/requirements.txt"])
+                    self.assertIn(f"vllm=={NEW}".encode(), after[f"{T}/docker/requirements.txt"])
                     self.assertIn(b"flashinfer-cubin==99.0.0", after["docs/install.md"])
                     self.assertTrue(all(before[name] != after[name] for name in FILES))
 

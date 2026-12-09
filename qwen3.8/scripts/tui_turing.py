@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def find_maya() -> Path:
-    candidates = [os.environ.get("MAYA_DIR"), HERE.parent.parent / "project-maya", Path.home() / "project-maya"]
+    candidates = [os.environ.get("MAYA_DIR"), HERE.parents[2] / "project-maya", Path.home() / "project-maya"]
     for c in candidates:
         if c and (Path(c) / "tools" / "setup_dash.py").is_file():
             return Path(c)

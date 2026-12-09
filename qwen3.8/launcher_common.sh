@@ -191,7 +191,7 @@ qwen_exec() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "[start_qwen] $1 not found: this checkout has no venv install." >&2
     echo "  Either serve from the container (README, Quick start: docker compose --profile single up -d)" >&2
-    echo "  or build the venv first (docs/install.md), then run this launcher from the repo root." >&2
+    echo "  or build the venv first (docs/install.md), then run this launcher from the checkout's qwen3.8/ directory." >&2
     exit 1
   fi
   exec "$@"

@@ -1,25 +1,14 @@
+# Local state, wherever it is in the checkout: qwen3.8/ holds the Qwen3.8-27B track's venv, models, .env and
+# api_key.txt; the Qwen4 track's venv-qwen4 and models are here at the top. What only qwen3.8/ makes is in
+# qwen3.8/.gitignore.
 __pycache__/
 api_key.txt
-bench/quality-data/
-bench/results/
-bench/results-prefill-ab/
 models/
 profiles/
 qwen.log
 venv/
 venv-qwen4/
-drafter/data/
-drafter/runs/
 .env
 # local reproduction artifacts (symlinks here, so no trailing slash)
 venv
 models
-api_key.txt
-bench/results/
-# fa2/build.py run in place, instead of through fa2/install.sh
-fa2/build-*/
-fa2/third_party/
-fa2/python/**/*.so
-
-# Turing launcher server logs
-/logs/
