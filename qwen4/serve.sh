@@ -13,13 +13,22 @@
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
 # then 2 in mtp), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
-# MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step); extra
-# arguments go to `vllm serve`.
+# MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
+# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, README "Long contexts");
+# extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
 MODEL=${MODEL:?MODEL=<converted checkpoint dir>}
 [ -n "${VENV:-}" ] && source "$VENV/bin/activate"
+# host-kv: with HOST_KV=<GiB> the attention K/V of a context is kept in that much pinned host memory (vLLM's
+# HiSparse tier, 10,240 bytes a token); the card keeps the selection index, the pages being written and the rows
+# a step reads. For contexts past what fits on the card next to the weights (320k tokens).
+HOST_KV=${HOST_KV:-0}
+case "$HOST_KV" in
+  ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
+esac
+HOST_KV=$((10#$HOST_KV))
 
 # FlashInfer compiles its sampling module on the first boot with the nvcc of CUDA_HOME or CUDA_PATH, else the first
 # one on PATH, and passes --compress-mode=size. An nvcc that predates the option stops the boot with "nvcc fatal :
@@ -45,14 +54,16 @@ STATE8=0
 export HQ_GDN_STATE_INT8=$STATE8
 # KV layout and grouping (kv-grouping): GDN layers in pairs, attention blocks packed to the GDN pair's page
 # (HQ_ATTN_BLOCK: 112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft count, see
-# adapt below)
-export VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=${HQ_GDN_GROUP:-2}
+# adapt below). The host tier reads token rows in BLNHC order and lays the groups out itself.
+export VLLM_KV_CACHE_LAYOUT=$([ "$HOST_KV" -gt 0 ] && echo BLNHC || echo BLHNC) HQ_GDN_GROUP=${HQ_GDN_GROUP:-2}
 # the QSA indexer's prefill workspace is not memory-profiled; the 512 MB default OOMs next to a full KV cache
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
 # int8 hyper-connection weights (hc-sm86) and the NVFP4 embedding in pinned host memory (embed-quant-host)
 export HQ_HC_INT8=${HQ_HC_INT8:-1} HQ_EMBED_HOST=${HQ_EMBED_HOST:-1}
-# 4-bit screen + exact rescore LM head for top-k sampling at <= 16 tokens (lm-head-screen); costs 0.5 GB
-export HQ_LM_SCREEN=${HQ_LM_SCREEN:-1}
+# 4-bit screen + exact rescore LM head for top-k sampling at <= 16 tokens (lm-head-screen); costs 0.5 GB, which
+# MODE=mtp with HOST_KV leaves to the prefill of a long prompt (the sampling step is 0.2 ms longer without it)
+screen=1; [ "$HOST_KV" -gt 0 ] && [ "$MODE" = mtp ] && screen=0
+export HQ_LM_SCREEN=${HQ_LM_SCREEN:-$screen}
 # prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
 export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 # moe-share, `requests:rho`: in a step with at least 17 requests a (token, expert) pair whose expert no other
@@ -71,7 +82,7 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 # picks FlashInfer's CUTLASS MoE and starts a long first-boot JIT build.
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
-        --max-num-batched-tokens 1024 --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
+        --max-num-batched-tokens "$([ "$HOST_KV" -gt 0 ] && echo 4096 || echo 1024)" --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
 # tool calling: the parser has to match the call format of the checkpoint's chat template
 [ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
@@ -117,8 +128,17 @@ case "$MODE" in
     export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$([ "$STATE8" = 1 ] && echo 112 || echo 192)}
     mml=2048 spec= ;;
   mtp)
-    export HQ_GDN_REPLAY=1 HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
-    adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
+    export HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
+    if [ "$HOST_KV" -gt 0 ]; then
+      # host-kv: the tier's pages have no room for the replay ring, so the GDN state keeps vLLM's block per draft
+      # token, and on sm_86 the kernel that resolves which rows are on the card has shared memory for 3 drafts
+      export HQ_GDN_REPLAY=0
+      adapt 0.15 3 2 22
+      [ "$K" -le 3 ] || { echo "K=$K: with HOST_KV a step drafts at most 3 tokens (README \"Long contexts\")" >&2; exit 2; }
+    else
+      export HQ_GDN_REPLAY=1
+      adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
+    fi
     mml=4096 seqs=2 kvm=700000000
     spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" ;;
   dflash)
@@ -136,9 +156,28 @@ case "$MODE" in
     spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$K,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
   *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
 esac
+if [ "$HOST_KV" -gt 0 ]; then
+  # MODE=dflash drafts 7 tokens, and with 3 its drafter is the slower of the two (see mtp above for the limit).
+  [ "$MODE" != dflash ] || { echo "HOST_KV serves MODE=conc and MODE=mtp (README \"Long contexts\")" >&2; exit 2; }
+  # One request as long as the pool holds: a token takes 10,240 bytes of it in conc and 11,264 with the MTP
+  # layer's two attention layers, and 100,000 or 90,000 tokens a GiB leave room for the pool's whole pages. Read
+  # in chunks of 4096 tokens (the rows a chunk brings to the card shrink little with the chunk, so larger chunks
+  # read a prompt faster), with a card cache for the index (0.64 GB at 1M tokens), the pages being written and
+  # every layer's hot rows. conc goes up to the model's 1M. mtp takes 1.2 GB more of the card (the MTP layer, the
+  # bf16 GDN state, three drafts), and the prefill of a 1M-token prompt runs out of memory there: up to 524,288
+  # tokens, with a smaller card cache.
+  if [ "$MODE" = conc ]; then per=100000 top=1048576 kvm=1500000000; else per=90000 top=524288 kvm=1200000000; fi
+  mml=$(( HOST_KV * per )); [ "$mml" -le "$top" ] || mml=$top
+  seqs=1
+fi
 args=(--max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}" --kv-cache-memory "${KVM:-$kvm}")
-# with a drafter, a graph for every batch size a verify step can have
-[ -z "$spec" ] || args+=(--speculative-config "$spec"
-                         --compilation-config '{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}')
+[ "$HOST_KV" -gt 0 ] && args+=(--kv-transfer-config
+  "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}")
+# With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
+# its own from --max-num-seqs, and for one request at a time that is graphs for 1 and 2 tokens, so a short prompt
+# would be read without one (its first token after 240 ms instead of 75).
+graphs='{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
+if [ -n "$spec" ]; then args+=(--speculative-config "$spec" --compilation-config "$graphs")
+elif [ "$HOST_KV" -gt 0 ]; then args+=(--compilation-config "$graphs"); fi
 warm "${SEQS:-$seqs}"
 exec vllm serve "$MODEL" "${common[@]}" "${args[@]}" "$@"

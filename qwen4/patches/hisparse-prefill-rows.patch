@@ -1,0 +1,275 @@
+With the attention K/V of a context in host memory (vLLM's HiSparse tier, `HiSparseConnector`), a prefill chunk
+attends over rows that are partly on the card and partly in the host pool. The stock path stages them: for every
+attention layer of every chunk it copies every page of the request to the card (`stage_prefill_rows`), and the
+attention kernel reads the copy. That is the request's whole K/V once per layer and chunk, 0.5 GiB at 1M tokens
+(hisparse-sm86 made it fit a 24 GB card), and the time it takes grows with the square of the prompt, while a
+chunk's queries read a part of those rows.
+
+This patch stages the rows the chunk's queries selected. The selections are expanded to token rows first, as the
+decode path does (`expand_qsa_block_indices`). Their union is marked in a table over the request's rows and
+numbered with a running sum, the selected rows are gathered into one buffer that all layers share (from the card
+where a row is resident, from the host pool where it is not, with the tier's own gather kernels), and the
+attention kernel reads them through its resolved-row interface, the one the decode path uses. Each query reads
+the same rows in the same column order as with the stock staging.
+
+A row list is padded with -1 past its count, and the kernel masks a column by the sign of its entry only, so the
+padding has to stay -1 through the renumbering. The first version of this patch sent it to the last staged row:
+every query then attended to that row once per padding column of its last tile, the answers differed from the
+card-only path by 0.07 nats a token, and they depended on what the server had served before, because the row in
+question followed from where earlier requests had left the blocks.
+
+The buffer grows by a quarter more than a call asks for and hands what it outgrew back to the driver first
+(hisparse-sm86 does the same for the stock staging). Without that, the buffers of the earlier sizes stay in
+PyTorch's cache, which gives a block of that size only to a request close to it: the card's memory in use
+peaked at 24,110 of 24,576 MiB on a 500k-token prompt, and with it at 23,480 MiB over prompts of 300k, 500k and
+1M tokens.
+
+Measured on an RTX 3090 (270 W), `MODE=conc`, an 11 GiB host pool, 1.5 GB of card cache, chunks of 4096 tokens,
+the same files and boot, the stock staging (`HQ_STAGE_SELECTED=0`, with hisparse-sm86) against this one:
+
+    500,098 prompt tokens      first token after 117.6 s    113.1 s
+    1,000,323 prompt tokens    first token after 348.1 s    294.6 s   (2,874 and 3,395 prompt tokens a second)
+
+Decode is the same (130-131 tok/s behind 500k tokens, 119 behind 1M): the decode path is not touched. What a
+call stages, from `HQ_HOST_KV_STATS=1` on the 1M-token prompt, as rows staged of the rows the request has at
+that point: 135k of 208k, 240k of 372k, 277k of 536k, 312k of 700k, 276k of 864k. Past 500k tokens of context the
+4096 queries of a chunk select about 300,000 rows whatever the length, and the stock staging copies all of them.
+
+The answers are the same to the last bit. The log-probabilities of every generated token and of its five
+likeliest alternatives are identical between the two stagings behind 500k and 1M tokens (47 and 191 tokens), and,
+at chunks of 1024 tokens, between this staging with 1.5 GB of a 300k-token context on the card and the path
+without the tier with all of it there (a 276-token summary and a list of twelve planted codes). In `MODE=mtp`
+with three drafts a 90k-token prompt gives identical log-probabilities with everything on the card and with
+1.0 GB of card cache. The answer to a prompt does not depend on the requests before it.
+
+`HQ_STAGE_SELECTED=0` keeps the stock staging. `HQ_HOST_KV_STATS=1` logs, every 400 calls, how many of the
+request's rows a call staged and how many of those it read from host (it reads a count back from the card on
+every call, so not while timing).
+
+Kind: feature
+What: with the attention K/V in host memory (HiSparse), a prefill chunk stages the rows its queries selected instead of every page of the request (`HQ_STAGE_SELECTED`, `HQ_HOST_KV_STATS`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 5c91edf9f (hisparse-prefill-rows); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/qsa_hisparse.py b/models/qwen4_exp/nvidia/qsa_hisparse.py
+index 322b9f196..1e2d42f17 100644
+--- a/models/qwen4_exp/nvidia/qsa_hisparse.py
++++ b/models/qwen4_exp/nvidia/qsa_hisparse.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """HiSparse support for NVIDIA Qwen4Exp QSA (expanded-index path)."""
+ 
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING
+@@ -9,6 +10,7 @@
+ import torch
+ 
+ from vllm.config import VllmConfig
++from vllm.logger import init_logger
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backend import CommonAttentionMetadata
+@@ -35,6 +37,8 @@
+ if TYPE_CHECKING:
+     from .qsa import Qwen4ExpQSAImpl
+ 
++logger = init_logger(__name__)
++
+ 
+ @triton.jit
+ def _expand_qsa_indices_kernel(
+@@ -218,6 +222,166 @@
+         )
+ 
+ 
++# HyperQwen (hisparse-prefill-rows): prefill over host-resident K/V stages the rows a chunk
++# selected, not every page of the request (HQ_STAGE_SELECTED=0: the stock staging).
++# HQ_HOST_KV_STATS=1 logs how many rows a call stages and how many of them it reads from host.
++_HQ_STAGE_SELECTED = os.environ.get("HQ_STAGE_SELECTED", "1") != "0"
++_HQ_HOST_KV_STATS = os.environ.get("HQ_HOST_KV_STATS") == "1"
++_HQ_STAGE_SLAB = 1024
++_HQ_STATS_EVERY = 400
++_hq_stage_stats = [0, 0, 0, 0]
++_hq_stage_buffer: list[torch.Tensor] = []
++
++
++def _hq_staged_rows(
++    num_rows: int, block_size: int, row_width: int, dtype: torch.dtype, device: torch.device
++) -> torch.Tensor:
++    """`[blocks, block_size, row_width]` for `num_rows` staged rows, from one buffer.
++
++    Every layer of every chunk stages a different number of rows. One buffer that only
++    grows (by a quarter more than asked) serves them all: the layers run one after the
++    other on one stream, and fresh allocations of ever-changing sizes would leave the
++    card's last gigabyte in the allocator's free lists. The buffer it outgrows goes
++    back to the driver first, as hisparse-sm86 does for the stock staging."""
++    blocks = max(-(-num_rows // block_size), 1)
++    if _hq_stage_buffer:
++        buffer = _hq_stage_buffer[0]
++        if (
++            buffer.shape[0] >= blocks
++            and buffer.shape[1:] == (block_size, row_width)
++            and buffer.dtype == dtype
++            and buffer.device == device
++        ):
++            return buffer[:blocks]
++        _hq_stage_buffer.clear()
++        del buffer
++        torch.cuda.empty_cache()
++    _hq_stage_buffer.append(
++        torch.empty(
++            (blocks + blocks // 4, block_size, row_width), dtype=dtype, device=device
++        )
++    )
++    return _hq_stage_buffer[0][:blocks]
++
++
++def _hq_attend_prefill_selected(
++    impl: "Qwen4ExpQSAImpl",
++    group: HiSparseMLAIndexGroup,
++    layer: torch.nn.Module,
++    query: torch.Tensor,
++    block_indices: torch.Tensor,
++    positions: torch.Tensor,
++    metadata: "Qwen4ExpQSAHiSparseMetadata",
++    use_prefill_config: bool,
++    out: torch.Tensor,
++    output_gate: torch.Tensor,
++    kv_view: Callable[[torch.Tensor], torch.Tensor],
++) -> None:
++    """Prefill over host-resident K/V that stages only the rows this chunk selected.
++
++    The stock path copies every page of the request to the card, for every layer of
++    every chunk: 0.5 GiB per layer and chunk at 1M tokens (hisparse-sm86 made that fit
++    a 24 GB card), and time that grows with the square of the prompt. A chunk's queries
++    read fewer rows than that. Here the selections are expanded to token rows first (as
++    the decode path does), their union is staged in token order, and the kernel reads
++    the staged rows through the resolved-row interface. Same rows per query, in the
++    same column order."""
++    cache = group.cache(0)
++    runtime = cache.runtime
++    assert metadata.prefill is not None
++    plan = metadata.prefill.host_staging_plan
++    resident_cache = None
++    if cache.view is not None and cache.block_table is not None:
++        cache.ensure_prefill_gpu_sources(plan, metadata.num_decodes)
++        resident_cache = cache.view.cache
++    req_ids = metadata.req_id_per_token[metadata.num_decode_tokens :]
++    if metadata.num_decodes > 0:
++        req_ids = req_ids - metadata.num_decodes
++    device = query.device
++    block_size = plan.block_size
++    plan_rows = plan.row_ids.shape[1]
++    num_queries = query.shape[0]
++    compress_ratio = layer.indexer.compress_ratio
++    width = qsa_selection_width(block_indices.shape[1], compress_ratio)
++    rows = torch.empty((num_queries, width), dtype=torch.int32, device=device)
++    counts = torch.empty(num_queries, dtype=torch.int32, device=device)
++    expand_qsa_block_indices(
++        block_indices, positions, compress_ratio, rows, valid_counts_out=counts
++    )
++    # token position -> row of the plan's staging space; plan_rows stands for "no token"
++    # (the -1 that pads a row past its count: the kernel masks a column by its sign only)
++    selected = torch.zeros(plan_rows + 1, dtype=torch.bool, device=device)
++    block_table = plan.block_table
++    last_page = block_table.shape[1] - 1
++    for start in range(0, num_queries, _HQ_STAGE_SLAB):
++        part = rows[start : start + _HQ_STAGE_SLAB]
++        token = part.to(torch.int64)
++        page = torch.div(token.clamp(min=0), block_size, rounding_mode="floor")
++        request = req_ids[start : start + _HQ_STAGE_SLAB].to(torch.int64)
++        staged_block = block_table[request[:, None], page.clamp(max=last_page)]
++        plan_row = torch.where(
++            token >= 0,
++            staged_block.to(torch.int64) * block_size + (token - page * block_size),
++            plan_rows,
++        )
++        selected[plan_row.view(-1)] = True
++        part.copy_(plan_row)
++    selected[plan_rows] = False
++    picked = selected[:plan_rows].nonzero().squeeze(1)
++    num_staged = picked.numel()
++    compact = torch.cumsum(selected, dim=0, dtype=torch.int32).sub_(1).clamp_(min=0)
++    for start in range(0, num_queries, _HQ_STAGE_SLAB):
++        part = rows[start : start + _HQ_STAGE_SLAB]
++        plan_row = part.to(torch.int64)
++        part.copy_(torch.where(plan_row < plan_rows, compact[plan_row], -1))
++    row_width = runtime.row_width
++    host = runtime.host_cache.view(-1, row_width)
++    staged = _hq_staged_rows(num_staged, block_size, row_width, host.dtype, device)
++    if plan.gpu_row_ids is not None and resident_cache is not None:
++        runtime.backend.gather_resident_rows(
++            resident_cache,
++            staged.view(-1, row_width)[:num_staged],
++            plan.gpu_row_ids[0, picked],
++        )
++    miss = plan.miss_mask[0, picked].view(1, -1).contiguous()
++    runtime.cache_ops.hisparse_gather_plan(
++        host,
++        staged,
++        plan.row_ids[0, picked].view(1, -1).contiguous(),
++        torch.arange(num_staged, dtype=torch.int32, device=device).view(1, -1),
++        miss,
++    )
++    if _HQ_HOST_KV_STATS:
++        stats = _hq_stage_stats
++        stats[0] += 1
++        stats[1] += num_staged
++        stats[2] += int(miss.sum())
++        stats[3] += plan_rows
++        if stats[0] % _HQ_STATS_EVERY == 0:
++            logger.info(
++                "HQ host-kv prefill, last %d layer-chunks: %d of the request's %d "
++                "rows staged a call (%.1f%%), %d of them read from host",
++                _HQ_STATS_EVERY,
++                stats[1] // _HQ_STATS_EVERY,
++                stats[3] // _HQ_STATS_EVERY,
++                100.0 * stats[1] / max(stats[3], 1),
++                stats[2] // _HQ_STATS_EVERY,
++            )
++            stats[:] = [0, 0, 0, 0]
++    impl.attend(
++        layer,
++        query,
++        kv_view(staged),
++        rows,
++        block_table,
++        req_ids,
++        use_prefill_config,
++        out,
++        output_gate,
++        valid_counts=counts,
++    )
++
++
+ def run_hisparse_qsa_attention(
+     impl: "Qwen4ExpQSAImpl",
+     group: HiSparseMLAIndexGroup,
+@@ -282,7 +446,21 @@
+             output_gate[:num_decode_tokens],
+             valid_counts=valid_counts,
+         )
+-    if num_decode_tokens < num_tokens:
++    if num_decode_tokens < num_tokens and _HQ_STAGE_SELECTED:
++        _hq_attend_prefill_selected(
++            impl,
++            group,
++            layer,
++            query[num_decode_tokens:],
++            block_indices[num_decode_tokens:],
++            positions[num_decode_tokens:],
++            metadata,
++            use_prefill_config,
++            out[num_decode_tokens:],
++            output_gate[num_decode_tokens:],
++            kv_view,
++        )
++    elif num_decode_tokens < num_tokens:
+         host_rows = cache.runtime.host_cache.view(
+             -1, metadata.block_size, cache.runtime.row_width
+         )

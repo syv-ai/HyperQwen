@@ -1,0 +1,96 @@
+Enable vLLM HiSparse (GPU hot cache + pinned host KV pool) on 24 GB SM86 cards for Qwen4-35B-A3B.
+
+Three small fixes let vLLM's built-in HiSparse + HiSparseConnector run full 1,048,576-token contexts on one
+24 GB card while keeping all 20 GB of weights, GDN states and QSA indexer in VRAM (no MoE weight paging):
+
+1. v1/core/kv_cache_planning.py: when `hisparse_config` is set, defer to `get_kv_cache_groups()` instead of
+   raising `ValueError` against `kv-grouping.patch`'s model-declared `get_kv_cache_groups`.
+2. v1/hisparse/backend.py: chunk `gather_resident_rows` in 16,384-row slices so fancy indexing does not
+   allocate a full-context temporary copy (saves 286 MiB at 400K and ~1 GiB at 1M).
+3. v1/hisparse/runtime.py: reuse a single 128 MiB-stepped staging buffer (`_hq_staged_buf`) with
+   `torch.cuda.empty_cache()` on growth, eliminating PyTorch caching-allocator fragmentation (required when
+   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is disabled for HiSparseConnector).
+
+Kind: feature
+What: HiSparse support on 24 GB SM86 cards (1M context at 130.7 tok/s without MTP, 258K at 278 tok/s with MTP K=3 + Vision + prefix caching)
+Upstream: partial (fixes 2 & 3 apply to upstream vLLM HiSparse on memory-constrained cards)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 + HyperQwen main (67203f1)
+Retires-when: upstreamed
+
+--- exported from 6e5903eea (hisparse-sm86); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/core/kv_cache_planning.py b/v1/core/kv_cache_planning.py
+index 57c0e0db7..772087be1 100644
+--- a/v1/core/kv_cache_planning.py
++++ b/v1/core/kv_cache_planning.py
+@@ -1602,11 +1602,7 @@
+         if not vllm_config.model_config.supports_kv_cache_grouping:
+             return get_kv_cache_groups(vllm_config, layer_configs)
+         if vllm_config.attention_config.hisparse_config is not None:
+-            raise ValueError(
+-                "A model-declared get_kv_cache_groups cannot be combined "
+-                "with HiSparse, which owns its own KV cache grouping. "
+-                "Remove one of them."
+-            )
++            return get_kv_cache_groups(vllm_config, layer_configs)
+         model_cls, _ = vllm_config.model_config.registry.resolve_model_cls(
+             vllm_config.model_config.architectures,
+             vllm_config.model_config,
+diff --git a/v1/hisparse/backend.py b/v1/hisparse/backend.py
+index bfdd59622..af60d703c 100644
+--- a/v1/hisparse/backend.py
++++ b/v1/hisparse/backend.py
+@@ -62,12 +62,16 @@
+         self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
+     ) -> None:
+         """Copy resident rows into staging without changing their payload format."""
+-        rows = row_ids.to(torch.long).clamp_min(0)
+         block_size = source.shape[1]
+-        payload = source[rows // block_size, rows % block_size]
+-        if payload.dtype != destination.dtype:
+-            payload = payload.contiguous().view(destination.dtype)
+-        destination.copy_(payload)
++        n = row_ids.shape[0]
++        chunk = 16384
++        for start in range(0, n, chunk):
++            end = min(start + chunk, n)
++            rows = row_ids[start:end].to(torch.long).clamp_min(0)
++            payload = source[rows // block_size, rows % block_size]
++            if payload.dtype != destination.dtype:
++                payload = payload.contiguous().view(destination.dtype)
++            destination[start:end].copy_(payload)
+ 
+     def is_current_stream_capturing(self) -> bool:
+         raise NotImplementedError
+diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
+index e58dbab30..bcb39ad74 100644
+--- a/v1/hisparse/runtime.py
++++ b/v1/hisparse/runtime.py
+@@ -822,11 +822,22 @@
+ 
+         num_blocks = plan.row_ids.shape[1] // plan.block_size
+         min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
+-        staged = torch.empty(
+-            (max(num_blocks, min_blocks), plan.block_size, row_width),
+-            dtype=kv_cache.dtype,
+-            device=plan.block_table.device,
+-        )[:num_blocks]
++        need_blocks = max(num_blocks, min_blocks)
++        need_bytes = need_blocks * plan.block_size * row_width * kv_cache.element_size()
++        dev = plan.block_table.device
++        buf = getattr(HiSparseRuntime, "_hq_staged_buf", None)
++        if buf is None or buf.device != dev or buf.numel() < need_bytes:
++            # Grow in 128 MiB steps and flush cache first to prevent PyTorch fragmentation.
++            HiSparseRuntime._hq_staged_buf = None
++            del buf
++            torch.cuda.empty_cache()
++            step = 128 * 1024 * 1024
++            alloc_bytes = ((need_bytes + step - 1) // step) * step
++            buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=dev)
++            HiSparseRuntime._hq_staged_buf = buf
++        staged = buf[:num_blocks * plan.block_size * row_width * kv_cache.element_size()].view(
++            kv_cache.dtype
++        ).view(num_blocks, plan.block_size, row_width)
+         if plan.gpu_row_ids is not None and resident_cache is not None:
+             self.backend.gather_resident_rows(
+                 resident_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]

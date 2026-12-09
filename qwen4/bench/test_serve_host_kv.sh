@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# CPU test of what qwen4/serve.sh hands to `vllm serve` with and without HOST_KV (the host-memory KV tier for
+# long contexts): `vllm` is a stub that prints the KV layout of its environment and its arguments, so this needs
+# no GPU, model or network.
+#
+#   bash qwen4/bench/test_serve_host_kv.sh
+set -u
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/bin" "$T/plain" "$T/w4"
+: > "$T/w4/w4_gptq.safetensors"   # a checkpoint with the GPTQ sidecar: the int4 GDN projections and 96 streams
+printf '#!/usr/bin/env bash\necho "layout=$VLLM_KV_CACHE_LAYOUT replay=${HQ_GDN_REPLAY-unset} screen=$HQ_LM_SCREEN argv: $*"\n' > "$T/bin/vllm"
+chmod +x "$T/bin/vllm"
+connector() {  # the argument serve.sh adds for a pool of $1 GiB
+  printf '%s' "--kv-transfer-config {\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$1}}"
+}
+FAILS=0; N=0
+# run [VAR=value ...] -- [serve.sh arguments]: OUT is what the stub printed (or serve.sh's message), RC the exit code
+run() {
+  local envs=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
+        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
+        ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
+}
+check() {  # what, wanted, got
+  N=$((N + 1))
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else FAILS=$((FAILS + 1)); echo "FAIL  $1: want [$2], got [$3]"; fi
+}
+has() {  # what, text, fixed string
+  N=$((N + 1))
+  if [ -n "$3" ] && printf '%s\n' "$2" | grep -q -F -e "$3"; then echo "ok    $1"
+  else FAILS=$((FAILS + 1)); echo "FAIL  $1: no [$3] in [$2]"; fi
+}
+hasnot() {  # what, text, fixed string
+  N=$((N + 1))
+  if printf '%s\n' "$2" | grep -q -F -e "$3"; then FAILS=$((FAILS + 1)); echo "FAIL  $1: [$3] in [$2]"
+  else echo "ok    $1"; fi
+}
+
+run --
+check "without HOST_KV: exit 0" 0 $RC
+has "  the packed layout" "$OUT" "layout=BLHNC replay=unset screen=1 argv: serve $T/w4 "
+has "  prompts in chunks of 1024 tokens" "$OUT" "--max-num-batched-tokens 1024 "
+has "  the throughput defaults" "$OUT" "--max-model-len 2048 --max-num-seqs 96 --kv-cache-memory 2600000000"
+hasnot "  no connector" "$OUT" "--kv-transfer-config"
+hasnot "  vLLM's own list of graph sizes" "$OUT" "--compilation-config"
+PLAIN=$OUT
+run HOST_KV=0 --
+check "HOST_KV=0 is the same line" "$PLAIN" "$OUT"
+run MODEL="$T/plain" --
+has "a checkpoint without the sidecar keeps its own defaults" "$OUT" "--max-num-seqs 80 --kv-cache-memory 2000000000"
+
+run HOST_KV=11 --
+check "HOST_KV=11: exit 0" 0 $RC
+has "  token rows in BLNHC order" "$OUT" "layout=BLNHC replay=unset screen=1 argv: serve $T/w4 "
+has "  prompts in chunks of 4096 tokens" "$OUT" "--max-num-batched-tokens 4096 "
+has "  one request of up to the model's 1M tokens, 1.5 GB of cache on the card" "$OUT" \
+  "--max-model-len 1048576 --max-num-seqs 1 --kv-cache-memory 1500000000"
+has "  the connector with the pool's size" "$OUT" "$(connector 11)"
+has "  graphs for short prompts, which one request at a time would not get" "$OUT" \
+  "$(connector 11) --compilation-config {\"cudagraph_capture_sizes\":[1,2,4,8,16,24,32,48,64,96,128,192,256]}"
+JSON=$(printf '%s\n' "$OUT" | sed -n 's/.*--kv-transfer-config \({.*}}\).*/\1/p')
+check "  its configuration is JSON" 11 \
+  "$(printf '%s' "$JSON" | python3 -c 'import json, sys; print(json.load(sys.stdin)["kv_connector_extra_config"]["host_pool_gib"])' 2>&1)"
+run HOST_KV=11 MODEL="$T/plain" --
+has "  the same without the sidecar" "$OUT" "--max-model-len 1048576 --max-num-seqs 1 --kv-cache-memory 1500000000"
+
+run HOST_KV=4 --
+has "HOST_KV=4: 400,000 tokens" "$OUT" "--max-model-len 400000 --max-num-seqs 1 "
+run HOST_KV=08 --
+has "HOST_KV=08 is 8 GiB, not an octal number" "$OUT" \
+  "--max-model-len 800000 --max-num-seqs 1 --kv-cache-memory 1500000000 $(connector 8)"
+run HOST_KV=64 --
+has "a pool larger than the model's context: 1M tokens" "$OUT" "--max-model-len 1048576 "
+run HOST_KV=11 MML=600000 SEQS=2 KVM=1200000000 --
+has "MML, SEQS and KVM still decide" "$OUT" "--max-model-len 600000 --max-num-seqs 2 --kv-cache-memory 1200000000"
+run HOST_KV=11 -- --max-num-batched-tokens 2048
+has "an argument for vllm serve comes last, so it wins" "$OUT" "192,256]} --max-num-batched-tokens 2048"
+
+mkdir -p "$T/drafter"
+run MODE=dflash DRAFT="$T/drafter" HOST_KV=11 --
+check "MODE=dflash with HOST_KV: exit 2" 2 $RC
+has "  with a message" "$OUT" "HOST_KV serves MODE=conc and MODE=mtp"
+hasnot "  and no server" "$OUT" "argv:"
+run MODE=dflash DRAFT="$T/drafter" --
+has "  and without HOST_KV it starts as before" "$OUT" "layout=BLHNC replay=1 screen=1 argv: serve $T/w4 "
+
+run MODE=mtp --
+has "MODE=mtp without HOST_KV: 8 drafts, the replay ring" "$OUT" '"num_speculative_tokens":8'
+has "  the packed layout, the replay ring" "$OUT" "layout=BLHNC replay=1 screen=1 argv: serve $T/w4 "
+run MODE=mtp HOST_KV=12 --
+check "MODE=mtp with HOST_KV=12: exit 0" 0 $RC
+has "  3 drafts" "$OUT" '"num_speculative_tokens":3'
+has "  token rows in BLNHC order, a GDN state block per draft token, no LM-head screen" "$OUT" "layout=BLNHC replay=0 screen=0 argv: serve $T/w4 "
+has "  up to 524,288 tokens, 1.2 GB of card cache" "$OUT" "--max-model-len 524288 --max-num-seqs 1 --kv-cache-memory 1200000000 $(connector 12)"
+check "  one list of graph sizes, the drafter's" 1 "$(printf '%s\n' "$OUT" | grep -o -e '--compilation-config' | wc -l | tr -d ' ')"
+run MODE=mtp HOST_KV=4 --
+has "MODE=mtp with HOST_KV=4: 90,000 tokens a GiB" "$OUT" "--max-model-len 360000 --max-num-seqs 1 "
+run MODE=mtp HOST_KV=4 HQ_LM_SCREEN=1 --
+has "  HQ_LM_SCREEN=1 keeps the screen" "$OUT" "layout=BLNHC replay=0 screen=1 argv: serve $T/w4 "
+run MODE=mtp HOST_KV=11 K=2 --
+has "  K below the limit is taken" "$OUT" '"num_speculative_tokens":2'
+run MODE=mtp HOST_KV=11 K=4 --
+check "  K=4: exit 2" 2 $RC
+has "  with a message" "$OUT" "K=4: with HOST_KV a step drafts at most 3 tokens"
+hasnot "  and no server" "$OUT" "argv:"
+
+for bad in 1.5 -1 11GiB yes; do
+  run HOST_KV=$bad --
+  check "HOST_KV=$bad: exit 2" 2 $RC
+  has "  with a message" "$OUT" "HOST_KV=$bad: whole GiB"
+  hasnot "  and no server" "$OUT" "argv:"
+done
+
+echo "$N checks, $FAILS failed"
+[ "$FAILS" = 0 ]
