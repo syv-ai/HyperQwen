@@ -1,0 +1,129 @@
+# Serving
+
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · **Serving** ·
+[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
+[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+
+The server listens on `127.0.0.1:8000` once it logs `Application startup complete.`, and `[qwen4 warm-up] done`
+follows when the first-use kernels are compiled (on our 3090 box two minutes to the first line and 5 s more to the second; the first boot of a fresh install compiles the kernels and takes 7 to 8 minutes and half a minute). It is `vllm serve`'s OpenAI API with the model name
+`qwen4`, with tool calling on.
+
+## What to start it with
+
+| you want | start it with |
+|---|---|
+| the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time (80 with a checkpoint that has no int4 sidecar), each with up to 2048 tokens of context. The requests share the KV cache: 96 at a time have about 560 tokens each, prompt and answer together, 48 have 3k and 16 have 13k ([Streams and context](results.md#streams-and-context)). When the running requests need more, vLLM preempts some and resumes them later |
+| the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
+| the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 692 tok/s against 589), slower on prose (208 against 230) |
+| long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](long-contexts.md)) Past 320k tokens: `HOST_KV=11` in front of the `conc` line keeps the context's K/V in 11 GiB of host memory, for one request of up to 1M tokens (a 1M-token prompt starts to answer after 295 s) |
+| a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (18% in `MODE=mtp` with `MML=32768 SEQS=4 KVM=1700000000`), and `MODE=conc` refuses it: see [Serving](#serving) |
+| to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
+| another port | `PORT=8001` in front |
+| the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
+
+Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
+under [The recipe](#the-recipe).
+
+**The int4 sidecar.** The checkpoint carries `w4_gptq.safetensors`, which puts the two GDN projections of every layer in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](results.md) has the numbers with and without it). `serve.sh` uses the sidecar when it is in the checkpoint directory. A checkpoint you convert yourself has none until you make one from a calibration run over text of your own: the three commands are under [Checkpoint](checkpoint.md).
+
+## The recipe
+
+    MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 short requests at a time, KV 2.6 GB
+    MODE=mtp  MODEL=<checkpoint> bash qwen4/serve.sh     # single stream: MTP head, 1 to 8 drafts a step
+    MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
+
+`<checkpoint>` is the published directory or a `-v2m` conversion; a `-v2` conversion serves `conc` and `dflash`.
+
+What the recipe sets, and why:
+
+- conc: `HQ_GDN_STATE_INT8=1`. A sequence's 30 GDN states are 31 MB in bf16, most of its cache, and decode reads
+  and writes all of them every token. int8 with a scale per 64 values halves both; quality is unchanged on the mixed
+  set even with every token stepped through the decode kernel. MTP mode keeps bf16 (speculative decoding).
+- `VLLM_KV_CACHE_LAYOUT=BLHNC HQ_GDN_GROUP=2`, and `HQ_ATTN_BLOCK=112` with the int8 state (192 with bf16). Default
+  grouping padded every attention, indexer and PLE group to an 11 MB block per request: 27 sequences fit instead of
+  64. All groups share one page size, so the attention block is sized to the GDN pair's page: with the int8 state
+  and 192-token blocks the GDN pages were padded back to the bf16 size, and 2.4 GB still held only ~60 sequences.
+  With the replay ring the pair's page is 2,195,456 bytes and 116,736 more per draft token, so in `MODE=mtp` and
+  `MODE=dflash` `serve.sh` takes the block from `K`: the most tokens that fit in that page at 544 bytes per token
+  and attention layer, in steps of 16 (192 tokens at K=2, 256 at K=8 in `MODE=mtp`, 272 at K=7 in `MODE=dflash`).
+  At K=8 with 192-token blocks a quarter of every attention page was padding: the default cache of `MODE=mtp` held
+  23,420 tokens and holds 27,679 with 256-token blocks (`MODE=dflash`: 15,326 and 19,005). The answers are the
+  same to the last bit with either block size (`repeat_check.py` with `COMPARE=`).
+- `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
+  to a full KV cache.
+- `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
+- `HQ_LM_SCREEN=1`. Vocabulary-sharded target heads use the normal tensor-parallel logits processor.
+  An unsharded head reads a 4-bit plane of itself first and rescores only the rows that can reach
+  the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from
+  0.67 to 0.43 ms at one token and 0.71 to 0.52 ms at MTP verify. It needs top_k <= 64 (the checkpoint's default
+  is 20) or greedy decoding, and no logprobs, penalties or grammar; other requests get the full head.
+- `HQ_PROMPT_LOGPROBS_CHUNK=128`. Prompt logprobs computed 1024 rows of logits at once, 0.5 GB; next to the
+  screen that OOMed at 2.2 GB of KV cache and killed the engine.
+- `HQ_W4='linear_attn\.(in_proj|out_proj)'` with `HQ_W4_SIDECAR`, when the sidecar exists. 0.5 ms off the
+  single-token step, and 0.6 GB that goes to the KV cache.
+- `TOOLS=1`. Tool calling: `--enable-auto-tool-choice --tool-call-parser qwen4` (`TOOL_PARSER` overrides, `TOOLS=0`
+  turns it off). Requests without tools are not affected.
+- `HOST_KV=<GiB>` (off). The attention K/V of a context in that much pinned host memory, for contexts past the
+  320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
+  chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 3 drafts
+  without the replay ring ([Long contexts](long-contexts.md)).
+- `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
+  here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
+  on the first boot (RTX 5090 report).
+- `WARMUP=1`. The kernels outside the CUDA graphs compile on first use. `scripts/warmup.py` waits for `/health` in
+  the background and sends a few short requests: one sampled, one greedy, one prompt longer than a prefill chunk,
+  then bursts at 2, 4, 16, 32, 64 and `SEQS` streams. With an empty Triton cache (a first boot) the first sampled
+  request waited 18 s, the first greedy one 3.4 s, the first at 2 streams 9 s and the first at 16 streams 2.6 s;
+  after the warm-up none of them waits (first token in 80 ms at one stream, also for a tool call, top_k 50 and
+  full-vocabulary sampling). On later boots the kernels load from the cache and the warm-up takes 6 s.
+  Timed on the 3090 with empty FlashInfer and Triton caches: `MODE=conc` 428 s to `/health` and 34 s of warm-up,
+  `MODE=mtp` 453 s and 23 s; the second boots 133 s and 5 s, 141 s and 1 s.
+  Requests that arrive meanwhile are served, only slower. `WARMUP=0` skips it; it is skipped with `HQ_HCOLLECT`.
+- conc: `--max-num-seqs 96 --kv-cache-memory 2600000000` with the int8 state and int4 GDN projections (2,133
+  pages: [Streams and context](results.md#streams-and-context)), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
+  With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
+  preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
+- Throughput by streams, int8 state, on the full series: 16 1292-1308, 20 1409-1430, 24 1622-1629, 32 1911-1914,
+  48 2306-2315, 64 2654-2655, 96 2811-2831 tok/s. Before moe-share: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
+  96 2710-2770. 48 was 2145 before kv-alloc-fastpath and the hot-swept int8 table, 96 was 2506-2600 before
+  hc-mid-m, gemm-mid-m and sampler-raw. Before hc-large-m it stopped at ~2270 from 64 streams up: the HC down
+  projection took 8 ms of a 38 ms step at 80 sequences.
+- MTP and DFlash: the number of drafts of a step follows the request (`spec-adapt-k`). `K` is the most a step
+  drafts (8 in `MODE=mtp`, 7 in `MODE=dflash`) and `ADAPT` what one more draft token costs relative to a step
+  without drafts (0.15 and 0.065, from the step times in [Results](results.md#single-stream-by-workload)). A request starts at five drafts in `MODE=mtp` and
+  seven in `MODE=dflash`, and is at its text's count within a few steps. `ADAPT=0` drafts `K` tokens in every
+  step, and `K` is then 2 in `MODE=mtp`. No single count suits every text. With the MTP head, greedy, prose /
+  math / code: K=2 231-233 / 332 / 344-346 tok/s, K=3 221-223 / 371-372 / 387-389, K=4 198-199 / 395-399 /
+  407-411, K=5 203-204 / 396-398 / 399-400, K=6 181-182 / 393-394 / 391-393; by acceptance 230-231 /
+  400 / 408.
+  The graphs of the eight counts take 10 s and 0.61 GiB at boot (one count: 6 s and 0.46 GiB).
+  With the MTP weights of before 2026-12-07 a third draft did not pay (2026-12-06, alternating boots: K=2 prose
+  208-225 / math 293-306 / code 317-320, K=3 209-210 / 291-305 / 307-318).
+- DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,
+  `HQ_GDN_REPLAY=1` and the drafter named by `DRAFT`. The drafter runs on vLLM's FLASH_ATTN backend with a bf16
+  cache of its own, which the speculative config has to say (`attention_backend`, `kv_cache_dtype`): the target's
+  cache is fp8 on the sparse-attention backend.
+  The drafter's projections are int8 (`HQ_DFLASH_W8=1`, which `serve.sh` sets; `HQ_DFLASH_W8=0` keeps them bf16) and
+  its candidates come from the LM head's screen (`HQ_DFLASH_SCREEN=0` takes them from the whole head):
+  `dflash2-draft-fast`, about 4% more tokens per second with the same drafts kept.
+  The drafter's window of 2,048 tokens sits in the same KV cache: the default 700 MB hold 19,005 tokens of context
+  (27,679 in `MODE=mtp`).
+  vLLM's adaptive verification (`enable_adaptive_verification`), which would verify fewer rows where the drafter
+  is unsure, is refused at boot: the PLE short-conv backend cannot trim a step's rows on the device.
+- MTP: `HQ_GDN_REPLAY=1` makes drafts affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
+  that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
+- `--no-enable-prefix-caching` by default in all modes. The int8 GDN state (`MODE=conc`) keeps a request's state in a
+  form the prefix cache's block migration does not carry and refuses `--enable-prefix-caching` at boot. In
+  `MODE=mtp` append `--enable-prefix-caching` to reuse a repeated prompt prefix (`gdn-replay-prefix-cache`): a cached
+  41k-token prefix answers after 0.05 s instead of 5.5 s. Only prompt blocks are cached, so a follow-up turn reuses
+  the earlier prompt, not the earlier answer, and the extra state blocks per request cost about 10% of the KV cache
+  (112,646 instead of 125,850 tokens at `SEQS=8 KVM=1700000000 K=2 ADAPT=0`). `repeat_check.py` then sees the first run of a
+  prompt longer than one GDN block (192 tokens at K=2, 256 at K=8) differ in its logprobs from the cached runs (the text does not).
+  On the 3090 at the launcher's 1 to 8 drafts (`MML=32768 SEQS=4 KVM=1700000000`) the cost is 18% (100,525 instead
+  of 122,710 tokens), a 26k-token prompt answers after 0.12-0.13 s cached and 5.0-5.9 s cold, and
+  `overlap_check.py` flags none of 26 answers while 142k of 202k prompt tokens come from the cache. A long
+  prompt's cached answer can be worded differently from its cold one, which is the answer of a boot without the
+  flag: the 26k-token prompt returns its three planted codes either way, as a numbered list when cached.
+  `MODE=dflash` takes the flag too (`MML=16384 KVM=1200000000`: QA 65/65, none of 10 answers flagged, a 12k-token
+  prompt after 0.27 s instead of 3.2 s, and on a cached prompt past its window the drafter has 0.40-0.49 of its
+  drafts kept). With Docker the flag follows `serve`, or goes in `SERVE_ARGS` with compose.
