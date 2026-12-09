@@ -308,6 +308,11 @@ at 10%, 50% and 90% of the text all three came back at 126k and 158k tokens in `
 `MODE=conc`. 320k tokens is what fits on a 24 GB card next to the weights: with an `MML` the cache cannot hold,
 vLLM refuses the boot and prints the largest `MML` it could serve.
 
+In `MODE=conc` a server started with `SEQS=1` answers a one-line prompt later: its first token comes after
+212-274 ms instead of 75. vLLM derives the batch sizes that get a CUDA graph from `--max-num-seqs`, for one
+request at a time those are 1 and 2 tokens, and a longer prompt is read without a graph. Decode is not affected
+(194 tok/s). With a drafter and with `HOST_KV` (next) the launcher names the sizes itself.
+
 **Past 320k tokens, up to the model's 1M: `HOST_KV`.** What runs out on the card is the attention K/V: 512 bytes
 per token in each of the 20 attention layers, 10 GiB for 1M tokens next to 20.2 GiB of weights. With
 `HOST_KV=<GiB>` in front of the serve line the K/V are kept in that much pinned host memory, and the card keeps
@@ -352,24 +357,26 @@ prompt of two 1024-token chunks. An answer does not depend on the requests the s
 What it costs. Host memory: the server's processes hold 48.0 GiB with the 11 GiB pool and 37.3 without it, and
 vLLM refuses the boot when the pool does not fit what the host has free. Short requests: behind a one-line prompt
 `MODE=conc` decodes 185 tok/s with the tier and 194 without, and the first token comes after 92 ms instead of 75.
-With a pool of 11 or 12 GiB a step took three times as long for the first 15 to 30 s after the server answered
-(a one-line prompt at 57 tok/s) and then not again; with 6 GiB it did not show, and we have not found the cause.
-And by default it is one request at a time. `SEQS=4` in front serves several long prompts next to each other
-while the pool holds them: four prompts of 150k to 180k tokens with six planted codes each, sent together, all
-came back complete. They are read one after the other (first tokens after 27, 56, 88 and 121 s); a request that
-is already answering gets one token per chunk of another's prompt, 1 tok/s, and 124-134 tok/s once the prompts
-are read.
+In four of the ten boots whose first seconds we measured, a step took three times as long for the first 15 to
+30 s after the server answered (a one-line prompt at 57 tok/s) and then not again. It did not come back in five
+boots in a row, with the same pool and also right after a server that had read a long prompt was stopped, and we
+have not found the cause. And by default it is one request at a time. `SEQS=4` in front serves several long
+prompts next to each other while the pool holds them: four prompts of 150k to 180k tokens with six planted codes
+each, sent together, all came back complete. They are read one after the other (first tokens after 27, 56, 88
+and 121 s); a request that is already answering gets one token per chunk of another's prompt, 1 tok/s, and
+124-134 tok/s once the prompts are read.
 
 `MODE=mtp` takes `HOST_KV` up to 524,288 tokens (90,000 per GiB: `HOST_KV=6`). The MTP layer, the bf16 GDN state
 and the drafts take 1.2 GB more of the card than `MODE=conc`: with that mode's settings a 300k-token prompt left
 400 MiB of the card free and a 1M-token prompt killed the engine. So the launcher stops at half the length,
 keeps 1.2 GB of KV cache on the card and leaves out the LM head's screen (0.5 GB; `HQ_LM_SCREEN=1` puts it
-back), which is how PR #512 ran it. A step drafts up to 3 tokens, not 8: the tier's pages have no room for the
-replay ring (`HQ_GDN_REPLAY=0`: a GDN state block per draft token), and on SM86 the kernel that resolves which
-rows are on the card has shared memory for 3 drafts (`K=4` is refused). A one-line prompt has its first token
-after 0.11 s. With `--enable-prefix-caching` after the line, a 500k-token text that was read once (127 s)
-answers the next question about it after 0.8 s; as without the tier, the answers of a boot with the flag differ
-in the last bits from those of a boot without it. `MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
+back). PR #512 ran MTP at that length and without the screen too, with 1.45 GB of card cache. A step drafts up
+to 3 tokens, not 8: the tier's pages have no room for the replay ring (`HQ_GDN_REPLAY=0`: a GDN state block per
+draft token), and on SM86 the kernel that resolves which rows are on the card has shared memory for 3 drafts
+(`K=4` is refused). A one-line prompt has its first token after 0.11 s. With `--enable-prefix-caching` after the
+line, a 500k-token text that was read once (127 s) answers the next question about it after 0.8 s; as without
+the tier, the answers of a boot with the flag differ in the last bits from those of a boot without it.
+`MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
 
 The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
 1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock
