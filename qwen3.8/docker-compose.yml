@@ -61,6 +61,12 @@
 # reaper sees only its own container's processes (#33) and would delete the
 # other engine's live offload region.
 
+# The project's name, which Compose would otherwise take from this directory. It is the one a checkout called
+# HyperQwen had while this file was at its top, so the containers (hyperqwen-single-1: `make ps` and
+# scripts/hq-doctor.sh look for it) and the qwen-cache volume with the compiled kernels keep their names.
+# A second checkout on the same host takes another one with COMPOSE_PROJECT_NAME in its .env.
+name: hyperqwen
+
 x-qwen: &qwen
   # Prebuilt on every main push by .github/workflows/docker-image.yml; the
   # first `up` pulls it (~9.5 GB, pull_policy below) instead of the 20-minute

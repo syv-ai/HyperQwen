@@ -5,9 +5,9 @@
 #   bash qwen4/apply.sh DIR          DIR is the vllm PACKAGE directory (site-packages/vllm)
 #   bash qwen4/apply.sh --list       print the apply order
 #
-# Same policy as patches/apply.sh: GNU patch -p1 --forward --fuzz 0, stop at the first failure, and staged, so a
-# failed run leaves DIR untouched (every touched file is patched in a temporary copy and moved in only when the
-# whole series applied). A stamp DIR/.hyperqwen-qwen4 records the applied series; a second run with the same
+# Same policy as qwen3.8/patches/apply.sh: GNU patch -p1 --forward --fuzz 0, stop at the first failure, and staged,
+# so a failed run leaves DIR untouched (every touched file is patched in a temporary copy and moved in only when
+# the whole series applied). A stamp DIR/.hyperqwen-qwen4 records the applied series; a second run with the same
 # series is a no-op, a different series is refused (reinstall the wheel into a fresh venv first).
 #
 # The patches are cut against the nightly wheel vllm==0.35.0rc1.dev241+g3a3294feb; install.sh installs it.

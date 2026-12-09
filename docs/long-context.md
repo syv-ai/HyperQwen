@@ -13,7 +13,7 @@ way past that is a smaller cache, not a different engine, and
 [KVarN](https://github.com/huawei-csl/KVarN) (Huawei CSL) has the best one we
 know of: Hadamard rotation + iterative variance normalization + 4-bit keys /
 2-bit values per 128-token tile, at ~840 B/token/layer here. It ships as a
-fork of vLLM 0.23; [kvarn/](../kvarn/) is our port of its dense backend onto
+fork of vLLM 0.23; [kvarn/](../qwen3.8/kvarn/) is our port of its dense backend onto
 the 0.33.0 this repo runs (`bash kvarn/install.sh`, then `KV=kvarn` in batch mode
 or `CTX=huge` in single-user mode). The rows below were measured on 0.28.0; the
 0.29.0 port computes the same cache geometry and matched quality on a WSL2 4090
@@ -77,7 +77,7 @@ worth it when the alternative is not fitting the request at all and a bad trade
 otherwise. Which is why it's a mode and not the default — nothing changes unless you
 set `KV=kvarn` (batch) or `CTX=huge` (single-user); the KV-cache format is an
 engine-level choice in vLLM, so it can't be switched per request. Port notes and what
-to watch when bumping vLLM are in [kvarn/README.md](../kvarn/README.md).
+to watch when bumping vLLM are in [kvarn/README.md](../qwen3.8/kvarn/README.md).
 
 (vLLM 0.28.0 also has TurboQuant built in — `--kv-cache-dtype turboquant_4bit_nc`
 gives a similar 413k-token pool here and about 15% slower decode, but its
@@ -140,7 +140,7 @@ roughly doubles the context:
 
 Two patches make that work, and neither changes anything at bf16:
 
-- **[hybrid-sw-block-promote.patch](../patches/hybrid-sw-block-promote.patch)** — without it,
+- **[hybrid-sw-block-promote.patch](../qwen3.8/patches/hybrid-sw-block-promote.patch)** — without it,
   int8 costs *more* memory than bf16, not less: 6.82 GiB to serve 32,768 tokens. vLLM equalizes
   KV page sizes by scaling a layer's block size up by an integer ratio, and the drafter's five
   sliding-window layers are born at the smallest kernel block, 16. That ratio is an integer at
@@ -149,12 +149,12 @@ Two patches make that work, and neither changes anything at bf16:
   per head. The drafter's layers then keep a 16-token block while their page is padded to the
   full 1.71 MiB primary page: 385 blocks at 1.88% utilisation, a constant 5.2 GiB. The patch
   rounds those layers' block up (16 → 864) so their page covers the maximum instead.
-- **[spec-decode-int8-kv.patch](../patches/spec-decode-int8-kv.patch)** — the split-KV verify
+- **[spec-decode-int8-kv.patch](../qwen3.8/patches/spec-decode-int8-kv.patch)** — the split-KV verify
   kernel reads the quantized cache and is wired into the Triton backend, which otherwise cannot
   split KV for a multi-query verify at all (`use_3d` is off whenever `max_seqlen_q > 1`, and
   every DFlash2 step is a verify). Per attention layer at 128k, 8 query tokens: 1.3 ms for this
   kernel against 7.4 ms for vLLM's unified attention and 10.1 ms for FA2.
-- **[triton-spec-attn-fp8-kv.patch](../patches/triton-spec-attn-fp8-kv.patch)** (sm89 and up) — the
+- **[triton-spec-attn-fp8-kv.patch](../qwen3.8/patches/triton-spec-attn-fp8-kv.patch)** (sm89 and up) — the
   same split-KV verify kernel reads vLLM's per-tensor fp8 cache (`--kv-cache-dtype fp8`), so the
   fp8 pool can run with `TRITON_ATTN` on both sides and keep FULL CUDA graphs: on a 4090 at 120k,
   DFlash2 fp8 decodes 108.7 / 88.6 / 81.0 tok/s at 24k / 49k / 88k tokens against 71.4 / 50.9 /
@@ -239,7 +239,7 @@ query tokens, far above the block sizes it is for.
 
 `SPEC=mtp CTX=long` runs fp8 KV on FlashInfer, the one fp8 backend sm86 has (gotcha 40), and the
 flashinfer-free escape from #34 is `int8_per_token_head` on `TRITON_ATTN`, which decays past 25k.
-`PTH_FA=1` keeps the int8 cache and reads it with [pth-flash-attn](../pthfa/README.md) instead: a CUDA
+`PTH_FA=1` keeps the int8 cache and reads it with [pth-flash-attn](../qwen3.8/pthfa/README.md) instead: a CUDA
 kernel that consumes the int8 bytes and their inline scales directly, registered through vLLM's plugin
 slot as the backend `CUSTOM`. It is built into the image (`pthfa/install.sh`, SASS for sm80/86/89) and
 selected only by this knob (set, or its default on an 8.6 GPU below); no vLLM file changes, so `patches/`

@@ -6,9 +6,9 @@
 
 **On an RTX 3090 at 270 W: about 2,820 tok/s over 96 concurrent requests, and for one user 230 tok/s on prose, 400 on math and code and 589 on HumanEval problems (692 with the DFlash2 drafter).**
 
-A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `docker/requirements.txt`, so this
-directory carries its own base, patch series, converter, launcher, image and benchmarks. Nothing here touches
-`patches/`.
+A separate track from the main series: Qwen4 needs a newer vLLM than the pin in `qwen3.8/docker/requirements.txt`,
+so this directory carries its own base, patch series, converter, launcher, image and benchmarks. Nothing here
+touches `qwen3.8/patches/`.
 
 ## Quick start
 
@@ -343,12 +343,12 @@ none of 4 flagged.
    `What:`, `Upstream:`, `Cut-against:`, `Retires-when:`) like the main series.
 
 `install.sh` creates a venv with (1) and runs `apply.sh`, which applies (2) and (3) with `--fuzz 0`, staged, like
-`patches/apply.sh`:
+`qwen3.8/patches/apply.sh`:
 
     VENV=/opt/venv-qwen4 bash qwen4/install.sh
 
 The topics are commits (`[qwen4] <topic>`) on a vLLM checkout of `90d317c06`. Regenerate a file with
-`bash scripts/export-patch.sh <checkout> <commit> qwen4/patches/<topic>.patch`. The prose above the hunks is kept on
+`bash qwen3.8/scripts/export-patch.sh <checkout> <commit> qwen4/patches/<topic>.patch`. The prose above the hunks is kept on
 re-export and may be edited; the hunks may not.
 
 | patch | what | knob (default) |

@@ -2,8 +2,8 @@
 
 [← back to the main README](../README.md)
 
-Full tables per mode in [batch/README.md](../batch/README.md) and
-[single-user/README.md](../single-user/README.md); quality in
+Full tables per mode in [batch/README.md](../qwen3.8/batch/README.md) and
+[single-user/README.md](../qwen3.8/single-user/README.md); quality in
 [quality.md](quality.md). Reproduce any of it with
 `bash bench/run_benchmarks.sh batch|single` against your own server.
 

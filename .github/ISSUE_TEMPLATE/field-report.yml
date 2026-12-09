@@ -64,7 +64,7 @@ body:
     attributes:
       label: Harness output — the second run
       description: |
-        The `ROW` lines from `bash bench/run_benchmarks.sh <mode>`. The first run
+        The `ROW` lines from `bash bench/run_benchmarks.sh <mode>`, run from `qwen3.8/`. The first run
         after a start includes JIT warmup and reads 30-50% low, so post the
         second. If you measured with your own client instead, say so here and
         give the prompt shape, output length and how you define tok/s — it will
@@ -77,7 +77,7 @@ body:
     attributes:
       label: Quality check
       description: |
-        With the server running, use
+        With the server running, use (from `qwen3.8/`)
         `docker compose exec single venv/bin/python bench/quality_battery.py mycard --gsm-only`
         (about 5 minutes). For a venv install use
         `venv/bin/python bench/quality_battery.py mycard --gsm-only`.

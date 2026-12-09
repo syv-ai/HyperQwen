@@ -8,11 +8,11 @@ Type=simple
 # while a previous process is still releasing VRAM, it permanently allocates a
 # smaller cache pool and you silently lose ~25% throughput.
 ExecStartPre=/bin/bash -c "for i in $(seq 1 60); do u=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits); [ \"$u\" -lt 1000 ] && exit 0; sleep 2; done; exit 1"
-ExecStart=/bin/bash %h/qwen-serving/batch/start_qwen.sh
+ExecStart=/bin/bash %h/qwen-serving/qwen3.8/batch/start_qwen.sh
 Restart=on-failure
 RestartSec=20
-StandardOutput=append:%h/qwen-serving/qwen.log
-StandardError=append:%h/qwen-serving/qwen.log
+StandardOutput=append:%h/qwen-serving/qwen3.8/qwen.log
+StandardError=append:%h/qwen-serving/qwen3.8/qwen.log
 
 [Install]
 WantedBy=default.target

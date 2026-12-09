@@ -31,7 +31,7 @@ The measured build used:
 The downloadable checkpoint is already prepared. Do not rerun those in-place
 preparation scripts on the release. For rebuilding from BF16, use the linked
 recipe; the AutoRound export must be compressed-tensors `pack-quantized`, as
-explained in [prepare/](../prepare/README.md).
+explained in [prepare/](../qwen3.8/prepare/README.md).
 
 ## One RTX 3090, 24 GB
 

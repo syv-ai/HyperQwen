@@ -2,6 +2,9 @@
 
 Everything that used to be in the main README, in the folder it belongs to.
 
+The Qwen3.8-27B guides run their commands from [`qwen3.8/`](../qwen3.8/), that model's directory in the checkout,
+and name files relative to it: `single-user/start_qwen.sh` is `qwen3.8/single-user/start_qwen.sh`.
+
 [← back to the main README](../README.md)
 
 **Running it**
@@ -10,7 +13,7 @@ Everything that used to be in the main README, in the folder it belongs to.
 |---|---|
 | [docs/quickstart.md](quickstart.md) | The Docker path to a running Qwen3.8-27B server, step by step. |
 | [docs/setups.md](setups.md) | Which of the five Qwen3.8-27B setups (A to E) fits, and the numbers behind each. |
-| [batch/](../batch/) · [single-user/](../single-user/) | The two serving modes: full benchmark tables, every env knob, systemd units. |
+| [batch/](../qwen3.8/batch/) · [single-user/](../qwen3.8/single-user/) | The two serving modes: full benchmark tables, every env knob, systemd units. |
 | [qwen4/](../qwen4/README.md) | Qwen4-35B-A3B on one 24 GB card: quick start, the recipe and its knobs, the patch series, benchmarks. |
 | [docs/install.md](install.md) | The bare-metal venv install, for when you are not using the container. |
 | [docs/debian-13-native.md](debian-13-native.md) | Native Debian 13 install: managed Python, pip CUDA and a verified two-card TP=2 DFlash2 service; one-card example unverified. |
@@ -36,11 +39,11 @@ Everything that used to be in the main README, in the folder it belongs to.
 
 | | |
 |---|---|
-| [PATCHES.md](../PATCHES.md) | One line per patch in `patches/`: what it does, its upstream reference, and what retires it. |
+| [PATCHES.md](../qwen3.8/PATCHES.md) | One line per patch in `patches/`: what it does, its upstream reference, and what retires it. |
 | [docs/spec-decode-scratch-token-units.md](spec-decode-scratch-token-units.md) | Why the speculative-decode scratch buffer is sized in tokens, and the int4 MQ-3D verify kernel — the design notes behind two of the patches. |
-| [prepare/](../prepare/) | The one-time model-preparation scripts (also `docker compose run --rm prepare`). |
-| [drafter/](../drafter/) | How the draft vocabulary, the int4 drafters and the DFlash2 requantization were built — including what did not work. |
-| [kvarn/](../kvarn/) | The KVarN 4/2-bit KV cache port. |
-| [fa2/](../fa2/) | The fp8-KV FlashAttention-2 source port (optional; `bash fa2/install.sh` builds it, `FA2_FP8KV=1` selects it). |
-| [pthfa/](../pthfa/README.md) | The vendored source of [pth-flash-attn](https://github.com/noon-at-cgn/pth-flash-attn) v0.1.0, the int8-KV attention kernel (optional; `bash pthfa/install.sh` builds it, `PTH_FA=1` selects it, and it is the default for `SPEC=mtp CTX=long` and `SPEC=dflash2 CTX=long` on a compute capability 8.6 GPU). |
-| [xgrammar/](../xgrammar/) | A source build of xgrammar with the bounded-string fix for Qwen tool calls (`bash xgrammar/install.sh`); without it a tool schema's `maxLength` drops decode to ~7 tok/s under `TOOL_STRICT=parameter`. |
+| [prepare/](../qwen3.8/prepare/) | The one-time model-preparation scripts (also `docker compose run --rm prepare`). |
+| [drafter/](../qwen3.8/drafter/) | How the draft vocabulary, the int4 drafters and the DFlash2 requantization were built — including what did not work. |
+| [kvarn/](../qwen3.8/kvarn/) | The KVarN 4/2-bit KV cache port. |
+| [fa2/](../qwen3.8/fa2/) | The fp8-KV FlashAttention-2 source port (optional; `bash fa2/install.sh` builds it, `FA2_FP8KV=1` selects it). |
+| [pthfa/](../qwen3.8/pthfa/README.md) | The vendored source of [pth-flash-attn](https://github.com/noon-at-cgn/pth-flash-attn) v0.1.0, the int8-KV attention kernel (optional; `bash pthfa/install.sh` builds it, `PTH_FA=1` selects it, and it is the default for `SPEC=mtp CTX=long` and `SPEC=dflash2 CTX=long` on a compute capability 8.6 GPU). |
+| [xgrammar/](../qwen3.8/xgrammar/) | A source build of xgrammar with the bounded-string fix for Qwen tool calls (`bash xgrammar/install.sh`); without it a tool schema's `maxLength` drops decode to ~7 tok/s under `TOOL_STRICT=parameter`. |

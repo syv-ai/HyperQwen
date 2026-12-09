@@ -9,7 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-CLI = Path(__file__).resolve().parents[1] / "qwen4/scripts/w4_calibrate.py"
+CLI = Path(__file__).resolve().parents[2] / "qwen4/scripts/w4_calibrate.py"
 
 
 class CalibrationTest(unittest.TestCase):

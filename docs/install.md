@@ -46,7 +46,7 @@ applied, and KVarN modules could be importable without their `vllm.envs` entries
 
 Running `python3 -m venv venv` again on that directory does not remove the old
 packages or partial patches. Preserve the failed environment for diagnosis and
-start with a fresh directory. From the repository root, after stopping any server
+start with a fresh directory. From the checkout's `qwen3.8/` directory, after stopping any server
 using this venv:
 
 ```bash
@@ -72,7 +72,7 @@ copied into the old venv can otherwise remain alongside the new pin.
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen ~/qwen-serving
-cd ~/qwen-serving
+cd ~/qwen-serving/qwen3.8        # the Qwen3.8-27B track: every command on this page runs from here
 
 python3 -m venv venv
 venv/bin/pip install vllm==0.34.0 huggingface_hub hf_transfer ninja \
@@ -206,8 +206,8 @@ every compatible patch in `patches/` is actually applied, and that the model has
 requantized (lm_head, embeddings, MTP module, draft head). Then pick a mode
 and follow its README:
 
-- **[batch/](../batch)** — throughput. `bash batch/start_qwen.sh`
-- **[single-user/](../single-user)** — latency. `bash single-user/start_qwen.sh`
+- **[batch/](../qwen3.8/batch)** — throughput. `bash batch/start_qwen.sh`
+- **[single-user/](../qwen3.8/single-user)** — latency. `bash single-user/start_qwen.sh`
 
 First start takes a few minutes (torch.compile, CUDA graph capture, flashinfer
 JIT). Test it:

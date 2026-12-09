@@ -4,8 +4,9 @@
 #   ghcr.io/syv-ai/hyperqwen:latest      tracks main
 #   ghcr.io/syv-ai/hyperqwen:sha-<7>     immutable, one per commit
 #
-# The Dockerfile itself is the quality gate: it applies every patch in
-# patches/ against the pinned vLLM and runs `verify.sh --install`, so a
+# The Dockerfile (qwen3.8/Dockerfile, built with qwen3.8/ as its context) is the
+# quality gate: it applies every patch in qwen3.8/patches/ against the pinned vLLM
+# and runs `verify.sh --install`, so a
 # patch that no longer applies fails the build and nothing is pushed.
 # (verify's GPU checks are behind the --install flag, which is why this
 # builds on a GPU-less runner.)
@@ -33,6 +34,7 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - '**/.gitignore'
       - '.gitignore'
   # A pull request builds the image too (the Dockerfile is the quality gate), but does not push it:
   # a PR from a fork has a read-only token, and an unmerged tree must not become `latest` or a sha tag.
@@ -40,6 +42,7 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - '**/.gitignore'
       - '.gitignore'
   schedule:
     - cron: '17 4 * * 1'
@@ -68,6 +71,21 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # qwen3.8/docker-compose.yml through Compose's own parser, from the directory the quick start runs it in.
+      # The project keeps the name it had while the file was at the top of a checkout called HyperQwen (its
+      # containers and the qwen-cache volume are named after it), and the models directory and the build
+      # context are that directory's. No container starts: a runner has no GPU to reserve.
+      - name: Compose file resolves
+        working-directory: qwen3.8
+        run: |
+          set -euxo pipefail   # a `config` that fails stops the step, also in front of `tee`
+          docker compose version
+          docker compose --profile single --profile batch config | tee "$RUNNER_TEMP/main.yaml"
+          grep -q -E '^name: hyperqwen$' "$RUNNER_TEMP/main.yaml"
+          grep -q -E "source: $PWD/models\$" "$RUNNER_TEMP/main.yaml"
+          grep -q -E "context: $PWD\$" "$RUNNER_TEMP/main.yaml"
+          grep -q -E '^  qwen-cache:$' "$RUNNER_TEMP/main.yaml"
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -87,7 +105,7 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: .
+          context: qwen3.8
           push: ${{ github.repository == 'syv-ai/HyperQwen' && github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

@@ -108,7 +108,7 @@ Environment knobs (KVarN):
   `KVARN_POOL_MEM_FRAC`, `KVARN_FA_SCRATCH_CAP`, `KVARN_SPEC_DEBUG`, …) are in
   `vllm/envs.py` once `install.sh` has run.
 
-Measured on the 3090 (details in [docs/long-context.md](../docs/long-context.md)): 262k context fits
+Measured on the 3090 (details in [docs/long-context.md](../../docs/long-context.md)): 262k context fits
 (420k-token pool at 4 slots vs ~200k with fp8), needle-in-a-haystack correct
 at 4k…240k, perplexity +0.16%, decode ~20% slower than fp8 at 100k context,
 MTP works, short-request throughput lower (2048-token blocks make each

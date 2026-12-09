@@ -3,7 +3,7 @@
 [← back to the main README](../README.md)
 
 Install the stack without Docker using managed Python, the pip CUDA compiler,
-and a Debian-specific xgrammar build flag. Follow the [Dockerfile](../Dockerfile)
+and a Debian-specific xgrammar build flag. Follow the [Dockerfile](../qwen3.8/Dockerfile)
 at **`3d6c954`** and use its requirements, plugin pins and patch series together.
 For the general native path, see [install.md](install.md).
 

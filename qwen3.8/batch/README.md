@@ -1,4 +1,4 @@
-> **New here?** Start at [docs/quickstart.md](../docs/quickstart.md) for the
+> **New here?** Start at [docs/quickstart.md](../../docs/quickstart.md) for the
 > canonical Docker path, then come back. Setup steps live in [## Setup](#setup) below.
 
 
@@ -23,7 +23,7 @@ within 0.4% of one another. The 128/512 row read 876 when this repo was first pu
 since. `INT8_LAYERS=.` — int8 activations on every linear, not just the MLP — reaches
 **1,042 tok/s** e2e and ~1,222 steady-state decode, but needs a `GPU_UTIL` below 0.972 (batch's default, 0.94 on
 0.31, clears its worst prefill step by 134-176 MiB): it OOMs inside the GDN chunk kernel at 0.28's 0.972. Quality cost of that row: +3.7% perplexity,
-[docs/quality.md](../docs/quality.md).)
+[docs/quality.md](../../docs/quality.md).)
 
 *TTFT at saturation is queue time — the bench fires all requests at once.
 
@@ -39,7 +39,7 @@ includes everybody's prefill and the ramp. Older configs, same protocol:
 | int8 activations, MLP (default) | 876 | 642 | ~1,050 |
 | int8 activations, all linears (`INT8_LAYERS=.`) | 1,025 | 752 | ~1,150 |
 
-Quality of each row is in the [quality tables](../docs/quality.md).
+Quality of each row is in the [quality tables](../../docs/quality.md).
 
 Cohort protocol on realistic prompts (C concurrent chat requests, 1,024-token
 answers, model-default sampling; comparable to the
@@ -87,7 +87,7 @@ the prefix cache partially serve repeated bench prompts, which read one config
 
 Decode at C1 is unchanged by the int8 path (122±5 vs 121 tok/s over repeats);
 quality is the documented int8 trade
-([docs/optimizations.md](../docs/optimizations.md), GSM8K 95.0 vs 96.5, PPL
+([docs/optimizations.md](../../docs/optimizations.md), GSM8K 95.0 vs 96.5, PPL
 +4.1%). On vLLM 0.27.1, `SPEC=off` and `PREFIX_CACHE=0` (caching off) each measured
 ~20% *slower* prefill than the dflash2 defaults — the drafter rides the V2 model runner and
 the prefix-cache path is the fast allocation path — so neither is a "lean" prefill
@@ -157,11 +157,11 @@ conversation re-prefills at 0% hit even though its attention KV is fully
 cached. `patches/mamba-align-checkpoint-order.patch` (in the standard patch
 set, default off) fixes the ordering when enabled with
 `VLLM_MAMBA_ALIGN_KEEP_CHECKPOINTS=1`; mechanism, measurements and the
-capacity caveat are in [docs/gotchas.md](../docs/gotchas.md) #49.
+capacity caveat are in [docs/gotchas.md](../../docs/gotchas.md) #49.
 
 ## Setup
 
-Do the [common setup](../docs/install.md) first (venv, model download,
+Do the [common setup](../../docs/install.md) first (venv, model download,
 requantization, vLLM patches). Then:
 
 ```bash
@@ -169,7 +169,7 @@ bash batch/start_qwen.sh
 ```
 
 Or in Docker (image build, model prep and the same knobs via `.env` — see the
-[docs/docker.md](../docs/docker.md)):
+[docs/docker.md](../../docs/docker.md)):
 
 ```bash
 docker compose --profile batch up -d
@@ -186,7 +186,7 @@ loginctl enable-linger $USER
 ```
 
 First start takes a few minutes (torch.compile, CUDA graph capture, flashinfer
-JIT). Watch `qwen.log` in the repo root; it's up when you see
+JIT). Watch `qwen.log` in `qwen3.8/`; it's up when you see
 "HTTP server started".
 
 ## Knobs
@@ -197,7 +197,7 @@ All overridable as env vars, defaults in the script:
 |---|---|---|
 | `PREFIX_CACHE` | 1 | 1 = prefix caching on (`--enable-prefix-caching --mamba-cache-mode align`, see above), 13x on shared-prompt workloads against caching off on vLLM 0.27.1. 0 = `--no-enable-prefix-caching`, for raw-engine benchmarks, A/Bs that must not reuse a prefix, quality comparisons and debugging the cache path. It costs every follow-up turn and shared prompt a full prefill. Other values refuse to boot. The last `--enable-prefix-caching` / `--no-enable-prefix-caching` in `EXTRA_ARGS` wins |
 | `KV` | `fp8` | `kvarn` switches to the KVarN 4/2-bit KV cache (run `bash kvarn/install.sh` once): 262k context, ~2× the token pool, slower decode — see the main README's "262k context" section |
-| `INT8_ACT` | `int8` | int8 activations (weights stay int4) on the layers `INT8_LAYERS` matches. On vLLM 0.34 this runs compressed-tensors' W4A8 scheme with the Humming kernels (Marlin's int8 path was removed upstream, vllm #65542); on a 3090 at 350 W it is +41.6% at 128/512 over W4A16 for +1.04% perplexity, at 0.33's int8 speed, [docs/vllm-0.34.md](../docs/vllm-0.34.md). Empty = W4A16. `fp8` is refused on 0.34. Left unset, a checkpoint the int8 override does not fit (anything but compressed-tensors int weights) serves W4A16 with a note; set explicitly, it refuses |
+| `INT8_ACT` | `int8` | int8 activations (weights stay int4) on the layers `INT8_LAYERS` matches. On vLLM 0.34 this runs compressed-tensors' W4A8 scheme with the Humming kernels (Marlin's int8 path was removed upstream, vllm #65542); on a 3090 at 350 W it is +41.6% at 128/512 over W4A16 for +1.04% perplexity, at 0.33's int8 speed, [docs/vllm-0.34.md](../../docs/vllm-0.34.md). Empty = W4A16. `fp8` is refused on 0.34. Left unset, a checkpoint the int8 override does not fit (anything but compressed-tensors int weights) serves W4A16 with a note; set explicitly, it refuses |
 | `INT8_LAYERS` | `mlp` | regex searched in the layer name that gets int8 activations. `gate_up` for the gentle variant, `.` for everything (on 0.34 on a 3090: +22% over `mlp` for +1.34% perplexity), or a hand-picked list from `bench/act_calib.py`. Layers the checkpoint quantizes in their own group (the int8 lm_head and embeddings, the MTP module) keep 16-bit activations |
 | `MAX_SEQS` | 64 | scheduler slots; with fp16 state ~70 short requests fit the page pool |
 | `MAX_LEN` | 150000 | max context. Raising it much past this fails startup, the pool can't hold a longer request |

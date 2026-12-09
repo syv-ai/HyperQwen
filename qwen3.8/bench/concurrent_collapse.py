@@ -14,7 +14,7 @@ Exits 1 if any trial collapsed or a request errored.
 On CTX=huge SPEC=dflash2 PREFIX_CACHE=1. With kvarn/kvarn-recycled-pages-0.31.0.patch applied the
 engine log says "KVarN: dropped the pending tiles of N block(s)" the first time the fix fires.
 """
-import os, re, secrets, sys, threading
+import glob, os, re, secrets, sys, threading
 
 import harness
 
@@ -22,10 +22,15 @@ LABEL = sys.argv[1]
 TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 LONG = int(sys.argv[3]) if len(sys.argv) > 3 else 9000
 HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(HERE)
-# Filler from the repo's own docs, so the script needs nothing but a checkout.
-DOCS = "\n\n".join(open(os.path.join(REPO, f)).read() for f in sorted(os.listdir(REPO)) if f.endswith(".md"))
-DOCS += "\n\n" + "\n\n".join(open(os.path.join(REPO, "docs", f)).read()
-                            for f in sorted(os.listdir(os.path.join(REPO, "docs"))) if f.endswith(".md"))
+# Filler from the repo's own docs, so the script needs nothing but a checkout: this track's pages and the
+# repository's docs/. The image holds the track alone (/app), and there its component READMEs stand in for docs/.
+GUIDES = os.path.join(os.path.dirname(REPO), "docs")
+PAGES = [os.path.join(REPO, f) for f in sorted(os.listdir(REPO)) if f.endswith(".md")]
+if os.path.isdir(GUIDES):
+    PAGES += [os.path.join(GUIDES, f) for f in sorted(os.listdir(GUIDES)) if f.endswith(".md")]
+else:
+    PAGES += sorted(glob.glob(os.path.join(REPO, "*", "README.md")))
+DOCS = "\n\n".join(open(p).read() for p in PAGES)
 BANG = re.compile(r"!{8,}")
 
 

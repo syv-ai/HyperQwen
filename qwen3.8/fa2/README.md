@@ -89,7 +89,7 @@ when a library is missing.
 `tests/` holds the plugin author's numerical checks, copied from `5c3a7d8`. `check_full.py`, `check_window.py`
 and `check_replay.py` take `--library`/a path argument that now defaults to the installed library; `check_full.py`
 also has three extra cases at the end of its default list for this model's shapes (`hq-*`). Run them on the
-GPU, from the repo root, with the venv python:
+GPU, from `qwen3.8/`, with the venv python:
 
 ```bash
 export FA2_FP8KV=1                              # check_backend and check_mixed_prefill load the libraries through the gate

@@ -11,11 +11,11 @@ ExecStartPre=/bin/bash -c "for i in $(seq 1 60); do u=$(nvidia-smi --query-gpu=m
 # Optional post-boot serving warmup: point ExecStart at
 # single-user/qwen-server.sh and add Environment=WARMUP=1 to wait for /health
 # and run bench/warmup.sh (~21-25 s) before taking traffic. Off by default.
-ExecStart=/bin/bash %h/qwen-serving/single-user/start_qwen.sh
+ExecStart=/bin/bash %h/qwen-serving/qwen3.8/single-user/start_qwen.sh
 Restart=on-failure
 RestartSec=20
-StandardOutput=append:%h/qwen-serving/qwen.log
-StandardError=append:%h/qwen-serving/qwen.log
+StandardOutput=append:%h/qwen-serving/qwen3.8/qwen.log
+StandardError=append:%h/qwen-serving/qwen3.8/qwen.log
 
 [Install]
 WantedBy=default.target

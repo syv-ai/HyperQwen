@@ -1,4 +1,4 @@
-> **New here?** Start at [docs/quickstart.md](../docs/quickstart.md) for the
+> **New here?** Start at [docs/quickstart.md](../../docs/quickstart.md) for the
 > canonical Docker path, then come back. Setup steps live in [## Setup](#setup) below.
 
 
@@ -134,12 +134,12 @@ happens when the streams are big. Where it is *not* the better choice:
   runner's profiled activation peak swings ~1 GiB between starts, which makes a
   utilization-based setting non-deterministic. `CTX=huge` combines with this drafter —
   268k tokens of pool at 245760 max-model-len over the KVarN cache
-  ([docs/long-context.md](../docs/long-context.md#dflash2-at-240k-ctxhuge-kvarn-also-combines-with-specdflash2));
+  ([docs/long-context.md](../../docs/long-context.md#dflash2-at-240k-ctxhuge-kvarn-also-combines-with-specdflash2));
   any other `CTX` falls back to MTP with a message. `CTX=long` doubles the context — 138,696 tokens at `DFLASH_TOKENS=7`,
   114,224 at 15 — by moving to an `int8_per_token_head` cache on the Triton backend
   (`FA2_FP8KV=0`; on a compute capability 8.6 GPU the default is now the same cache read by the pth-flash-attn kernel (`PTH_FA`), or else fp8 KV on the `fa2/` FlashAttention-2 plugin, see the knob table); it is
   worth it only for context reproduction, and `SPEC=mtp CTX=long` beats it about 2:1 on
-  everything else. See [docs/long-context.md](../docs/long-context.md#dflash2-past-64k-specdflash2-ctxlong).
+  everything else. See [docs/long-context.md](../../docs/long-context.md#dflash2-past-64k-specdflash2-ctxlong).
 - The V2 runner rejected the `thinking_token_budget` request parameter (HTTP
   400) when this was written. On vLLM 0.30 it enforces it instead (2026-10-09, 3090:
   15 reasoning tokens with a budget of 16, 62 without); everything else we use (logprobs, prompt_logprobs, n, stop, seeds,
@@ -252,7 +252,7 @@ the common case — fell back to piecewise and paid 8% (27.9 ms against 25.9 ms 
 8-token step on a 7-slot server).
 
 Reproduction mode runs 4 slots and 56k of context instead of 8 and 64k
-([why](../docs/optimizations.md#drafting-from-the-context-lookup1)).
+([why](../../docs/optimizations.md#drafting-from-the-context-lookup1)).
 
 Quality is unchanged: GSM8K 96.5% (200 questions, greedy) with the lookup on, the same as
 without it, and 96.0% with the hold — one question, which is what a 200-question sample
@@ -270,7 +270,7 @@ The same server measured on random tokens (256 in, 1,024 out) reads anywhere fro
 tables above use real prompts. For comparison against another engine on this card,
 [ninfer-3090](https://github.com/Don-Chad/ninfer-3090) publishes 71.00 tok/s decode
 at C1 on its own protocol (short real prompts, thinking on); the caveats are in the
-[main README](../docs/benchmarks.md#vs-ninfer-3090).
+[main README](../../docs/benchmarks.md#vs-ninfer-3090).
 
 ### How the draft got cheap
 
@@ -347,7 +347,7 @@ DeltaNet layers can't verify a tree.
 
 ## Setup
 
-Do the [common setup](../docs/install.md) first (venv, model download,
+Do the [common setup](../../docs/install.md) first (venv, model download,
 requantization, draft head, the fast variant via `prepare/fetch_fast_variant.py`, vLLM
 patches; `bash verify.sh --no-server` checks all of it). Then:
 
@@ -373,7 +373,7 @@ single-user setting in the literal sense; `bench/labd_bench.py` measures it and
 `bench/labd_soak.py` is the check that it stays reproducible under a batch.
 
 Or in Docker (image build, model prep and the same knobs via `.env` — see the
-[docs/docker.md](../docs/docker.md)):
+[docs/docker.md](../../docs/docker.md)):
 
 ```bash
 docker compose --profile single up -d
@@ -545,5 +545,5 @@ All of it is lossless: speculative decoding samples the same distribution as no
 speculation at all, the prefix cache resumes recurrent state rather than
 approximating it, and GSM8K reads 96.0-96.5% across the three columns.
 `SPEC=dflash2` is a one-user mode either way
-(see [concurrency](../docs/long-context.md#dflash2-at-240k-ctxhuge-kvarn-also-combines-with-specdflash2)).
+(see [concurrency](../../docs/long-context.md#dflash2-at-240k-ctxhuge-kvarn-also-combines-with-specdflash2)).
 Every other knob: [single-user/](.).
