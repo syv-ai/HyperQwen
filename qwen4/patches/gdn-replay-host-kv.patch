@@ -1,0 +1,79 @@
+Account for `HQ_GDN_REPLAY=1` ring buffers in `Qwen4ExpForCausalLM.get_gdn_mamba_state_{shape,dtype}_from_config`.
+
+Under `VLLM_KV_CACHE_LAYOUT=BLNHC` (`HOST_KV`), `_hq_packed_block_size()` returns `None` and
+`Platform.align_mamba_block_size()` sizes `cache_config.mamba_page_size_padded` from
+`model_cls.get_mamba_specs_from_config()`. Without the replay ring shapes/dtypes included there,
+`mamba_page_size_padded` was computed smaller than the actual `MambaSpec.state_content_size_bytes`
+constructed by `QwenGatedDeltaNetAttention`, hitting `assert self.page_size_padded >= page_size`
+whenever `HQ_GDN_REPLAY=1` was combined with `HOST_KV` and `--enable-prefix-caching`.
+
+Including `ring_shapes()` and `(bf16, bf16, fp32)` in the config-level MambaSpec helpers lets
+`HQ_GDN_REPLAY=1` run cleanly with `HOST_KV` + `--enable-prefix-caching` + MTP (`K = 3..8`),
+saving ~40 MB of GPU state per draft token per request.
+
+Kind: fix
+What: allow `HQ_GDN_REPLAY=1` with `HOST_KV` (BLNHC) and `--enable-prefix-caching`
+Upstream: none (companion fix to `gdn-spec-replay.patch`)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 + HyperQwen main (a5c90cd)
+Retires-when: upstream ReplaySSM covers GDN spec decode
+
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -1012,12 +1012,25 @@
+     def get_gdn_mamba_state_dtype_from_config(
+         cls, vllm_config: VllmConfig
+     ) -> tuple[torch.dtype, ...]:
+-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
++        dt = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+             vllm_config.model_config.dtype,
+             vllm_config.cache_config.mamba_cache_dtype,
+             vllm_config.cache_config.mamba_ssm_cache_dtype,
+             vllm_config.cache_config.use_replayssm,
+         )
++        num_spec = (
++            vllm_config.speculative_config.num_speculative_tokens
++            if vllm_config.speculative_config
++            else 0
++        )
++        import os as _os
++        if (
++            _os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++            and num_spec > 0
++            and not vllm_config.cache_config.use_replayssm
++        ):
++            dt = dt + (torch.bfloat16, torch.bfloat16, torch.float32)
++        return dt
+ 
+     @classmethod
+     def get_gdn_mamba_state_shape_from_config(
+@@ -1032,7 +1045,7 @@
+             else 0
+         )
+         cache_config = vllm_config.cache_config
+-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
++        sh = MambaStateShapeCalculator.gated_delta_net_state_shape(
+             tp_size,
+             hf_config.linear_num_key_heads,
+             hf_config.linear_num_value_heads,
+@@ -1042,6 +1055,20 @@
+             num_spec,
+             cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+         )
++        import os as _os
++        if (
++            _os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++            and num_spec > 0
++            and not cache_config.use_replayssm
++        ):
++            from vllm.model_executor.layers.mamba.gdn.hq_gdn_replay import ring_shapes
++            sh = sh + ring_shapes(
++                hf_config.linear_num_value_heads // tp_size,
++                hf_config.linear_key_head_dim,
++                hf_config.linear_value_head_dim,
++                num_spec,
++            )
++        return sh
+ 
+     @classmethod
+     def get_mamba_state_dtype_from_config(
