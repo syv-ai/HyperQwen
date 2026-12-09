@@ -357,13 +357,14 @@ prompt of two 1024-token chunks. An answer does not depend on the requests the s
 What it costs. Host memory: the server's processes hold 48.0 GiB with the 11 GiB pool and 37.3 without it, and
 vLLM refuses the boot when the pool does not fit what the host has free. Short requests: behind a one-line prompt
 `MODE=conc` decodes 185 tok/s with the tier and 194 without, and the first token comes after 92 ms instead of 75.
-With a pool of 11 or 12 GiB a step took three times as long for the first 15 to 30 s after the server answered
-(a one-line prompt at 57 tok/s) and then not again; with 6 GiB it did not show, and we have not found the cause.
-And by default it is one request at a time. `SEQS=4` in front serves several long prompts next to each other
-while the pool holds them: four prompts of 150k to 180k tokens with six planted codes each, sent together, all
-came back complete. They are read one after the other (first tokens after 27, 56, 88 and 121 s); a request that
-is already answering gets one token per chunk of another's prompt, 1 tok/s, and 124-134 tok/s once the prompts
-are read.
+In four of the ten boots whose first seconds we measured, a step took three times as long for the first 15 to
+30 s after the server answered (a one-line prompt at 57 tok/s) and then not again. It did not come back in five
+boots in a row, with the same pool and also right after a server that had read a long prompt was stopped, and we
+have not found the cause. And by default it is one request at a time. `SEQS=4` in front serves several long
+prompts next to each other while the pool holds them: four prompts of 150k to 180k tokens with six planted codes
+each, sent together, all came back complete. They are read one after the other (first tokens after 27, 56, 88
+and 121 s); a request that is already answering gets one token per chunk of another's prompt, 1 tok/s, and
+124-134 tok/s once the prompts are read.
 
 `MODE=mtp` takes `HOST_KV` up to 524,288 tokens (90,000 per GiB: `HOST_KV=6`). The MTP layer, the bf16 GDN state
 and the drafts take 1.2 GB more of the card than `MODE=conc`: with that mode's settings a 300k-token prompt left
