@@ -305,7 +305,14 @@ fi
 # With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
 # its own from --max-num-seqs, and for one request at a time that is graphs for 1 and 2 tokens, so a short prompt
 # would be read without one (its first token after 240 ms instead of 75).
+# A prefill step above the largest graph runs without one, and starting it takes 190 ms whatever its size. Where
+# the card has the room (the 2048-token chunk above: a drafter at the mode's own KV cache size) the prefill graphs
+# go up to 1,024 tokens for 0.16 GB of the card, and a prompt of 285 to 735 tokens starts to answer after 84 to
+# 144 ms instead of 210. A larger graph gains nothing: 1,536 tokens take the GPU 270 ms either way. The decode
+# graphs are the same ones: vLLM makes them for --max-num-seqs requests, as it does from the first list.
 graphs='{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
+[ "$nbt" = 2048 ] &&
+  graphs='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,768,1024]}'
 if [ -n "$spec" ]; then args+=(--speculative-config "$spec" --compilation-config "$graphs")
 elif [ "$HOST_KV" -gt 0 ]; then args+=(--compilation-config "$graphs"); fi
 warm "${SEQS:-$seqs}"
