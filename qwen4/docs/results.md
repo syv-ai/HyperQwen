@@ -5,11 +5,11 @@
 [Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
 [Tried and rejected](tried-and-rejected.md)
 
-Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05 to 12-10:
+Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05 to 12-11:
 
 | workload | result |
 |---|---|
-| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2811-2831 tok/s** sustained (64: 2654-2655, 48: 2306-2315, 32: 1911-1914, 24: 1622-1629, 16: 1292-1308). With `HQ_MOE_SHARE=0`: 2740-2759 (64: 2564-2567, 48: 2241, 32: 1880-1884, 24: 1556-1570) |
+| 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2857-2879 tok/s** sustained (64: 2652-2660, 48: 2320-2322, 32: 1962-1964, 24: 1639, 16: 1321-1324), the first token after 0.70 s. Before `MODE=conc` had prefill graphs up to the 1,024-token step: 2811-2831 (64: 2654-2655, 48: 2306-2315, 32: 1911-1914, 24: 1622-1629, 16: 1292-1308), and then with `HQ_MOE_SHARE=0`: 2740-2759 (64: 2564-2567, 48: 2241, 32: 1880-1884, 24: 1556-1570) |
 | single stream, no speculation (`MODE=conc`) | 184-195 tok/s |
 | single stream, MTP head (`MODE=mtp`), streamed, greedy | prose 226 tok/s, math 383-388, code 397-400 (1.67 / 4.79 / 4.25 tokens per step), TTFT ~80 ms; HumanEval problems 757, GSM8K 471; a file sent back with edits 1,180-2,024 ([Copies and edits](spec-lookup.md)) |
 | single stream, DFlash2 drafter (`MODE=dflash`), streamed, greedy | prose 205 tok/s, math 431-438, code 415-418 (1.75 / 5.52 / 4.80 tokens per step); HumanEval problems 881, GSM8K 545; a file sent back with edits 1,063-2,125 |
@@ -111,7 +111,7 @@ more per 112 tokens of context, prompt and answer together. A page is 1.22 MB, a
 |---|---|---|---|---|---|---|---|
 | tokens of context for each | 560 | 1.8k | 3.0k | 5.5k | 8.0k | 13k | 28k |
 
-96 at a time is for short requests: the 2811-2831 tok/s above are one-line prompts with 512-token answers, 22
+96 at a time is for short requests: the 2857-2879 tok/s above are one-line prompts with 512-token answers, 22
 pages each. When the running requests need more pages than there are, vLLM preempts some: it frees their pages and
 reads their context again later. The answers do not change, the reading is done twice. The log's
 `GPU KV cache size: 121,344 tokens` is not a sum that the requests share: it is `MML`, 2048 tokens, times the 59
@@ -121,21 +121,21 @@ For longer requests set `MML`, the longest request the server accepts, and a `SE
 too many waits in the queue instead of being preempted: 2133 / (17 + `MML` / 112), which is `MML=4096 SEQS=39`,
 `MML=8192 SEQS=23` or `MML=16384 SEQS=13` in front of the `conc` line. Measured with `bench/ctx_bench.py` on the
 3090 with `MODE=conc MML=16384`: prompts cut from books and Wikipedia, answers of 256 to 768 tokens, closed loop,
-120 s after 30 s of warm-up (2026-12-09):
+120 s after 30 s of warm-up (2026-12-11):
 
 | requests at a time | prompt | output tok/s | prompt tok/s | requests a minute | first token, median / p90 | KV cache at most | preemptions |
 |---|---|---|---|---|---|---|---|
-| 96 | 444 tokens | 1570 | 1428 | 193 | 2.39 / 3.27 s | 100% | 87 |
-| 96 | 844 | 1371 | 2349 | 167 | 7.15 / 8.47 s | 100% | 57 |
-| 64 | 1,044 | 1245 | 2540 | 146 | 0.66 / 0.91 s | 89% | 0 |
-| 48 | 1,544 | 943 | 2920 | 114 | 0.59 / 0.95 s | 76% | 0 |
-| 32 | 2,794 | 643 | 3608 | 78 | 0.68 / 1.18 s | 68% | 0 |
-| 24 | 4,043 | 484 | 3807 | 56 | 0.88 / 1.61 s | 64% | 0 |
-| 16 | 6,043 | 326 | 4079 | 40 | 1.23 / 2.34 s | 56% | 0 |
-| 8 | 12,043 | 187 | 4315 | 22 | 2.34 / 3.80 s | 48% | 0 |
+| 96 | 444 tokens | 1710 | 1542 | 208 | 2.21 / 3.02 s | 100% | 90 |
+| 96 | 844 | 1329 | 2257 | 160 | 7.35 / 8.87 s | 100% | 61 |
+| 64 | 1,044 | 1296 | 2644 | 152 | 0.55 / 0.81 s | 89% | 0 |
+| 48 | 1,544 | 981 | 2997 | 116 | 0.49 / 0.79 s | 77% | 0 |
+| 32 | 2,794 | 641 | 3608 | 78 | 0.66 / 1.19 s | 68% | 0 |
+| 24 | 4,043 | 483 | 3774 | 56 | 0.87 / 1.62 s | 63% | 0 |
+| 16 | 6,043 | 325 | 4079 | 40 | 1.22 / 2.35 s | 56% | 0 |
+| 8 | 12,043 | 188 | 4315 | 22 | 2.33 / 2.99 s | 48% | 0 |
 
 With long prompts most of a step is reading them, 1,024 prompt tokens per step next to the streams that decode
 (`--max-num-batched-tokens`), so the output rate falls as the prompts grow and the requests a minute are the
 figure to plan with. The first two rows are what happens past the table above: the server keeps answering, with
-preemptions and a first token after seconds. The same boot ran the one-line shape at 2861 tok/s: a larger `MML`
+preemptions and a first token after seconds. The same boot ran the one-line shape at 2858 tok/s: a larger `MML`
 costs short requests nothing.
