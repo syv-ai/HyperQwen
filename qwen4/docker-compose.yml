@@ -50,6 +50,7 @@ services:
       - DRAFT
       - TOOLS
       - TOOL_PARSER
+      - TOOL_STRICT
       - WARMUP
       - MOE_BACKEND
       - HQ_MOE_SHARE

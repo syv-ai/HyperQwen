@@ -17,14 +17,17 @@ ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3.12 python3.12-dev \
       cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcurand-dev-13-0 \
-      build-essential patch curl ca-certificates \
+      build-essential patch curl ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
 
 WORKDIR /app
 # The wheels, in a layer of their own: it changes with install.sh's pins, not with a patch.
 COPY qwen4/install.sh qwen4/install.sh
-RUN UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 VENV=/app/venv APPLY=0 bash qwen4/install.sh
+RUN UV_NO_CACHE=1 UV_COMPILE_BYTECODE=1 VENV=/app/venv APPLY=0 XGRAMMAR=0 bash qwen4/install.sh
+# xgrammar from source, shared with the qwen3.8 track: tools held to their schema (TOOL_STRICT=parameter)
+COPY qwen3.8/xgrammar/ qwen3.8/xgrammar/
+RUN UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1 PY=/app/venv/bin/python bash qwen3.8/xgrammar/install.sh
 
 # The series, then what a build without a GPU can check: every file of the patched package compiles, vLLM imports,
 # the track's CPU tests pass, the launcher refuses a bad knob before it starts anything, nvcc is the one

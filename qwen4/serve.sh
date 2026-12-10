@@ -15,7 +15,7 @@
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
 # 0: off), KCOPY (63: the most draft tokens of such a step; K or less: never more than K), KVM (KV cache bytes),
 # SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
-# directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
+# directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4; TOOL_STRICT, parameter), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced); extra arguments go to `vllm serve`.
@@ -93,8 +93,12 @@ common=(--served-model-name qwen4 --language-model-only --trust-remote-code --re
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
         --max-num-batched-tokens "$([ "$HOST_KV" -gt 0 ] && echo 4096 || echo 1024)" --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
-# tool calling: the parser has to match the call format of the checkpoint's chat template
-[ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
+# tool calling: the parser has to match the call format of the checkpoint's chat template. vLLM's default strict
+# level, auto, holds a call to its tool's schema only when the tool says strict: true; a forced call (tool_choice
+# required or named) to a tool without parameters then gets invented arguments. parameter holds every tool to its
+# schema, as qwen3.8's launchers do; its no-argument call needs the xgrammar build of qwen3.8/xgrammar/ (install.sh)
+[ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}"
+                                 --tool-strict-level "${TOOL_STRICT:-parameter}")
 
 # The kernels outside the CUDA graphs compile on first use: 18 s on the first request with an empty Triton cache,
 # and again at the first greedy request and at 2 and 16 streams. scripts/warmup.py waits for /health in the
