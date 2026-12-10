@@ -41,11 +41,12 @@ case "$HOST_KV" in
 esac
 HOST_KV=$((10#$HOST_KV))
 
-# low-ram: the engine keeps the model's n-gram table in pinned host memory, 33 GB of it, so a server takes 37 GB
-# of the host and 48 with HOST_KV=11. LOW_RAM=1 reads the table from the checkpoint's files instead: 4 GB of the
-# host (15 with HOST_KV=11) and the same answers, 8% slower with one stream and 14% with 96, and a long prompt is
-# read 23% slower (docs/serving.md). LOW_RAM=0 keeps the table in memory. Unset, the disk is taken when the host
-# has less memory free than the table in memory needs with the first start's compile: 42 GiB and HOST_KV.
+# low-ram: the engine keeps the model's n-gram table in pinned host memory, 32 GiB of it, so a server takes 37 GiB
+# of the host and 49 with HOST_KV=11. LOW_RAM=1 reads the table from the checkpoint's files instead: 5 GiB of the
+# host (6 in a first start, 16 with HOST_KV=11) and the same answers, about 10% slower with one stream and 15-20%
+# with 96, and a long prompt is read a quarter to a third slower (docs/serving.md). LOW_RAM=0 keeps the table in
+# memory. Unset, the disk is taken when the host has less memory free than the table in memory needs with the
+# first start's compile: 42 GiB and HOST_KV.
 free_gib() {  # the host memory a server can have, in whole GiB; nothing where it cannot be read
   local a lim cur stat cache c=${HQ_CGROUP:-/sys/fs/cgroup}
   a=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' "${HQ_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
@@ -77,7 +78,8 @@ case "${LOW_RAM:-auto}" in
     if [ -n "$have" ] && [ "$have" -lt "$need" ]; then
       LOW_RAM=1
       echo "[qwen4] $have GiB of host memory free, and the n-gram table in memory needs $need: it is read from the" \
-           "disk (LOW_RAM=1: the same answers, 8% slower with one stream, 14% with 96). LOW_RAM=0 keeps it in memory." >&2
+           "disk (LOW_RAM=1: the same answers, about 10% slower with one stream, 15-20% with 96). LOW_RAM=0 keeps it" \
+           "in memory." >&2
     fi ;;
   *) echo "LOW_RAM=$LOW_RAM: 1 (the n-gram table from the disk), 0 (in host memory); unset: by the host's free memory" >&2
      exit 2 ;;
