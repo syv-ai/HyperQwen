@@ -121,32 +121,32 @@ for bad in 1.5 -1 11GiB yes; do
   hasnot "  and no server" "$OUT" "argv:"
 done
 
-# MODE=mtp: expandable segments, unless a KV connector, tensor parallelism or managed experts rule them out
-has "conc: the default allocator (its KV cache fills the card)" "$PLAIN" "alloc=unset"
+# The prefill chunk: 2048 tokens with a drafter at the mode's own KV cache size, 1024 otherwise
 run MODE=mtp --
 has "MODE=mtp: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
-if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
-  has "  WSL2: the default allocator" "$OUT" "alloc=unset"
-else
-  has "  expandable segments" "$OUT" "alloc=expandable_segments:True"
-  for arg in "-tp 1" "--tensor-parallel-size=1"; do
-    run MODE=mtp -- $arg
-    has "$arg: still expandable segments" "$OUT" "alloc=expandable_segments:True"
-  done
-fi
-run MODE=mtp HOST_KV=11 K=2 --
-has "HOST_KV: the default allocator (vLLM refuses a connector under expandable segments)" "$OUT" "alloc=unset"
-for arg in "--kv-offloading-size 24" "--kv_offloading_size=24" "--kv-transfer-config {}" "--tensor-parallel-size 2" "-tp 2" \
-           "--tensor_parallel_size=2"; do
-  run MODE=mtp -- $arg
-  has "$arg: the default allocator" "$OUT" "alloc=unset"
+for kvm in 700000000 500000000; do
+  run MODE=mtp KVM=$kvm --
+  has "  KVM=$kvm (not above the mode's own): 2048" "$OUT" "--max-num-batched-tokens 2048 "
 done
-run MODE=mtp HQ_MOE_MANAGED=1 --
-has "HQ_MOE_MANAGED=1: the default allocator" "$OUT" "alloc=unset"
-run MODE=mtp PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False --
-has "an allocator setting of the environment is kept" "$OUT" "alloc=expandable_segments:False"
-run MODE=mtp PYTORCH_ALLOC_CONF=expandable_segments:False --
-has "  PYTORCH_ALLOC_CONF too" "$OUT" "alloc=unset"
+run MODE=mtp MML=32768 SEQS=4 KVM=1600000000 --
+has "  a larger KV cache (the settings for long prompts): 1024, the card is nearly full there" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=mtp KVM=1G --
+has "  a KVM that is not a count of bytes: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=dflash DRAFT="$T/w4" --
+has "MODE=dflash: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+run MODE=dflash DRAFT="$T/w4" MML=32768 KVM=1500000000 --
+has "  a larger KV cache: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=conc KVM=1000000000 --
+has "conc with a smaller KV cache: still 1024" "$OUT" "--max-num-batched-tokens 1024 "
+
+# The launcher leaves PyTorch's allocator alone (on the 3090 expandable segments brought 0.04 GB at the defaults,
+# cost 0.08 GB with the settings for long prompts and stopped the 163,840-token server at its first request); a
+# value of the environment reaches the server
+has "conc: no allocator setting" "$PLAIN" "alloc=unset"
+run MODE=mtp --
+has "MODE=mtp: no allocator setting" "$OUT" "alloc=unset"
+run MODE=mtp PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True --
+has "  one from the environment is kept" "$OUT" "alloc=expandable_segments:True"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]

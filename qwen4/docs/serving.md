@@ -56,15 +56,21 @@ What the recipe sets, and why:
   same to the last bit with either block size (`repeat_check.py` with `COMPARE=`). The ring has a record for
   every draft row a step can have, so with the 63 rows of a step that copies (`KCOPY`, below) the block is 784
   tokens in `MODE=mtp` and 864 in `MODE=dflash`.
-- `--max-num-batched-tokens`: prompts are read in chunks of 2048 tokens in `MODE=mtp` and `MODE=dflash`, 1024 in
-  `MODE=conc` (its KV cache takes what the card has) and 4096 with `HOST_KV`. On the 3090 Ti in `MODE=mtp`, 2048
-  against 1024: an 8k-token prompt starts to answer after 1.06 s instead of 1.15, a 26k one after 3.53 s instead of
-  3.76, for 0.17 GB more of the card in use.
-- `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `MODE=mtp`. The GDN prefill's transient workspaces
-  fragment PyTorch's default allocator: 0.27 GB of the card, at the same speed. Not in `MODE=conc`, whose KV cache
-  fills the card (the boot ran out of memory mapping segments), nor with a KV connector (`HOST_KV`,
-  `--kv-offloading-size`, `--kv-transfer-config`), tensor parallelism, WSL2 or `HQ_MOE_MANAGED=1`; a value in the
-  environment (compose passes it on) is used as it is.
+- `--max-num-batched-tokens`: a prompt is read in chunks of 2048 tokens in `MODE=mtp` and `MODE=dflash` at the
+  mode's own KV cache size, of 1024 in `MODE=conc` (its KV cache takes what the card has) and with a larger `KVM`,
+  and of 4096 with `HOST_KV`. On the 3090 with the defaults, 2048 against 1024: a prompt of 1,500 / 2,500 / 3,500
+  tokens starts to answer after 0.27 / 0.45 / 0.62 s instead of 0.39 / 0.56 / 0.73 in `MODE=mtp`, and after 0.27 /
+  0.44 / 0.61 s instead of 0.38 / 0.56 / 0.72 in `MODE=dflash`, with 0.3 GB more of the card in use at the peak
+  (23,158 MiB against 22,864, and 23,264 against 23,000). The settings for long prompts leave less room. With
+  `MML=32768 SEQS=4 KVM=1600000000` the card is at 23,926 MiB and 2048 still fits (`--max-num-batched-tokens 2048`
+  at the end of the line: an 8k-token prompt starts after 1.40 s instead of 1.50 and a 26k one after 4.60 s
+  instead of 4.95, at 24,116 MiB). With `MML=163840 SEQS=1 KVM=2200000000` it is at 24,150 MiB and the first
+  request with 2048 runs out of memory. So the launcher keeps 1024 once `KVM` is above the mode's own.
+- PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
+  passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
+  defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
+  memory while decoding, and with `MML=163840 SEQS=1 KVM=2200000000` the server's first request failed for lack
+  of memory. vLLM refuses it next to a KV connector (`HOST_KV`).
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.

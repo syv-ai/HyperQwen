@@ -39,28 +39,6 @@ case "$HOST_KV" in
 esac
 HOST_KV=$((10#$HOST_KV))
 
-# MODE=mtp: the PyTorch allocator in expandable segments. The GDN prefill's transient workspaces fragment the
-# default one, which held 0.27 GB more of the card at the same speed (qwen3.8's launchers set it too). Not in conc,
-# whose KV cache fills the card: its boot ran out of memory mapping 20 MB segments; dflash is not measured. Not with a KV connector
-# (HOST_KV, --kv-offloading-size, --kv-transfer-config: vLLM refuses one under it), with tensor parallelism above 1
-# (the custom all-reduce exports its graph buffers over CUDA IPC), under WSL2 (VMM breaks Marlin's repack) or with
-# HQ_MOE_MANAGED=1 (untested). A PYTORCH_CUDA_ALLOC_CONF or PYTORCH_ALLOC_CONF of the environment is used as it is.
-if [ "$MODE" = mtp ] && [ -z "${PYTORCH_CUDA_ALLOC_CONF+x}${PYTORCH_ALLOC_CONF+x}" ]; then
-  alloc=expandable_segments:True prev=
-  for a in "$@"; do
-    a=${a//_/-}   # vLLM takes --kv_offloading_size as --kv-offloading-size
-    case "$a" in
-      --kv-offloading-size*|--kv-transfer-config*) alloc= ;;
-      --tensor-parallel-size=*|-tp=*) [ "${a#*=}" = 1 ] || alloc= ;;
-    esac
-    case "$prev" in --tensor-parallel-size|-tp) [ "$a" = 1 ] || alloc= ;; esac
-    prev=$a
-  done
-  if [ "$HOST_KV" -gt 0 ] || [ "${HQ_MOE_MANAGED:-0}" = 1 ] || [ -n "${WSL_DISTRO_NAME:-}" ] ||
-     grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then alloc=; fi
-  [ -z "$alloc" ] || export PYTORCH_CUDA_ALLOC_CONF=$alloc
-fi
-
 # FlashInfer compiles its sampling module on the first boot with the nvcc of CUDA_HOME or CUDA_PATH, else the first
 # one on PATH, and passes --compress-mode=size. An nvcc that predates the option stops the boot with "nvcc fatal :
 # Unknown option" (Ubuntu's nvidia-cuda-toolkit 12.4, PR #499 WSL2 report). Then compile with the nvcc the torch
@@ -109,14 +87,11 @@ if [ -z "${HQ_W4+set}" ] && [ -f "$W4_SIDECAR" ]; then
 fi
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
-# Prefill chunk: 2048 tokens with a drafter (a 26k-token prompt read 6% faster than in 1024-token chunks, for
-# 0.17 GB), 1024 in conc (whose KV cache takes the card), 4096 with HOST_KV (docs/long-contexts.md)
-nbt=1024; [ "$MODE" = conc ] || nbt=2048; [ "$HOST_KV" -gt 0 ] && nbt=4096
 # --moe-backend marlin: what "auto" resolves to on SM86/SM89 and what the recipe was measured on. On SM120 "auto"
 # picks FlashInfer's CUTLASS MoE and starts a long first-boot JIT build.
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
-        --max-num-batched-tokens "$nbt" --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
+        --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
 # tool calling: the parser has to match the call format of the checkpoint's chat template
 [ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
@@ -236,7 +211,18 @@ if [ "$HOST_KV" -gt 0 ]; then
   mml=$(( HOST_KV * per )); [ "$mml" -le "$top" ] || mml=$top
   seqs=1
 fi
-args=(--max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}" --kv-cache-memory "${KVM:-$kvm}")
+# Prefill chunk: 1024 tokens; 2048 with a drafter at the mode's own KV cache size, where a prompt of 1,500 to
+# 3,500 tokens starts to answer 15 to 30% sooner for 0.3 GB of the card (docs/serving.md). With a larger KV cache
+# (KVM, as the settings for long prompts give) the card is nearly full: at 163,840 tokens the first request with
+# 2048 runs out of memory. conc's KV cache takes the card too. 4096 with HOST_KV (docs/long-contexts.md).
+nbt=1024
+case "${KVM:-$kvm}" in
+  *[!0-9]*) ;;
+  *) [ "$MODE" = conc ] || [ "${KVM:-$kvm}" -gt "$kvm" ] || nbt=2048 ;;
+esac
+[ "$HOST_KV" -gt 0 ] && nbt=4096
+args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}"
+      --kv-cache-memory "${KVM:-$kvm}")
 [ "$HOST_KV" -gt 0 ] && args+=(--kv-transfer-config
   "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}")
 # With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
