@@ -5,8 +5,9 @@ Needs the installed Qwen4 track, no GPU. PerGroupCPUOffloadingSpec (PR #520) giv
 host pool of its own, so that a long chat's index and its GDN checkpoints can leave the card and come back. Checked
 here: each pool numbers its own chunks and an offer keeps its order; an offer of chunks that are already stored is
 answered with an empty output, not with the None that means "the store failed"; a pool that cannot store has its
-keys retried and the other pools' are stored; a failed transfer frees its chunks; the budget share is checked; and
-under HiSparse a GDN layer's block is found a pool block further on, not a page further on.
+keys retried and the other pools' are stored; a failed transfer frees its chunks; the budget share is checked; the
+pools can be sized by the tokens and the states they hold; and under HiSparse a GDN layer's block is found a pool
+block further on, not a page further on.
 """
 import dataclasses
 import unittest
@@ -122,8 +123,10 @@ class Pools(unittest.TestCase):
         self.assertEqual(out.keys_to_store, offer)
 
 
-def offloading_config(cpu_bytes, share=None, pages=((16, None, 1024), (16, 1, 65536), (16, 1, 65536))):
-    extra = {"spec_name": "PerGroupCPUOffloadingSpec", "cpu_bytes_to_use": cpu_bytes}
+def offloading_config(cpu_bytes, share=None, pages=((16, None, 1024), (16, 1, 65536), (16, 1, 65536)), **more):
+    extra = {"spec_name": "PerGroupCPUOffloadingSpec", **more}
+    if cpu_bytes is not None:
+        extra["cpu_bytes_to_use"] = cpu_bytes
     if share is not None:
         extra["mamba_budget_share"] = share
     return OffloadingConfig(
@@ -158,6 +161,23 @@ class Budget(unittest.TestCase):
             spec = pgs.PerGroupCPUOffloadingSpec(offloading_config(1 << 17))   # 32 KiB for each 64 KiB checkpoint
             self.assertEqual(spec.group_num_chunks, [64, 1, 1])
             self.assertEqual(warn.call_count, 2)
+
+    def test_the_pools_by_tokens_and_states(self):
+        with patch.object(pgs.logger, "warning") as warn:
+            spec = pgs.PerGroupCPUOffloadingSpec(offloading_config(None, index_tokens=1000, window_states=6))
+            self.assertEqual(spec.group_num_chunks, [63, 6, 6])        # 1000 tokens in chunks of 16, six states a group
+            self.assertEqual(warn.call_count, 0)
+
+    def test_tokens_and_states_come_together_and_without_the_bytes(self):
+        for more in ({"index_tokens": 1000}, {"window_states": 6}, {"index_tokens": -1, "window_states": 6}):
+            with self.assertRaises(ValueError, msg=more):
+                pgs.PerGroupCPUOffloadingSpec(offloading_config(None, **more))
+        with self.assertRaises(ValueError):
+            pgs.PerGroupCPUOffloadingSpec(offloading_config(1 << 20, index_tokens=1000, window_states=6))
+        with self.assertRaises(ValueError):
+            pgs.PerGroupCPUOffloadingSpec(offloading_config(None, share=0.5, index_tokens=1000, window_states=6))
+        with self.assertRaises(ValueError):
+            pgs.PerGroupCPUOffloadingSpec(offloading_config(None))
 
 
 BLOCKS, TOKENS = 6, 16

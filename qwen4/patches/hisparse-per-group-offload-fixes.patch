@@ -32,7 +32,7 @@ Upstream: no (the patch it fixes is not upstream)
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: with hisparse-per-group-offload
 
---- exported from d48b50a09 (hisparse-per-group-offload-fixes); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from bcc129178 (hisparse-per-group-offload-fixes); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 index 5014663dc..3a090c464 100644
@@ -56,7 +56,7 @@ index 5014663dc..3a090c464 100644
                  )
                  # LHBNC keeps the head dim outside the block dim, so a block is
 diff --git a/v1/kv_offload/cpu/per_group_spec.py b/v1/kv_offload/cpu/per_group_spec.py
-index fcda80a30..c6e9b5fe2 100644
+index fcda80a30..32697ae4a 100644
 --- a/v1/kv_offload/cpu/per_group_spec.py
 +++ b/v1/kv_offload/cpu/per_group_spec.py
 @@ -153,12 +153,18 @@
@@ -97,7 +97,34 @@ index fcda80a30..c6e9b5fe2 100644
          ordered_keys = [k for k in keys_list if k in stored_by_key]
          ordered_ids = [stored_by_key[k] for k in ordered_keys]
          return PrepareStoreOutput(
-@@ -333,6 +348,13 @@
+@@ -325,7 +340,25 @@
+     def __init__(self, config: OffloadingConfig):
+         super().__init__(config)
+         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use", 0))
+-        if cpu_bytes_to_use <= 0:
++        # HyperQwen (hisparse-per-group-offload-fixes): the pools by what they hold,
++        # for a caller that knows tokens and chats and not the groups' page sizes.
++        # index_tokens: the tokens whose chunks every group without a sliding window
++        # keeps. window_states: the states every sliding-window group keeps (a
++        # chat's GDN checkpoint is one). Given together, in place of the bytes.
++        index_tokens = int(self.extra_config.get("index_tokens", 0))
++        window_states = int(self.extra_config.get("window_states", 0))
++        by_count = index_tokens != 0 or window_states != 0
++        if by_count:
++            if index_tokens <= 0 or window_states <= 0:
++                raise ValueError(
++                    "index_tokens and window_states are given together, both > 0"
++                )
++            if cpu_bytes_to_use > 0 or "mamba_budget_share" in self.extra_config:
++                raise ValueError(
++                    "give index_tokens and window_states, or cpu_bytes_to_use "
++                    "and mamba_budget_share, not both"
++                )
++        elif cpu_bytes_to_use <= 0:
+             raise ValueError("cpu_bytes_to_use must be > 0")
+ 
+         self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
+@@ -333,6 +366,13 @@
              "cache_policy_module_path"
          )
          mamba_share = float(self.extra_config.get("mamba_budget_share", 0.5))
@@ -111,9 +138,21 @@ index fcda80a30..c6e9b5fe2 100644
  
          groups = config.groups
          sw_indices = [
-@@ -359,6 +381,16 @@
+@@ -357,8 +397,27 @@
+         self.group_num_chunks: list[int] = []
+         for i, g in enumerate(groups):
              bpb = g.page_size_bytes * self.blocks_per_chunk
-             n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
+-            n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
++            if by_count:
++                window = g.sliding_window_size_in_chunks
++                if window is None:
++                    tokens_per_chunk = g.tokens_per_block * self.blocks_per_chunk
++                    n_chunks = max(1, -(-index_tokens // tokens_per_chunk))
++                else:
++                    n_chunks = window_states * max(1, window)
++                group_budgets[i] = n_chunks * bpb
++            else:
++                n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
              self.group_num_chunks.append(n_chunks)
 +            if bpb > group_budgets[i]:
 +                # HyperQwen (hisparse-per-group-offload-fixes)

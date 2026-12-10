@@ -99,6 +99,40 @@ was read once (127 s) answers the next question about it after 0.8 s (a 300k-tok
 0.5 s); as without the tier, the answers of a boot with the flag differ in the last bits from those of a boot
 without it. `MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
 
+**Several chats on one tier server: `HOST_CHATS`.** With prefix caching alone a chat's state stays on the card
+only until the next long prompt is read: every 1,472-token block of a prompt takes fresh pages for the GDN
+states, so one long read goes through the card's whole cache, and a chat that comes back behind another one is
+read again from its first token. `HOST_CHATS=<n>` in front of the `MODE=mtp` line keeps what the card loses in
+host memory, next to the K/V that `HOST_KV` holds there anyway: the sparse attention's index of every token in
+the pool and the GDN states of n chats (two a chat, so that a chat's new state does not push out another chat's
+only one). It turns prefix caching on, and `HOST_KV` is then the pool of all the chats together.
+
+    HOST_KV=6 HOST_CHATS=12 MODE=mtp MODEL=<checkpoint> bash qwen4/serve.sh
+
+Twelve chats of 40k tokens each that take turns, on the 3090 (2026-12-10):
+
+| | a chat's first turn | its next turn, behind the eleven others | twelve such turns |
+|---|---|---|---|
+| `HOST_KV=6` and `--enable-prefix-caching` | first token after 7.0 s | 7.1 s, read again | 89 s |
+| `HOST_KV=6 HOST_CHATS=12` | 7.0 s | 0.34 s (0.30 to 0.38) | 5 s |
+
+The first turns give the same answer with and without it, to the last digit of every log-probability, and a chat
+that came back gives the same tokens as one that was read again (twelve of twelve; the log-probabilities differ
+by 0.002 in the mean, as they do between any two ways of grouping a prompt into steps). Answers of 1,600 tokens
+behind a chat that came back decode at 232 to 325 tok/s. As on the card, the cache holds prompts, not answers:
+the turn behind such an answer reads the answer too (2,100 tokens, first token after 0.6 s). It takes none of
+the card and 2.6 GiB of host memory at these sizes: a GDN state is 47 MB, the index 0.7 MB per 1,000 tokens, and
+PyTorch rounds every pinned pool up to a power of two (the launcher's low-memory check counts 4 GiB here). A chat
+beyond the n kept ones, or beyond the tokens the pool holds, is read again when it comes back. `MODE=conc` keeps
+its GDN state as int8, in a form prefix caching does not carry, so the launcher refuses `HOST_CHATS` there.
+
+This is vLLM's `OffloadingConnector` next to the tier in a `MultiConnector`, with a host pool for each KV cache
+group instead of one pool of equal blocks (`PerGroupCPUOffloadingSpec`, PR #520, which measured an evicted
+360k-token chat back in 1.2 s instead of 90). `hisparse-per-group-offload-fixes` addresses the GDN blocks by
+the tier's pool block (as submitted, a state was read and written inside another block's bytes) and sizes the
+pools by what they hold (`index_tokens`, `window_states`). On our card a 150k-token chat that had left the card
+came back in 0.3 s instead of 31 s.
+
 A step drafts up to 6 tokens with the tier, not 8 (`K=8` in front allows 8), and keeps their GDN updates in the
 replay ring as without it (PR #517). On SM86 the kernel that resolves which of a step's rows are on the card has
 shared memory for the rows of 4 tokens, of 3 once a step can hold 8 or 9, so a longer step takes one launch of

@@ -21,7 +21,7 @@ run() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
-        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP \
+        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HOST_CHATS \
         -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 MODEL="$T/w4" \
         ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
 }
@@ -138,6 +138,52 @@ run MODE=dflash DRAFT="$T/w4" MML=32768 KVM=1500000000 --
 has "  a larger KV cache: 1024" "$OUT" "--max-num-batched-tokens 1024 "
 run MODE=conc KVM=1000000000 --
 has "conc with a smaller KV cache: still 1024" "$OUT" "--max-num-batched-tokens 1024 "
+
+# HOST_CHATS: the chats of a HOST_KV pool that left the card stay ready in host memory. The tier's connector and
+# the CPU offloading connector with a pool per KV cache group go into one MultiConnector, sized by the tokens a
+# GiB of the pool holds at most and two GDN states a chat, and prefix caching is on
+chats() {  # the argument serve.sh adds for a pool of $1 GiB and $2 chats
+  printf '%s' "--kv-transfer-config {\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$1}},{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"PerGroupCPUOffloadingSpec\",\"index_tokens\":$(( $1 * 104857 )),\"window_states\":$(( 2 * $2 ))}}]}}"
+}
+run MODE=mtp HOST_KV=6 HOST_CHATS=4 --
+check "MODE=mtp HOST_KV=6 HOST_CHATS=4: exit 0" 0 $RC
+has "  both connectors in one, the index of 629,142 tokens and 8 GDN states" "$OUT" "$(chats 6 4) "
+has "  prefix caching on, behind the common line's off" "$OUT" "--no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling"
+has "  prefix caching on" "$OUT" " --enable-prefix-caching --kv-transfer-config"
+hasnot "  the tier's connector is not given a second time" "$OUT" "$(connector 6)"
+WITH=$OUT
+run MODE=mtp HOST_KV=6 --
+has "  without it: the tier's connector alone" "$OUT" "$(connector 6) "
+hasnot "  and no prefix caching" "$OUT" " --enable-prefix-caching"
+check "  nothing else on the line differs" "$OUT" "$(printf '%s' "$WITH" | sed -e "s|--enable-prefix-caching ||" -e "s|$(chats 6 4 | sed 's/[][\\.*^$|]/\\&/g')|$(connector 6 | sed 's/[&|\\]/\\&/g')|")"
+run MODE=mtp HOST_KV=6 HOST_CHATS=0 --
+check "  HOST_CHATS=0 is the line without it" "$OUT" "$(run MODE=mtp HOST_KV=6 --; printf '%s' "$OUT")"
+run HOST_KV=11 HOST_CHATS=2 --
+check "MODE=conc HOST_KV=11 HOST_CHATS=2: exit 2 (its int8 GDN state has no prefix caching)" 2 $RC
+has "  with a message that names the mode that takes it" "$OUT" "HOST_CHATS needs prefix caching, which MODE=conc does not have: MODE=mtp takes it"
+hasnot "  and no server" "$OUT" "argv:"
+run MODE=conc HOST_KV=11 HOST_CHATS=0 --
+check "  MODE=conc with HOST_CHATS=0: exit 0" 0 $RC
+run MODE=mtp HOST_CHATS=4 --
+check "HOST_CHATS without HOST_KV: exit 2" 2 $RC
+has "  and says what it needs" "$OUT" "set HOST_KV too"
+for bad in x 1.5 -1; do
+  run MODE=mtp HOST_KV=6 HOST_CHATS="$bad" --
+  check "HOST_CHATS=$bad: exit 2" 2 $RC
+done
+run MODE=mtp HOST_KV=6 HOST_CHATS= --
+hasnot "an empty HOST_CHATS is off" "$OUT" "MultiConnector"
+run MODE=mtp HOST_KV=6 HOST_CHATS=08 --
+has "HOST_CHATS=08 is 8 chats" "$OUT" "\"window_states\":16}"
+# the low-memory check counts what the chats' pools pin: 42 GiB, the pool, and here 2 more
+printf 'MemAvailable: %d kB\n' $(( 49 * 1048576 )) > "$T/meminfo49"
+printf 'MemAvailable: %d kB\n' $(( 50 * 1048576 )) > "$T/meminfo50"
+run MODE=mtp HOST_KV=6 HOST_CHATS=4 LOW_RAM= HQ_MEMINFO="$T/meminfo49" HQ_CGROUP="$T/nocgroup" --
+has "49 GiB free with HOST_KV=6 HOST_CHATS=4 (50 needed): the n-gram table from the disk" "$OUT" "needs 50"
+run MODE=mtp HOST_KV=6 HOST_CHATS=4 LOW_RAM= HQ_MEMINFO="$T/meminfo50" HQ_CGROUP="$T/nocgroup" --
+hasnot "  50 GiB free: in memory" "$OUT" "read from the"
+run MODE=mtp HOST_KV=6 LOW_RAM= HQ_MEMINFO="$T/meminfo49" HQ_CGROUP="$T/nocgroup" --
+hasnot "  49 GiB free without the chats (48 needed): in memory" "$OUT" "read from the"
 
 # The launcher leaves PyTorch's allocator alone (on the 3090 expandable segments brought 0.04 GB at the defaults,
 # cost 0.08 GB with the settings for long prompts and stopped the 163,840-token server at its first request); a
