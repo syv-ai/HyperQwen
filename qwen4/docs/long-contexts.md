@@ -48,7 +48,7 @@ request at a time, greedy summaries of 600 tokens:
 | in front of the serve line | prompt tokens | first token after | decode | most of the card's 24,576 MiB in use |
 |---|---|---|---|---|
 | `HOST_KV=11`, `MODE=conc` | 300k / 500k / 1,000k | 58 / 113 / 295 s | 154 / 148 / 129 tok/s | 23,552 MiB |
-| `HOST_KV=6`, `MODE=mtp` (up to 524,288 tokens) | 300k / 500k | 63 / 124 s | 215 / 211 tok/s | 23,574 MiB |
+| `HOST_KV=6`, `MODE=mtp` (up to 524,288 tokens) | 300k / 500k | 63 / 124 s | 234 / 216 tok/s | 23,584 MiB |
 
 A 1M-token prompt starts to answer after 295 s where `HQ_MOE_MANAGED=1` (below) takes 825, and is then decoded at
 129 tok/s instead of 27-35.
@@ -57,8 +57,10 @@ Twelve codes planted at even distances in the prompt, with the question for all 
 under their archives' names at 300k, 400k and 1M tokens in `MODE=conc` and at 300k and 400k in `MODE=mtp`.
 At 500k tokens ten of the twelve come back, and the two that are missing are the same with the tier in
 `MODE=conc` and with all of the K/V on the card (`HQ_MOE_MANAGED=1 MML=524288`: the same answer and the same
-log-probabilities, to the last bit). `MODE=mtp` returns eleven there, and ten with prefix caching. That miss is
-the model's on that text, not the tier's. The arithmetic QA is 65/65 in both modes with the tier.
+log-probabilities, to the last bit). `MODE=mtp` returned eleven there with up to 3 drafts a step (ten with
+prefix caching) and returns all twelve with the 6 it drafts now: a greedy answer changes with the draft limit
+where the model is undecided. Those misses are the model's on that text, not the tier's. The arithmetic QA is
+65/65 in both modes with the tier.
 
 The answers are the card's own. With the same chunk size, the log-probabilities of every token of an answer and
 of the five likeliest alternatives of each are the same to the last bit with the K/V on the card and with most
