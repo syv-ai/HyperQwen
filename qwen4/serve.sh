@@ -18,6 +18,7 @@
 # (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
+# HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
 # table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free);
 # extra arguments go to `vllm serve`.
@@ -40,6 +41,25 @@ case "$HOST_KV" in
   ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
 esac
 HOST_KV=$((10#$HOST_KV))
+# host-chats: with prefix caching alone a chat's state stays on the card until the next long prompt is read, and
+# a chat that comes back behind another one is read again (7 s for 40,000 tokens, 31 s for 150,000). With
+# HOST_CHATS=<n> next to HOST_KV, the selection index of every token in the pool and two GDN states a chat stay
+# in host memory too (vLLM's CPU offloading connector beside the tier, with a pool for each KV cache group), and
+# a chat that comes back goes on after 0.3 s. It turns prefix caching on; HOST_KV is then the pool of all the
+# chats together. In MODE=mtp.
+HOST_CHATS=${HOST_CHATS:-0}
+case "$HOST_CHATS" in
+  ''|*[!0-9]*) echo "HOST_CHATS=$HOST_CHATS: how many chats stay ready in host memory (0: off)" >&2; exit 2 ;;
+esac
+HOST_CHATS=$((10#$HOST_CHATS))
+[ "$HOST_CHATS" -eq 0 ] || [ "$HOST_KV" -gt 0 ] || {
+  echo "HOST_CHATS keeps the chats of a HOST_KV pool ready: set HOST_KV too (qwen4/docs/long-contexts.md)" >&2; exit 2; }
+# MODE=conc keeps the GDN state as int8, in a form prefix caching does not carry: vLLM would refuse the start
+[ "$HOST_CHATS" -eq 0 ] || [ "$MODE" != conc ] || {
+  echo "HOST_CHATS needs prefix caching, which MODE=conc does not have: MODE=mtp takes it, up to 524,288 tokens a chat (qwen4/docs/long-contexts.md)" >&2; exit 2; }
+# what the chats' pools pin at most, in whole GiB (PyTorch rounds each pinned tensor up to a power of two)
+chats_gib=0
+[ "$HOST_CHATS" -eq 0 ] || chats_gib=$(( (HOST_KV * 15 + HOST_CHATS * 19 + 99) / 100 ))
 # KV: the QSA layers' K/V cache. fp8: 1,088 bytes a token and layer with the indexer's keys; nvfp4, the format the
 # model is trained for: 640 (qsa-nvfp4-sm86; docs/serving.md has what it costs). The host tier (HOST_KV) keeps fp8.
 KV=${KV:-fp8}
@@ -55,7 +75,7 @@ esac
 # host (6 in a first start, 16 with HOST_KV=11) and the same answers, about 10% slower with one stream and 15-20%
 # with 96, and a long prompt is read a quarter to a third slower (docs/serving.md). LOW_RAM=0 keeps the table in
 # memory. Unset, the disk is taken when the host has less memory free than the table in memory needs with the
-# first start's compile: 42 GiB and HOST_KV.
+# first start's compile: 42 GiB, HOST_KV and what HOST_CHATS pins.
 free_gib() {  # the host memory a server can have, in whole GiB; nothing where it cannot be read
   local a lim cur stat cache c=${HQ_CGROUP:-/sys/fs/cgroup}
   a=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' "${HQ_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
@@ -83,7 +103,7 @@ free_gib() {  # the host memory a server can have, in whole GiB; nothing where i
 case "${LOW_RAM:-auto}" in
   0|1) ;;
   auto)
-    LOW_RAM=0; have=$(free_gib); need=$(( 42 + HOST_KV ))
+    LOW_RAM=0; have=$(free_gib); need=$(( 42 + HOST_KV + chats_gib ))
     if [ -n "$have" ] && [ "$have" -lt "$need" ]; then
       LOW_RAM=1
       echo "[qwen4] $have GiB of host memory free, and the n-gram table in memory needs $need: it is read from the" \
@@ -280,8 +300,18 @@ esac
 [ "$HOST_KV" -gt 0 ] && nbt=4096
 args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}"
       --kv-cache-memory "${KVM:-$kvm}")
-[ "$HOST_KV" -gt 0 ] && args+=(--kv-transfer-config
-  "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}")
+if [ "$HOST_KV" -gt 0 ]; then
+  tier="{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}"
+  if [ "$HOST_CHATS" -gt 0 ]; then
+    # The index of as many tokens as a GiB of the pool holds at most (104,857 in conc), and two GDN states a
+    # chat: the one it woke from and the one it leaves. A pool evicts by age: with one state a chat, the state
+    # a chat has just written would push out the only state of the chat that has slept longest.
+    chats="{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"PerGroupCPUOffloadingSpec\",\"index_tokens\":$(( HOST_KV * 104857 )),\"window_states\":$(( 2 * HOST_CHATS ))}}"
+    tier="{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"connectors\":[$tier,$chats]}}"
+    args+=(--enable-prefix-caching)
+  fi
+  args+=(--kv-transfer-config "$tier")
+fi
 # With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
 # its own from --max-num-seqs, and for one request at a time that is graphs for 1 and 2 tokens, so a short prompt
 # would be read without one (its first token after 240 ms instead of 75).

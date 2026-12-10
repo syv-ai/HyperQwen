@@ -55,6 +55,7 @@ services:
       - HQ_MOE_SHARE
       - HQ_MOE_MANAGED
       - HOST_KV
+      - HOST_CHATS
       - LOW_RAM
       - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8

@@ -20,7 +20,7 @@ DR=$T/co/models/Qwen4-35B-A3B-Dflash2
 FAILS=0; N=0
 # run [VAR=value ...]: OUT is what the stub printed (or serve.sh's message), RC the exit code
 run() {
-  OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
+  OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
         bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)

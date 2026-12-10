@@ -1,0 +1,169 @@
+What a review and a CPU test found in hisparse-per-group-offload (PR #520): in the patch's own file, and in the
+stock function its first hunk sends the GDN groups through.
+
+1. Block addresses. Under HiSparse every device layer is a view into one block-outermost pool, so a layer's
+   blocks are a pool block apart. OffloadingConnectorWorker.register_kv_caches took that stride from the tensor
+   for an attention layer and assumed the layer's own page for every other layer, which was true as long as no
+   Mamba group was offloaded under HiSparse. With the GDN groups offloaded, block b of a GDN layer was read and
+   written at b pages, inside another block wherever the pool block is larger than the layer's page (another
+   group has a larger page, a group has several layers, or the block is rounded up). A checkpoint stored like
+   that holds another block's bytes, and a wake writes it over whatever owns the wrong address, without an
+   error. Now the tensor's stride under HiSparse.
+2. prepare_store returned None when no pool had anything to store: the offered chunks are on the host already,
+   as in a follow-up turn of a chat that is still on the card. None means that the store failed: the on-compute
+   trigger logs "cannot store chunks", the scheduler counts an allocation failure, and the same keys are offered
+   again on every step. Now an empty output, which is what CPUOffloadingManager answers.
+3. A pool that answered None next to pools that stored was dropped: its keys were not stored, not retried and
+   not counted. They are now in keys_to_retry (a hand-off counts the failure, an on-compute store is offered
+   again), and None is the answer only when every pool that was asked failed.
+4. mamba_budget_share outside 0 to 1 is refused: above 1 the two sides pin more than cpu_bytes_to_use, and at 0
+   or 1 one side is left with the one chunk a pool has at least. A pool whose share is below one chunk says so
+   in the log.
+
+Left as they are: the metrics are the index pool's only, and a pool evicts by LRU, which takes a sleeping chat's
+deepest checkpoint first.
+
+qwen4/bench/test_per_group_offload.py in the HyperQwen repository (CPU): 10 tests; against the patch as submitted 5
+of them fail.
+
+Kind: fix
+What: per-group host offload (PR #520): GDN blocks addressed by the pool block under HiSparse, an empty answer when nothing needs storing, a failed pool's keys retried, the budget share checked
+Upstream: no (the patch it fixes is not upstream)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: with hisparse-per-group-offload
+
+--- exported from bcc129178 (hisparse-per-group-offload-fixes); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+index 5014663dc..3a090c464 100644
+--- a/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
++++ b/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+@@ -116,9 +116,16 @@
+                 # Packed layouts (e.g. DSv4) interleave layers per block, so the
+                 # attention tensor's stride(0) (the manager-block stride) exceeds
+                 # page_size_bytes; other layouts have stride(0) == page_size_bytes.
++                # HyperQwen (hisparse-per-group-offload-fixes): under HiSparse every
++                # device layer is a view into one block-outermost pool, so a Mamba
++                # layer's blocks are a pool block apart as well. That is its page
++                # only while no other group's page is larger: with its page as the
++                # stride, block b would be read and written at b pages, inside
++                # another block.
+                 block_stride_bytes = (
+                     ref.stride(0) * elem_size
+                     if isinstance(layer_kv_cache_spec, AttentionSpec)
++                    or kv_cache_config.hisparse_host_num_blocks is not None
+                     else page
+                 )
+                 # LHBNC keeps the head dim outside the block dim, so a block is
+diff --git a/v1/kv_offload/cpu/per_group_spec.py b/v1/kv_offload/cpu/per_group_spec.py
+index fcda80a30..32697ae4a 100644
+--- a/v1/kv_offload/cpu/per_group_spec.py
++++ b/v1/kv_offload/cpu/per_group_spec.py
+@@ -153,12 +153,18 @@
+         stored_by_key: dict[OffloadKey, int] = {}
+         evicted_keys: list[OffloadKey] = []
+         keys_to_retry: list[OffloadKey] = []
++        failed_keys: list[OffloadKey] = []
++        answered = False
+         for g, gkeys in by_g.items():
+             out = self._by_gid[g].prepare_store(
+                 gkeys, self._ctx(req_context, g), trigger=trigger
+             )
+             if out is None:
++                # HyperQwen (hisparse-per-group-offload-fixes): this pool cannot
++                # make room. Its keys are reported below, not dropped.
++                failed_keys.extend(gkeys)
+                 continue
++            answered = True
+             if out.evicted_keys:
+                 evicted_keys.extend(out.evicted_keys)
+             if out.keys_to_retry:
+@@ -169,8 +175,17 @@
+             for k, bid in zip(out.keys_to_store, out.store_spec.block_ids.tolist()):
+                 stored_by_key[k] = bid
+ 
+-        if not stored_by_key and not evicted_keys and not keys_to_retry:
++        # HyperQwen (hisparse-per-group-offload-fixes): None means that the store
++        # failed, as it does for one pool: the caller logs it, counts an allocation
++        # failure and offers the keys again. So it is the answer only when every
++        # pool that was asked failed. With nothing to store (the offered chunks
++        # are already there) the answer is an empty output, which lets the caller
++        # move on, and a pool that failed next to one that answered has its keys
++        # retried, as the part of an offer that does not fit is.
++        if failed_keys and not answered:
+             return None
++        retried = set(failed_keys).union(keys_to_retry)
++        keys_to_retry = [k for k in keys_list if k in retried]
+         ordered_keys = [k for k in keys_list if k in stored_by_key]
+         ordered_ids = [stored_by_key[k] for k in ordered_keys]
+         return PrepareStoreOutput(
+@@ -325,7 +340,25 @@
+     def __init__(self, config: OffloadingConfig):
+         super().__init__(config)
+         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use", 0))
+-        if cpu_bytes_to_use <= 0:
++        # HyperQwen (hisparse-per-group-offload-fixes): the pools by what they hold,
++        # for a caller that knows tokens and chats and not the groups' page sizes.
++        # index_tokens: the tokens whose chunks every group without a sliding window
++        # keeps. window_states: the states every sliding-window group keeps (a
++        # chat's GDN checkpoint is one). Given together, in place of the bytes.
++        index_tokens = int(self.extra_config.get("index_tokens", 0))
++        window_states = int(self.extra_config.get("window_states", 0))
++        by_count = index_tokens != 0 or window_states != 0
++        if by_count:
++            if index_tokens <= 0 or window_states <= 0:
++                raise ValueError(
++                    "index_tokens and window_states are given together, both > 0"
++                )
++            if cpu_bytes_to_use > 0 or "mamba_budget_share" in self.extra_config:
++                raise ValueError(
++                    "give index_tokens and window_states, or cpu_bytes_to_use "
++                    "and mamba_budget_share, not both"
++                )
++        elif cpu_bytes_to_use <= 0:
+             raise ValueError("cpu_bytes_to_use must be > 0")
+ 
+         self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
+@@ -333,6 +366,13 @@
+             "cache_policy_module_path"
+         )
+         mamba_share = float(self.extra_config.get("mamba_budget_share", 0.5))
++        # HyperQwen (hisparse-per-group-offload-fixes): above 1 the two sides
++        # together pin more than cpu_bytes_to_use, and at 0 or 1 one side is left
++        # with the one chunk a pool has at least.
++        if not 0.0 < mamba_share < 1.0:
++            raise ValueError(
++                f"mamba_budget_share must be between 0 and 1, not {mamba_share}"
++            )
+ 
+         groups = config.groups
+         sw_indices = [
+@@ -357,8 +397,27 @@
+         self.group_num_chunks: list[int] = []
+         for i, g in enumerate(groups):
+             bpb = g.page_size_bytes * self.blocks_per_chunk
+-            n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
++            if by_count:
++                window = g.sliding_window_size_in_chunks
++                if window is None:
++                    tokens_per_chunk = g.tokens_per_block * self.blocks_per_chunk
++                    n_chunks = max(1, -(-index_tokens // tokens_per_chunk))
++                else:
++                    n_chunks = window_states * max(1, window)
++                group_budgets[i] = n_chunks * bpb
++            else:
++                n_chunks = max(1, group_budgets[i] // bpb) if bpb > 0 else 1
+             self.group_num_chunks.append(n_chunks)
++            if bpb > group_budgets[i]:
++                # HyperQwen (hisparse-per-group-offload-fixes)
++                logger.warning(
++                    "PerGroupCPUOffloadingSpec group %d: one chunk is %d bytes and "
++                    "its share of cpu_bytes_to_use is %d: the pool holds one chunk "
++                    "and pins more than its share.",
++                    i,
++                    bpb,
++                    group_budgets[i],
++                )
+             logger.info(
+                 "PerGroupCPUOffloadingSpec group %d (%d layers, sw=%s): %d bytes/chunk, budget=%.2f MiB -> %d chunks (~%d tokens)",
+                 i,
