@@ -12,31 +12,36 @@ drafts it from there (`spec-lookup`, on by default). One request at a time on th
 
 | the answer | `MODE=dflash` | with `LOOKUP=0` | `MODE=mtp` | with `LOOKUP=0` |
 |---|---|---|---|---|
-| 220 lines of Python, sent back as they are (2,256 tokens) | 2,125 | 398 | 1,974 | 639 |
-| the same with one comment line added | 2,048 | 391 | 1,925 | 645 |
-| the same with an identifier renamed, an edit every few lines | 1,526 | 398 | 1,643 | 635 |
-| 60 lines with that rename (662 tokens) | 1,547 | 667 | 1,569 | 660 |
-| 60 lines of a README, sent back as they are | 1,900 | 657 | 1,732 | 609 |
-| 166 lines with type hints added to every function | 1,258 | 685 | 1,170 | 655 |
-| 140 lines of prose with the spelling fixed, an edit of a token or two per line | 1,151 | 377 | 1,502 | 615 |
-| 40 JSON records with one field changed in some (2,839 tokens) | 1,275 | 687 | 1,150 | 642 |
-| a paragraph quoted from a 200-line text, then explained | 333 | 288 | 344 | 338 |
-| the board's rename in a 30-line file (212 tokens) | 946 | 734 | 754 | 624 |
-| the board's prose / code / JSON, nothing to copy | 263 / 449 / 450 | 263 / 450 / 450 | 286 / 421 / 462 | 286 / 422 / 462 |
+| 220 lines of Python, sent back as they are (2,256 tokens) | 2,125 | 398 | 2,024 | 639 |
+| the same with one comment line added | 2,037 | 391 | 1,973 | 645 |
+| the same with an identifier renamed, an edit every few lines | 1,651 | 398 | 1,681 | 635 |
+| 60 lines with that rename (662 tokens) | 1,539 | 667 | 1,572 | 660 |
+| 60 lines of a README, sent back as they are | 1,904 | 657 | 1,812 | 609 |
+| 166 lines with type hints added to every function | 1,289 | 685 | 1,180 | 655 |
+| 140 lines of prose with the spelling fixed, an edit of a token or two per line | 1,258 | 377 | 1,666 | 615 |
+| 40 JSON records with one field changed in some (2,839 tokens) | 1,629 | 687 | 1,487 | 642 |
+| the 220 lines with a third of them indented under a new `if` | 1,063 | 381 | 1,233 | 629 |
+| the 220 lines sent back four spaces deeper, an edit at every line's start | 412 | 397 | 616 | 633 |
+| a paragraph quoted from a 200-line text, then explained | 371 | 288 | 347 | 338 |
+| the board's rename in a 30-line file (212 tokens) | 947 | 734 | 773 | 624 |
+| the board's prose / code / JSON, nothing to copy | 262 / 448 / 447 | 263 / 450 / 450 | 286 / 421 / 460 | 286 / 422 / 462 |
 | HumanEval-164, mean of the problems' rates | 881 | 691 | 757 | 592 |
-| GSM8K-200 | 545 | 547 | 470 | 473 |
-| 200 prompts with nothing to copy (`bench/al3.py`) | 228 | 230 | 254 | 256 |
+| GSM8K-200 | 545 | 547 | 471 | 473 |
+| 200 prompts with nothing to copy (`bench/al3.py`) | 228 | 230 | 256 | 256 |
 
 A HumanEval answer repeats the signature and the docstring of its prompt, which is where its tokens per step go
 from 6.8 to 9.7 (`MODE=dflash`) and from 6.3 to 8.7 (`MODE=mtp`). An answer with nothing to copy pays for the
 two kernels and the scheduler's look at its text, 0.02 to 0.06 ms a step: the board's three, GSM8K and the 200
 prompts.
 
-A draft is kept only where it is the target's own token, so the lookup changes how fast an answer comes and
-not what the model writes: each of the copy tasks came back with the same lines in all four columns. As with
-any other number of drafts in a step, an answer can part from the `LOOKUP=0` run's at a token whose two best
-candidates are close, because a step with other rows rounds differently: 20 of the 164 HumanEval answers and 2
-of the 200 GSM8K answers did. The same problems get solved within one: 152 of 164 with it and 153 without in
+A draft is kept only where it is the target's own token, so the lookup changes how fast an answer comes and not
+what the model writes: each of the copy tasks came back with the same lines with it and without, except the one
+with the new `if` in `MODE=dflash`, where the model indents a different stretch. As with any other number of
+drafts in a step, an answer can part from the `LOOKUP=0` run's where the model is undecided between two tokens,
+because a row's logits move a little with how the tokens before it were grouped into steps: 21 of the 164
+HumanEval answers and 2 of the 200 GSM8K answers did in `MODE=dflash`, 20 and 2 in `MODE=mtp`. In the three
+that part where a step of one row has the two tokens furthest apart, every token of both runs was the best of
+the step that kept it. The same problems get solved within one: 152 of 164 with it and 153 without in
 `MODE=dflash`, 152 and 151 in `MODE=mtp`; 196 of 200 both ways in `MODE=dflash`, 194 in `MODE=mtp`.
 
 Two requests at a time that both copy the 220 lines get 1,244 and 1,367 tok/s in `MODE=dflash` (1,314 and 1,170
@@ -58,13 +63,22 @@ the request changes it there. A step's drafts are then the drafter's with the te
 the drafter's last tokens lead to (the drafter writes the edit and the copy goes on behind it), or the text's
 alone once the text was right where the two differed.
 
-How many rows a step gets is the scheduler's choice, per step, from each request's own text: 24 or 63 rows while
-the request is in a repeat that pays, the drafter's count otherwise. What pays follows from how long the
-request's repeats have been running between two edits: a step of R rows on a text that goes on with chance p per
-token keeps p + p² + … + p^R of them, and the count with the most tokens per unit of time is drafted. A request
-whose text only happens to repeat (a common phrase) has to stay on a source twice as long each time before its
-steps get more rows again. Requests that share a step share its count, so a step has the many rows only when
-every request in it is copying.
+Where more than one place fits, the request's own course decides. A place the copy has followed for 16 tokens
+is kept even when more tokens repeat somewhere else, and of two equal repeats the one that place goes on with
+is taken: records that begin alike, lines that recur. Right behind an edit the last tokens often stand in the
+record before as well; the text then goes on from the place the drafter's drafts line up with. And where the
+drafter writes the edit inside its own slots, the text takes over from the slot at which three of its drafts
+in a row are the text's again.
+
+How many rows a step gets is the scheduler's choice, per step, from each request's own text: 24 or 63 rows
+while the request is in a repeat that pays, the drafter's count otherwise. What pays follows from how long the
+request's repeats have been running between two edits: a step of R rows on a text that goes on with chance p
+per token keeps p + p² + … + p^R of them, and the count with the most tokens per unit of time is drafted. After
+a break the rows behind the drafter's own are weighted by how likely the drafter's drafts are to be kept that
+far, by the request's acceptance so far; where every line starts with an edit a step therefore keeps the
+drafter's count. A request whose text only happens to repeat (a common phrase) has to stay on a source twice as
+long each time before its steps get more rows again. Requests that share a step share its count, so a step has
+the many rows only when every request in it is copying.
 
 ## What it takes
 
@@ -106,22 +120,21 @@ rows of a step (`vllm/v1/core/sched/hq_spec_adapt.py`).
 
 - 63 draft rows a step: the sparse attention's index kernel takes 64 rows of one request on this card.
 - Sampled requests (a temperature above 0) take the text in `MODE=mtp`, where a draft is a proposal like any
-  other. In `MODE=dflash` the drafter hands the probabilities of its drafts to the rejection sampler, and a copied
-  token has none: there the text is drafted for greedy requests only.
+  other. In `MODE=dflash` the drafter hands the probabilities of its drafts to the rejection sampler, and a
+  copied token has none: there the text is drafted for greedy requests only.
 - Two requests at a time get the many rows while both are copying. A request that copies next to one that
   writes something new keeps the drafter's count (in `MODE=dflash` with its text in the drafter's seven slots).
-- An edit at the start of every line is slower with the lookup than without it, because a step gets its rows
-  for a repeat that breaks at the next line. The 220 lines sent back four spaces deeper run at 362 tok/s in
-  `MODE=dflash` and 549 in `MODE=mtp` (397 and 633 with `LOOKUP=0`), with `# ` in front of every line at 366 and
-  580 (408 and 641); 60 lines indented at 660 and 630 (667 and 664). Where only a block of the file is indented
-  the rest still copies: 1,154 and 1,232 tok/s (381 and 629).
+- An edit at the start of every line leaves little to copy in one piece, and such an answer comes about as
+  fast as without the lookup: the 220 lines four spaces deeper in the table, with `# ` in front of every line
+  422 tok/s in `MODE=dflash` and 643 in `MODE=mtp` (408 and 641 with `LOOKUP=0`), 60 lines indented 667 and 656
+  (667 and 664).
 - An answer that copies nothing but whose own lines resemble each other can get rows that keep little: one of
   the two code prompts of `bench/al_eval.py`, a class with methods that look alike, runs 6% slower in
-  `MODE=dflash` (the two together 415 to 417 tok/s against 426 to 431).
+  `MODE=dflash` (the two together 415 to 420 tok/s against 426 to 431).
 
 ## Checks
 
 `bench/test_spec_lookup.py` (on a GPU) compares the two kernels with a plain model of the rule over random
-histories and fifty-odd cases with a known answer; `bench/test_spec_adapt.py` (CPU) covers the scheduler's rule;
+histories and sixty-odd cases with a known answer; `bench/test_spec_adapt.py` (CPU) covers the scheduler's rule;
 `bench/test_serve_defaults.sh` the launcher's settings; `bench/copy_bench.py` measures the tasks of the table on
 a running server.

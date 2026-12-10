@@ -1,0 +1,399 @@
+The lookup stays with the place a request is copying from, and a step's rows after an edit follow how the
+request's own drafts fared. Same switch as spec-lookup (HQ_SPEC_LOOKUP), nothing new to set.
+
+spec-lookup takes the longest earlier occurrence of a request's last tokens, the latest among equals. In a text
+whose parts resemble each other that is often another place than the one being copied: the records of a JSON
+list begin alike, a line recurs, and right behind an edit the last tokens stand wherever the same edit was made
+before. Each such jump costs a step that keeps a token or two. The worker (hq_spec_lookup.py) now decides by the
+request's own course:
+
+- A place the copy has followed for `match` tokens is kept while those tokens repeat there, whatever repeats for
+  longer somewhere else; of two equal repeats the one nearest to where the place would go on is taken.
+- Right behind an edit (fewer than `match` tokens since the text left its place) a repeat far from that place is
+  one of two places. Where the drafter's drafts line up with the old place it goes on behind them, else the new
+  one is taken.
+- Where the drafter writes the edit inside its own slots and its last drafts lead nowhere, the text takes over
+  from the first slot at which the drafter's next three drafts are the text's tokens near the place (AGREE, at
+  most BACK before and AHEAD behind where a one-for-one edit would leave it, within the first SLOTS slots).
+- A step that finds the text behind the drafter's drafts notes that place like one the text's own tokens gave,
+  so a request that edits at every line start keeps it.
+
+The scheduler (hq_spec_adapt.py) follows the same text one or two steps behind. Right behind a break it takes
+another place than the one near the break only once `match` tokens were written since, like the worker. And
+once a request has had a break, the rows behind the drafter's own are weighted by the chance that a step keeps
+all of the drafter's drafts (the product of its q[j]), which is near one while it copies and small while it
+writes lines that only resemble each other or edits every line's start.
+
+RTX 3090 at 270 W, one request, greedy, MML=8192, decode tok/s, spec-lookup -> this (2026-12-10):
+
+  MODE=dflash  40 JSON records with a field changed  1,275 -> 1,629    rename in 220 lines   1,526 -> 1,651
+               140 lines of prose proofread          1,151 -> 1,258    quoted paragraph        333 ->   371
+               220 lines four spaces deeper            362 ->   412    `# ` before each line   366 ->   422
+  MODE=mtp     40 JSON records with a field changed  1,150 -> 1,487    rename in 220 lines   1,643 -> 1,681
+               140 lines of prose proofread          1,502 -> 1,666    60 lines of a README  1,732 -> 1,812
+               220 lines four spaces deeper            549 ->   616    `# ` before each line   580 ->   643
+
+The last two rows of each mode edit every line's start and ran 9 to 13% below LOOKUP=0 (397 and 408 in
+MODE=dflash, 633 and 641 in MODE=mtp); now they are 3 to 4% above it in MODE=dflash and within 3% of it in
+MODE=mtp. HumanEval-164 881 and 757 tok/s (152/164 both), GSM8K-200 545 and 471, 200 prompts with nothing to
+copy 228 and 256: as before. QA 65/65 and repeat_check PASS in the three modes, MODE=conc untouched (2,791 to
+2,832 tok/s over 96 streams).
+
+Tests: bench/test_spec_lookup.py (the kernels against a plain model of the rule, 70 checks on the GPU),
+bench/test_spec_adapt.py (17 tests, CPU).
+
+--- exported from b6ce663c3 (spec-lookup-places); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/core/sched/hq_spec_adapt.py b/v1/core/sched/hq_spec_adapt.py
+index 99586ec17..f67adca77 100644
+--- a/v1/core/sched/hq_spec_adapt.py
++++ b/v1/core/sched/hq_spec_adapt.py
+@@ -36,12 +36,16 @@
+ the ones behind that place. An edit breaks that. The copy usually goes on a few tokens later and a few tokens to
+ the left or right of where it was, and four tokens that repeat there put the request back on its source. (Four
+ tokens repeat near the place of any repeat, so that counts for a step's rows once the request has followed its
+-source for 16 tokens.) How long the runs between two breaks have been says how many rows pay: a step of R rows
+-on a text that goes on with chance p per token keeps p + p^2 + ... + p^R of them, and the count with the most
+-tokens per unit of time is drafted, the drafter's own when that is it. Right after a break the smallest of the
+-counts is drafted for a request that came back to its source before: the worker puts the drafter's drafts in
+-such a step and the text behind them. A source in the prompt ends where the prompt does, and the rows of a step
+-end there too.
++source for 16 tokens.) Right behind an edit the text also looks like every other place that had the same edit
++(the records of a list, each with one field changed), so another place than the one near the break counts once
++`match` tokens were written since the break. How long the runs between two breaks have been says how many rows
++pay: a step of R rows on a text that goes on with chance p per token keeps p + p^2 + ... + p^R of them, and the
++count with the most tokens per unit of time is drafted, the drafter's own when that is it. Once a request has
++had a break, the rows behind the drafter's own are weighted by the chance that a step keeps all of the drafter's
++drafts, the product of its q[j]: that is near one while the request copies and small while it writes lines that
++only resemble each other. Right after a break the smallest of the counts is drafted for a request that came back
++to its source before: the worker puts the drafter's drafts in such a step and the text behind them. A source in
++the prompt ends where the prompt does, and the rows of a step end there too.
+ 
+ A request whose text only happens to repeat (a common phrase, a signature) leaves its source for good before
+ the rows have paid for themselves; the tokens it then has to stay on a source before its steps get more rows
+@@ -309,6 +313,8 @@
+         pos = self._anywhere()
+         if pos >= 0:
+             if self.lost_at >= 0:  # within reach of the break: the same copy, from another place
++                if n - self.lost_at < self.match and abs(pos - (self.lost_src + n - self.lost_at)) > WINDOW:
++                    return  # too soon behind the break to be told from the place the text was following
+                 self.resyncs += 1
+             else:
+                 self.copied = 0
+@@ -413,7 +419,15 @@
+         run = t.gap or RUN_PRIOR
+         run = max(run, 0.5 * (run + t.run))  # the run under way counts once it is the longer one
+         p = 1.0 - 1.0 / max(run, 2.0)
+-        return p**self.kmax if t.src >= 0 else 1.0, p, most
++        if t.src >= 0 and not t.gap:
++            return p**self.kmax, p, most  # a first source: the run it is assumed to be in
++        # After a break the rows behind the drafter's count are reached when the step keeps all of that count,
++        # which is what the request's steps have been doing while it copies, and not while it writes lines that
++        # only resemble each other.
++        kept = 1.0
++        for q in s.q[1 : self.kmax + 1]:
++            kept *= q
++        return kept, p, most
+ 
+     def _rows(self, limit: int, request_ids, states: list[_Request], requests) -> int:
+         """The draft rows of a step whose requests repeat their text, or 0 for the drafter's count."""
+diff --git a/v1/worker/gpu/spec_decode/hq_spec_lookup.py b/v1/worker/gpu/spec_decode/hq_spec_lookup.py
+index 09c8ddfcd..75a52a503 100644
+--- a/v1/worker/gpu/spec_decode/hq_spec_lookup.py
++++ b/v1/worker/gpu/spec_decode/hq_spec_lookup.py
+@@ -6,22 +6,36 @@
+ better, and the DFlash2 drafter does not see them at all once they are further back than its window (a 220-line
+ file to rename an identifier in: 4.2 tokens per step against 7.6 on a 30-line one).
+ 
+-After a drafter has proposed, `Lookup.overlay` looks for where the request's text goes on: behind the longest
+-earlier occurrence of its last tokens (`match` of them at least, up to MAX_DEPTH, the latest one among equals).
+-An edit breaks such a repeat, and it takes `match` tokens until the text is found again that way. The copy goes
+-on sooner than that, a few tokens to the left or right of where it was: after a break, LOCAL tokens that repeat
+-within WINDOW tokens of the place the text had reached are enough (the nearest place among the longest repeats),
+-for the REACH tokens behind the last step that found the text.
++After a drafter has proposed, `Lookup.overlay` looks for where the request's text goes on: behind an earlier
++occurrence of its last tokens (`match` of them at least, up to MAX_DEPTH). A request that follows no place yet
++takes the longest such repeat, the latest one among equals. One that follows a place stays with it while its
++last `match` tokens repeat there, and else takes the longest repeat, among equals the one nearest to where its
++place would go on. An edit breaks a repeat, and it takes `match` tokens until the text is found again that way.
++The copy goes on sooner than that, a few tokens to the left or right of where it was: after a break, LOCAL
++tokens that repeat within WINDOW tokens of the place the text had reached are enough (the nearest place among
++the longest repeats), for the REACH tokens behind the last step that found the text.
++
++Right behind an edit the text's last tokens also stand wherever the same edit was made before (the records of a
++list, each with one field changed, some of them in the answer so far), and such a place goes on with another
++record. So a repeat far from the place the text was following, fewer than `match` tokens after the text left
++that place, is one of two places. Where the drafter's drafts line up with the old place (their last tokens
++repeat near it), the old place goes on behind them; else the new one is taken.
+ 
+ The text and the drafter mostly propose the same tokens for a passage that repeats. Where they differ, one of
+ them is wrong: the drafter (it copies less well than a copy does), or the text, because the request changes it
+ there (an edit, which a drafter that has read the instruction gets right). A step's drafts are one of two
+-chains. The text: its tokens in every slot. Or the drafter's drafts and the text behind them, from the place
++chains. The text: its tokens in every slot. Or the drafter's drafts and the text behind them: from the place
+ that the drafter's last tokens lead to (looked for like the place after a break: the drafter writes the edit,
+-and the text goes on behind it). Which of the two: the drafter's chain until the text was right where the two
+-differed, and from then on whichever of the two is ahead in such cases (LEAD_MOST of them at most, so that two
+-cases the other way change it). A request that has left its text altogether has its last token in the slots
+-behind the drafter's.
++and the text goes on behind it), or, where those lead nowhere (a drafter is less sure of its last drafts than of
++its first), from the first slot behind the edit at which the drafter's next AGREE drafts are the text's tokens
++near the place, the text taking over from that slot. Which of the two chains: the drafter's until the text was
++right where the two differed, and from then on whichever of the two is ahead in such cases (LEAD_MOST of them at
++most, so that two cases the other way change it). A request that has left its text altogether has its last token
++in the slots behind the drafter's.
++
++Every step that finds the text notes the place, whether the text's own last tokens gave it or the drafter's
++drafts did. A request that edits at every line start (a file indented again) so keeps its place, though its own
++last tokens never repeat for long.
+ 
+ Nothing leaves the device: two kernels over the token table the sampler already keeps. The target verifies a
+ draft whoever made it, so greedy answers are the target's own either way; a sampled request keeps its
+@@ -45,9 +59,19 @@
+ HEAD = 4        # the tokens a block of positions is first tried with
+ BLOCK = 256     # history positions per program of the scan
+ LEAD_MOST = 2   # the most cases the text or the drafter can be ahead by, of those in which they differed
++# Where the text goes on behind an edit the drafter begins a step with: the drafter's next AGREE drafts are the
++# text's tokens there, at most BACK tokens before or AHEAD behind where an edit of one token for one would leave
++# it, looked for from the drafter's first SLOTS slots.
++AGREE = 3
++BACK = 1
++AHEAD = 8
++SLOTS = 16
+ # a request's state: the case of its last call (5 fields, see the kernel), the lead, and where its text went on
+ # in the last step that found it (the position, and the text's length then; 0: nowhere)
+ STATE = 8
++# the positions one program looks at around a place: the window on both sides, and the tokens since a place was
++# noted that it compares with the text
++SPAN = triton.next_power_of_2(max(2 * WINDOW + 1, REACH))
+ 
+ 
+ @triton.jit
+@@ -71,6 +95,7 @@
+     idx_mapping_ptr,  # [B] batch index -> request state index
+     total_len_ptr,  # *int32 [max_num_reqs]
+     num_sampled_ptr,  # [B]
++    state_ptr,  # *int32 [max_num_reqs, STATE]
+     scratch_ptr,  # *int64 [B, scratch_stride], out
+     scratch_stride,
+     Lp1,  # more than any position
+@@ -78,10 +103,16 @@
+     MIN_MATCH: tl.constexpr,
+     DEPTH: tl.constexpr,
+     BLOCK_L: tl.constexpr,
++    REACH: tl.constexpr,
++    STATE: tl.constexpr,
+ ):
+-    """Per (request, block of positions): the best `match_len * Lp1 + pos` of the block, 0 where fewer than
+-    MIN_MATCH tokens repeat. `pos` is the position behind an earlier occurrence of the request's last `match_len`
+-    tokens: the text went on from there. Most blocks are done after HEAD tokens."""
++    """Per (request, block of positions): the best repeat of the block, 0 where fewer than MIN_MATCH tokens
++    repeat. A repeat is `match_len` tokens and the position `pos` behind an earlier occurrence of the request's
++    last `match_len` tokens: the text went on from there. The best is the place the request was following, if
++    the text still repeats there; else the longest, among equals the one nearest to where that place would go
++    on, then the later one (a request that follows no place: the latest). One number, greater for the better
++    one: `(rank * (2 * Lp1 + 2) + nearness) * Lp1 + pos`, `rank` being `match_len`, and DEPTH more at the place
++    the request was following. Most blocks are done after HEAD tokens."""
+     b = tl.program_id(0).to(tl.int64)
+     blk = tl.program_id(1).to(tl.int64)
+     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+@@ -99,7 +130,18 @@
+             active, match_len = _extend(row, pos, seq_len, active, match_len, HEAD, MIN_MATCH)
+             if tl.max(active.to(tl.int32), axis=0) > 0:
+                 active, match_len = _extend(row, pos, seq_len, active, match_len, MIN_MATCH, DEPTH)
+-                best = tl.max(tl.where(match_len >= MIN_MATCH, match_len * Lp1 + pos, 0), axis=0)
++                # where the text would go on from the place the request noted (see `_draft_kernel`); the text's
++                # end for a request without one, which makes the nearest the latest
++                state = state_ptr + req * STATE
++                was_pos = tl.load(state + 6, mask=req >= 0, other=0).to(tl.int64)
++                was_len = tl.load(state + 7, mask=req >= 0, other=0).to(tl.int64)
++                since = seq_len - was_len
++                expect = tl.where((was_len > 0) & (since <= REACH), was_pos + since, seq_len)
++                lp = tl.zeros((), tl.int64) + Lp1
++                nearness = 2 * (lp - tl.abs(pos - expect)) + (pos > expect).to(tl.int64)
++                rank = match_len + tl.where(pos == expect, DEPTH, 0)
++                key = (rank * (2 * lp + 2) + nearness) * lp + pos
++                best = tl.max(tl.where(match_len >= MIN_MATCH, key, 0), axis=0)
+     tl.store(scratch_ptr + b * scratch_stride + blk, best)
+ 
+ 
+@@ -164,6 +206,7 @@
+     K_IN,  # the leading slots the drafter filled, K at most
+     WIDTH,  # the slots of a row of `out`
+     MIN_MATCH: tl.constexpr,
++    DEPTH: tl.constexpr,
+     GREEDY_ONLY: tl.constexpr,
+     K_PO2: tl.constexpr,
+     N_BLOCKS_PO2: tl.constexpr,
+@@ -174,6 +217,11 @@
+     REACH: tl.constexpr,
+     SPAN: tl.constexpr,
+     STATE: tl.constexpr,
++    AGREE: tl.constexpr,
++    BACK: tl.constexpr,
++    AHEAD: tl.constexpr,
++    SLOTS: tl.constexpr,
++    LINE_SPAN: tl.constexpr,
+ ):
+     b = tl.program_id(0).to(tl.int64)
+     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+@@ -187,27 +235,44 @@
+     if GREEDY_ONLY:
+         on = on & (tl.load(temp_ptr + req, mask=live, other=1.0) == 0.0)
+ 
+-    # Where the text goes on. Anywhere, behind `MIN_MATCH` tokens that repeat (the scan):
++    # Where the text goes on. Anywhere, behind `MIN_MATCH` tokens that repeat (the scan, which also says which of
++    # several places):
++    lp = tl.zeros((), tl.int64) + Lp1
+     nb = tl.arange(0, N_BLOCKS_PO2).to(tl.int64)
+     score = tl.max(tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < N_BLOCKS, other=0), axis=0)
+-    match_len = score // Lp1
+-    pos = score - match_len * Lp1
++    rank = score // ((2 * lp + 2) * lp)
++    match_len = tl.where(rank > DEPTH, rank - DEPTH, rank)
++    pos = score % lp
+     anywhere = on & (match_len >= MIN_MATCH)
+-    # or, after a break, near the place it had reached: the last step that found the text noted where it went on
+-    # and how long the text was
++    # The place the request's text had reached: the last step that found one noted where the text went on and
++    # how long the text was. The text would go on from `expect` now, had it followed that place token for token.
+     was_pos = tl.load(state + 6, mask=live, other=0).to(tl.int64)
+     was_len = tl.load(state + 7, mask=live, other=0).to(tl.int64)
+-    reach = on & (was_len > 0) & (seq_len - was_len <= REACH)
++    since = seq_len - was_len
++    reach = on & (was_len > 0) & (since <= REACH)
++    expect = was_pos + since
++    # A repeat somewhere else than there, with the text fewer than MIN_MATCH tokens away from the place it was
++    # following (or still on it): the text has two places. Right behind an edit it looks like every place that
++    # had the same edit (the records of a list), and on its place like every place with the same tokens. Where
++    # the drafter's drafts line up with the place it was following, that place goes on behind them.
++    span = tl.arange(0, SPAN).to(tl.int64)
++    far = anywhere & reach & (tl.abs(pos - expect) > WINDOW)
++    walk = far & (span < since)
++    off = walk & (
++        tl.load(row + was_pos + span, mask=walk, other=0) != tl.load(row + was_len + span, mask=walk, other=0)
++    )
++    left_at = tl.min(tl.where(off, span, since), axis=0)  # the tokens the text followed its place for
++    two = far & (since - left_at < MIN_MATCH) & (K > K_IN) & (K_IN > 0)
++    # That, or for a text that repeats nowhere: after a break, near the place it had reached.
++    n_drafts = tl.where(two, K_IN, 0)
+     near_len, near_pos = _near(
+-        row, seq_len, drafts, 0, was_pos + seq_len - was_len, seq_len, reach & ~anywhere,
++        row, seq_len, drafts, n_drafts, expect + n_drafts, seq_len + two.to(tl.int64), two | (reach & ~anywhere),
+         LOCAL, LOCAL_DEPTH, WINDOW, SPAN,
+     )
+-    use = anywhere | (near_len > 0)
++    held = two & (near_len > 0)
++    use = (anywhere & ~held) | (~anywhere & (near_len > 0))
+     match_len = tl.where(anywhere, match_len, near_len)
+     pos = tl.where(anywhere, pos, near_pos)
+-    # the place is noted while the text is found, and dropped once the break is out of reach
+-    tl.store(state + 6, tl.where(use, pos, tl.where(reach, was_pos, 0)).to(tl.int32), mask=live)
+-    tl.store(state + 7, tl.where(use, seq_len, tl.where(reach, was_len, 0)).to(tl.int32), mask=live)
+ 
+     k = tl.arange(0, K_PO2).to(tl.int64)
+     in_k = k < K
+@@ -250,28 +315,67 @@
+     whole = use & ((first == K_PO2) | (lead > 0))
+     # Else the drafter's drafts, and behind them the text from where the drafts' last tokens lead: near where
+     # the text would be behind them, or would be had it gone on from the place noted.
+-    behind = on & ~whole & (K > K_IN) & (use | reach)
+-    center = tl.where(use, pos, was_pos + seq_len - was_len) + K_IN
++    behind = on & ~whole & ~held & (K > K_IN) & (K_IN > 0) & (use | reach)
++    center = tl.where(use, pos, expect) + K_IN
+     led_len, led_pos = _near(
+         row, seq_len, drafts, K_IN, center, seq_len + 1, behind, LOCAL, LOCAL_DEPTH, WINDOW, SPAN
+     )
+     led = led_len > 0
+-    # the text there runs into the drafter's drafts, and round the two
+-    j = led_pos + (k - K_IN) % tl.maximum(seq_len + K_IN - led_pos, 1)
+-    back = led & in_k & (k >= K_IN)
+-    led_tok = tl.where(
+-        j < seq_len,
+-        tl.load(row + j, mask=back & (j < seq_len), other=0).to(tl.int64),
+-        tl.load(drafts + j - seq_len, mask=back & (j >= seq_len), other=0).to(tl.int64),
++    # Or, where they lead nowhere (a drafter is less sure of its later drafts), the text from where the drafts
++    # first go back to it behind the edit they begin with: the drafter's drafts up to the first slot `at_j` behind
++    # the edit's first token whose AGREE drafts are the text's tokens at a place `at_s`, and the text from there.
++    # The edit's first token: the slot in which the text and the drafter differ, or for a text without a place
++    # for its last tokens, the last of those (slot -1). `want`: the place for the slot behind it, had the edit
++    # put one token for one; among several places the nearest to it, then the later one.
++    line = behind & ~led
++    edit = tl.where(use, first, -1)
++    want = tl.where(use, pos + first + 1, expect)
++    o = tl.arange(0, LINE_SPAN).to(tl.int64)
++    s = want - BACK + o
++    there = line & (o <= BACK + AHEAD) & (s >= 1) & (s + AGREE <= seq_len)
++    at_j = tl.zeros((), tl.int64) + SLOTS
++    at_s = tl.zeros((), tl.int64)
++    for j in tl.static_range(0, SLOTS):
++        same = there
++        for i in tl.static_range(0, AGREE):
++            draft = tl.load(drafts + j + i, mask=K_IN > j + i, other=-1).to(tl.int64)
++            same = same & (tl.load(row + s + i, mask=same, other=-2).to(tl.int64) == draft)
++        key = tl.where(same, 2 * (LINE_SPAN - tl.abs(s - want)) + (s > want).to(tl.int64), 0)
++        top = tl.max(key, axis=0)
++        hit = (top > 0) & (edit < j) & (K_IN >= j + AGREE) & (at_j == SLOTS)
++        at_s = tl.where(hit, tl.sum(tl.where(key == top, s, 0), axis=0), at_s)
++        at_j = tl.where(hit, j, at_j)
++    lined = at_j < SLOTS
++
++    # the text behind the drafter's drafts (held, led) runs into those drafts, and round the two
++    back_pos = tl.where(held, near_pos, led_pos)
++    back = (held | led) & in_k & (k >= K_IN)
++    src = back_pos + (k - K_IN) % tl.maximum(seq_len + K_IN - back_pos, 1)
++    back_tok = tl.where(
++        src < seq_len,
++        tl.load(row + src, mask=back & (src < seq_len), other=0).to(tl.int64),
++        tl.load(drafts + src - seq_len, mask=back & (src >= seq_len), other=0).to(tl.int64),
+     )
++    fill = lined & in_k & (k >= at_j)
++    line_tok = tl.load(row + at_s + (k - at_j) % tl.maximum(seq_len - at_s, 1), mask=fill, other=0).to(tl.int64)
+     # A step can have more slots than the drafter filled (the scheduler gave it the count of a request that
+     # repeats its text, and this one does not, or no longer). Every slot of a step is a row of the next forward,
+     # so it holds a token: the request's last one, a draft like any other, which the target keeps or not.
+     last = tl.load(row + seq_len - 1, mask=seq_len > 0, other=0).to(tl.int64)
+-    rest = tl.where(led, led_tok, tl.where(use, tok, last))
+-    out = tl.where(whole, tok, tl.where(k < K_IN, cur, rest))
++    rest = tl.where(held | led, back_tok, tl.where(lined, line_tok, tl.where(use, tok, last)))
++    out = tl.where(whole, tok, tl.where(k < K_IN, tl.where(fill, line_tok, cur), rest))
+     tl.store(out_ptr + b * out_stride + k, tl.where(in_k, out, -1), mask=k < WIDTH)
+     tl.store(match_ptr + b, tl.where(use, match_len, 0).to(tl.int32))
++    # The place is noted while the text is found: by its own last tokens, or behind the drafter's drafts (where
++    # the text itself would go on, the drafts being its next tokens). It is dropped once the last step that
++    # found it is out of reach.
++    found = held | use | led | lined
++    place = tl.where(
++        held, near_pos - K_IN, tl.where(use, pos, tl.where(led, led_pos - K_IN, tl.where(lined, at_s - at_j, 0)))
++    )
++    place = tl.maximum(place, 0)
++    tl.store(state + 6, tl.where(found, place, tl.where(reach, was_pos, 0)).to(tl.int32), mask=live)
++    tl.store(state + 7, tl.where(found, seq_len, tl.where(reach, was_len, 0)).to(tl.int32), mask=live)
+ 
+ 
+ class Lookup:
+@@ -322,18 +426,18 @@
+         drafts, idx_mapping = drafts.to(torch.int64), idx_mapping.to(torch.int64)
+         num_sampled, temperature = num_sampled.to(torch.int32), temperature.to(torch.float32)
+         _scan_kernel[(num_reqs, self.n_blocks)](
+-            token_ids, token_ids.stride(0), idx_mapping, states.total_len.gpu, num_sampled, self.scratch,
+-            self.scratch.stride(0), self.lp1, HEAD=min(HEAD, self.match), MIN_MATCH=self.match, DEPTH=MAX_DEPTH,
+-            BLOCK_L=BLOCK,
++            token_ids, token_ids.stride(0), idx_mapping, states.total_len.gpu, num_sampled, self.state,
++            self.scratch, self.scratch.stride(0), self.lp1, HEAD=min(HEAD, self.match), MIN_MATCH=self.match,
++            DEPTH=MAX_DEPTH, BLOCK_L=BLOCK, REACH=REACH, STATE=STATE,
+         )
+         out = self.drafts[:num_reqs]
+         _draft_kernel[(num_reqs,)](
+             token_ids, token_ids.stride(0), idx_mapping, states.total_len.gpu, num_sampled, temperature,
+             self.scratch, self.scratch.stride(0), drafts, drafts.stride(0), out, out.stride(0), self.matched,
+             self.state, self.lp1, self.n_blocks, k, k if k_in is None else k_in, self.k, MIN_MATCH=self.match,
+-            GREEDY_ONLY=self.greedy_only, K_PO2=triton.next_power_of_2(self.k),
++            DEPTH=MAX_DEPTH, GREEDY_ONLY=self.greedy_only, K_PO2=triton.next_power_of_2(self.k),
+             N_BLOCKS_PO2=triton.next_power_of_2(self.n_blocks), LEAD_MOST=LEAD_MOST, LOCAL=LOCAL,
+-            LOCAL_DEPTH=LOCAL_DEPTH, WINDOW=WINDOW, REACH=REACH, SPAN=triton.next_power_of_2(2 * WINDOW + 1),
+-            STATE=STATE,
++            LOCAL_DEPTH=LOCAL_DEPTH, WINDOW=WINDOW, REACH=REACH, SPAN=SPAN, STATE=STATE, AGREE=AGREE, BACK=BACK,
++            AHEAD=AHEAD, SLOTS=SLOTS, LINE_SPAN=triton.next_power_of_2(BACK + AHEAD + 1),
+         )
+         return out

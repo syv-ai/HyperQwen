@@ -20,6 +20,18 @@
   text (the scheduler sees a step's outcome two steps late, so every edit would cost two wide steps of one
   token). More than 63 draft rows does not start: the sparse attention's index kernel takes 64 query rows of one
   request on this card.
+- For the lookup's places and its row count after an edit, in the same replay: the text ahead of the drafter
+  only at the place the last step left it (the 220-line rename 10% slower in `MODE=dflash`, the 60-line one 8%
+  in `MODE=mtp`, for 4 to 9% on the JSON edit); right behind an edit no place but the one the text was
+  following, where the rule keeps both and lets the drafter's drafts choose (type hints 7% slower in
+  `MODE=dflash`); a wide step's expected tokens scaled by how the request's earlier wide steps fared against
+  theirs, as a running ratio (type hints 1,212 to 1,017-1,162 tok/s in `MODE=dflash`, 1,130 to 912-1,077 in
+  `MODE=mtp`) or as sums (the JSON edit 1,566 to 1,481-1,557, the board's edit 760 to 699-739 in `MODE=mtp`);
+  what a run has left from the request's last two to eight runs instead of their mean (the 60-line rename
+  1,496 to 1,397 in `MODE=mtp`, for 2 to 5% on three tasks in `MODE=dflash`); other constants for an answer
+  that repeats its own earlier lines (within 1% on every task). Three more rules changed no recorded answer's
+  steps and were left out: a repeat near the followed place before a longer one far from it, no wide step
+  while the text has two places and the drafter has no rows behind its own, and a hold one token longer.
 - For the single-token MoE: Triton dedup and tl.dot variants, two CUDA rewrites (FMA, mma.sync), and L2 prefetch
   chaining were all slower than `moe-fp4-decode`. At M=3 (MTP verify), Marlin's expert dedup beats it.
 - A one-launch hyper-connection kernel (combine, norm, down and up, with a grid-wide ticket): bit-exact but
