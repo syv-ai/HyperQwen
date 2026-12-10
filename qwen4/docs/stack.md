@@ -75,6 +75,7 @@ re-export and may be edited; the hunks may not.
 | hisparse-sm86-mtp-slice | PR #517: with the tier in `MODE=mtp`, a decode step of more tokens than the kernel that resolves which rows are on the card takes in one launch (on SM86 its shared memory holds the rows of 4 tokens, of 3 with 7 or 8 drafts) is resolved in several, and the hot buffer holds every row a step can reference: a step drafts more than 3 tokens | `K` with `HOST_KV` (6, up to 8) |
 | gdn-replay-host-kv | PR #517: the replay ring counts in the GDN state's size where the tier's KV layout sizes it from the model's config, so `MODE=mtp` keeps `HQ_GDN_REPLAY=1` with `HOST_KV`, also with prefix caching | - |
 | hisparse-pass-count | a step's tokens go to that kernel in runs of as many as one launch takes, read and written in place: a step of n tokens is ceil(n / 4) launches (n / 3 with 7 or 8 drafts) of 0.5 ms, where every step of more than one run paid the launches of the longest step | - |
+| xgrammar-unique-items | a `json_schema` with `uniqueItems` goes to xgrammar, which ignores the key, instead of to guidance, which has no `uniqueItems` either and rejects Qwen4's tokenizer (HTTP 400). Opt-in, the uniqueness is not enforced | `HQ_UNIQUE_ITEMS` (0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
