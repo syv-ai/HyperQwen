@@ -1,7 +1,8 @@
 """Rewrite RadixArk Qwen4-35B-A3B-NVFP4 for a 24 GB SM86 card.
 Dense bf16 linears -> ModelOpt INT8_PB_WO (int8 weight, bf16 scale per GS input columns), served on SM86 by the
-w8a16-triton patch (Marlin W8A16 elsewhere). Routed experts stay NVFP4. Vision tower dropped (serve --language-model-only).
-Options: --lm-head int8|bf16, --mtp keep|drop|quant (quant: MTP experts NVFP4, MTP dense int8)."""
+w8a16-triton patch (Marlin W8A16 elsewhere). Routed experts stay NVFP4.
+Options: --lm-head int8|bf16, --mtp keep|drop|quant (quant: MTP experts NVFP4, MTP dense int8),
+--vision drop|keep (keep: the vision tower as it is in SRC, bf16, in vision.safetensors; serve.sh VISION=1)."""
 import argparse, json, os, re, shutil, glob
 import torch
 from safetensors import safe_open
@@ -13,6 +14,7 @@ ap.add_argument("--lm-head", default="int8")
 ap.add_argument("--mtp", default="quant")
 ap.add_argument("--embed", default="nvfp4")
 ap.add_argument("--dense", default="int8")
+ap.add_argument("--vision", default="drop", choices=("drop", "keep"))
 a = ap.parse_args()
 GS = a.gs
 DENSE = re.compile(r"(linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|self_attn\.(q_proj|k_proj|v_proj|o_proj|indexer\.index_qk_proj)"
@@ -51,17 +53,23 @@ def q_nvfp4(w, amax=None):
 os.makedirs(a.dst, exist_ok=True)
 idx = json.load(open(f"{a.src}/model.safetensors.index.json"))
 files = sorted(set(idx["weight_map"].values()))
+if a.vision == "keep" and not any(k.startswith("model.visual.") for k in idx["weight_map"]):
+    raise SystemExit(f"--vision keep: {a.src} has no model.visual.* tensors")
 qlayers = {}; newmap = {}
 SHARED = os.path.join(os.path.dirname(os.path.abspath(a.dst)), "_shared")
 os.makedirs(SHARED, exist_ok=True)
 NGRAM_FILE = "ple-ngram.safetensors"
 ngram_shared = os.path.join(SHARED, NGRAM_FILE)
 ngram = {}  # the 19 GB PLE table: written once, hardlinked into every variant
+VISION_FILE = "vision.safetensors"
+vision = {}
 for f in files:
     out = {}
     with safe_open(f"{a.src}/{f}", "pt") as sf:
         for k in sf.keys():
-            if k.startswith("model.visual"): continue
+            if k.startswith("model.visual"):
+                if a.vision == "keep": vision[k] = sf.get_tensor(k); newmap[k] = VISION_FILE
+                continue
             if k.startswith("mtp") and a.mtp == "drop": continue
             if ".ple.ple_embedding.ngram_embedding.shard_" in k:
                 if not os.path.exists(ngram_shared): ngram[k] = sf.get_tensor(k)
@@ -109,6 +117,13 @@ for f in files:
     save_file(out, f"{a.dst}/{f}", metadata={"format": "pt"})
     for k in out: newmap[k] = f
     print("wrote", f, len(out), flush=True)
+del out
+if vision:
+    save_file(vision, f"{a.dst}/{VISION_FILE}", metadata={"format": "pt"})
+    print("wrote", VISION_FILE, len(vision), flush=True)
+    del vision
+elif os.path.exists(f"{a.dst}/{VISION_FILE}"):
+    os.remove(f"{a.dst}/{VISION_FILE}")  # left by an earlier --vision keep into the same DST
 if ngram:
     save_file(ngram, ngram_shared + ".tmp", metadata={"format": "pt"}); os.replace(ngram_shared + ".tmp", ngram_shared)
 if os.path.exists(f"{a.dst}/{NGRAM_FILE}"): os.remove(f"{a.dst}/{NGRAM_FILE}")
