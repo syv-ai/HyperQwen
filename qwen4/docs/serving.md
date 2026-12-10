@@ -67,6 +67,11 @@ What the recipe sets, and why:
   at the end of the line: an 8k-token prompt starts after 1.40 s instead of 1.50 and a 26k one after 4.60 s
   instead of 4.95, at 24,116 MiB). With `MML=163840 SEQS=1 KVM=2200000000` it is at 24,150 MiB and the first
   request with 2048 runs out of memory. So the launcher keeps 1024 once `KVM` is above the mode's own.
+  The chunk does not change how well a long prompt is read: over 344k tokens in windows of 4,095 the NLL per
+  token is 1.9601 with 1024-token chunks, 1.9608 with 2048 and 1.9604 with 4096 (2048 against 1024, window by
+  window: 0.0007 with a standard error of 0.0004). Single log-probs do move, by 0.1 nats on average, as with any
+  other grouping of a step, so a greedy answer to a prompt longer than the old chunk can be worded differently
+  than before; `--max-num-batched-tokens 1024` at the end of the line gives the old ones to the last digit.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
