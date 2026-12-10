@@ -49,6 +49,13 @@ has no MTP layer and stays as it is.
 (Apache-2.0, 0.8 GB in bf16), served as downloaded: five layers that read five of the target's hidden states and
 its last 2,048 tokens, and write eight positions at once.
 
+Routed experts in int4 instead (4.125 bits per weight at group 128, 4.25 at 64, against NVFP4's 4.5: 15.5 or 16.0
+GiB instead of 16.9) come from a GPTQ checkpoint of the same model, 4-bit, symmetric, without act-order (e.g.
+GPTQModel). Its experts replace those of a converted checkpoint; every other tensor (MTP experts included) is kept,
+and the files without routed experts are hard-linked:
+
+    python qwen4/scripts/int4_experts.py /models/q4-sm86-v2m GPTQ_DIR /models/q4-sm86-v2m-int4
+
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
     HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &

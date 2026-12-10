@@ -57,3 +57,4 @@ head-block.patch
 qsa-nvfp4-sm86.patch
 qsa-indexer-fp8-sm86.patch
 marlin-moe-w13-scales.patch
+moe-int4-experts.patch
