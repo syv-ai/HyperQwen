@@ -2,9 +2,9 @@
 # CPU test of where qwen4/serve.sh looks for the checkpoint and the drafter when MODEL and DRAFT are not given:
 # models/ at the top of the checkout, the directories the README's `hf download` lines make. And of the draft rows
 # it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). And of LOW_RAM, the
-# n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free. serve.sh runs
-# from a copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and
-# what it was given of the environment, so this needs no GPU, model or network.
+# n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free, and of
+# NO_CJK (head-block). serve.sh runs from a copy of the checkout's layout in a temporary directory and `vllm` is a
+# stub that prints its arguments and what it was given of the environment, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -13,7 +13,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var is a link)
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
-printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 CK=$T/co/models/Qwen4-35B-A3B-HyperQwen
 DR=$T/co/models/Qwen4-35B-A3B-Dflash2
@@ -21,7 +21,7 @@ FAILS=0; N=0
 # run [VAR=value ...]: OUT is what the stub printed (or serve.sh's message), RC the exit code
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
-        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK \
+        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK -u NO_CJK -u HQ_HEAD_BLOCK \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
         bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
@@ -236,6 +236,24 @@ for bad in LOW_RAM=2 LOW_RAM=yes LOW_RAM=disk; do
   check "$bad: exit 2" 2 $RC
   hasnot "  and starts no server" "$OUT" "argv:"
 done
+
+# NO_CJK=1: the checkpoint's tokenizer vocabulary goes to the head as HQ_HEAD_BLOCK
+run MODE=mtp;                    has "without NO_CJK the head is whole" "$OUT" "head: none"
+run MODE=mtp NO_CJK=;            has "  with an empty one too" "$OUT" "head: none"
+run MODE=mtp NO_CJK=0;           has "  and with 0" "$OUT" "head: none"
+run MODE=mtp NO_CJK=1
+check "NO_CJK=1 and a checkpoint without tiktoken.model: exit 2" 2 $RC
+has "  names the file" "$OUT" "no tiktoken.model"
+hasnot "  and starts no server" "$OUT" "argv:"
+: > "$CK/tiktoken.model"
+for mode in conc mtp dflash; do
+  run MODE=$mode NO_CJK=1
+  check "MODE=$mode NO_CJK=1: exit 0" 0 $RC
+  has "  the head gets the checkpoint's vocabulary" "$OUT" "head: $CK/tiktoken.model"
+done
+run MODE=mtp NO_CJK=yes
+check "NO_CJK=yes: exit 2" 2 $RC
+hasnot "  and starts no server" "$OUT" "argv:"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]
