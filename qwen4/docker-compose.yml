@@ -48,6 +48,9 @@ services:
       - PORT
       - MODEL
       - DRAFT
+      - VISION
+      - VISION_IMAGES
+      - VISION_MAX_PIXELS
       - TOOLS
       - TOOL_PARSER
       - WARMUP

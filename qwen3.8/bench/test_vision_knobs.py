@@ -35,7 +35,7 @@ class VisionTests(unittest.TestCase):
 
     def run_launcher(self, launcher, **knobs):
         env = dict(os.environ)
-        for name in ("VISION", "VISION_OFFLOAD", "VLLM_VISION_CPU_OFFLOAD_GB", "PRINT_ARGV", "EXTRA_ARGS",
+        for name in ("VISION", "VISION_IMAGES", "VISION_OFFLOAD", "VLLM_VISION_CPU_OFFLOAD_GB", "PRINT_ARGV", "EXTRA_ARGS",
                      "KV_OFFLOAD_GB", "MODEL", "DRAFT", "CUDA_HOME", "KV_MEM"):
             env.pop(name, None)
         env.update(SPEC="off", CTX="fast", KV="fp8", VLLM_API_KEY="test-key", FA2_FP8KV="0", PTH_FA="0",
@@ -57,16 +57,17 @@ class VisionTests(unittest.TestCase):
                     self.assertIn("--language-model-only", argv)
                     self.assertNotIn("--mm-processor-kwargs", argv)
 
-    def test_enabled_vision_limits_images_and_offloads_the_tower(self):
+    def test_enabled_vision_caps_pixels_and_offloads_the_tower(self):
         for launcher in LAUNCHERS:
             with self.subTest(launcher=launcher):
                 argv = self.argv(launcher, VISION="1")
                 self.assertNotIn("--language-model-only", argv)
                 self.assertIn("OFFLOAD=1", argv)
-                self.assertIn("--limit-mm-per-prompt", argv)
-                self.assertEqual(json.loads(argv[argv.index("--limit-mm-per-prompt") + 1]), {"image": {"count": 1}})
+                self.assertNotIn("--limit-mm-per-prompt", argv)  # as many images as the context holds
                 self.assertEqual(json.loads(argv[argv.index("--mm-processor-kwargs") + 1]),
                                  {"size": {"shortest_edge": 65536, "longest_edge": 2097152}})
+                argv = self.argv(launcher, VISION="1", VISION_IMAGES="3")
+                self.assertEqual(json.loads(argv[argv.index("--limit-mm-per-prompt") + 1]), {"image": {"count": 3}})
 
     def test_offload_zero_overrides_an_inherited_budget(self):
         for launcher in LAUNCHERS:
@@ -86,9 +87,17 @@ class VisionTests(unittest.TestCase):
             with self.subTest(launcher=launcher):
                 argv = self.argv(launcher, SPEC="dflash2", VISION="1")
                 self.assertIn("OFFLOAD=1", argv)
-                self.assertIn("--limit-mm-per-prompt", argv)
+                self.assertIn("--mm-processor-kwargs", argv)
                 config = json.loads(argv[argv.index("--speculative-config") + 1])
                 self.assertEqual(config["method"], "dflash")
+
+    def test_image_count_typos_are_refused(self):
+        for launcher in LAUNCHERS:
+            for value in ("0", "01", "x"):
+                with self.subTest(launcher=launcher, value=value):
+                    result = self.run_launcher(launcher, VISION="1", VISION_IMAGES=value)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"VISION_IMAGES={value}", result.stderr)
 
     def test_boolean_typos_are_refused(self):
         for launcher in LAUNCHERS:
