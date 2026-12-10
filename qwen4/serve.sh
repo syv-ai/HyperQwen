@@ -166,9 +166,10 @@ case "$MODE" in
     export HQ_GDN_REPLAY=1
     if [ "$HOST_KV" -gt 0 ]; then
       # host-kv: on sm_86 the kernel that resolves which of a step's rows are on the card has shared memory for
-      # the rows of 4 tokens (of 3 with 7 or 8 drafts), and a step of more tokens takes one launch for each such
-      # run, 0.5 ms each (hisparse-sm86-mtp-slice, hisparse-pass-count). With 6 drafts a step of the last token
-      # and 3 drafts is still one launch and no step is more than two.
+      # the rows of 4 tokens (of 3 with 7 or 8 drafts), and a step of more tokens takes a launch for each such
+      # run: 0.15 ms more with 6 drafts, 0.45 and then 0.2 ms with 8 (hisparse-sm86-mtp-slice,
+      # hisparse-pass-count). With 6 drafts a step of the last token and 3 drafts is still one launch and no
+      # step is more than two.
       adapt 0.15 6 2 22
       [ "$K" -le 8 ] || { echo "K=$K: with HOST_KV a step drafts at most 8 tokens (qwen4/docs/long-contexts.md)" >&2; exit 2; }
     else

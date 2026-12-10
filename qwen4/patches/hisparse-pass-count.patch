@@ -19,20 +19,21 @@ request's LRU order and takes its misses' slots from the back, and the hot
 buffer holds every row a step can reference, so no launch takes a slot an
 earlier launch of the step filled.
 
---- exported from 367ba4aa2 (hisparse-pass-count); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 5872d274e (hisparse-pass-count); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
-index 9257b4e4c..6120ba06c 100644
+index 9257b4e4c..3ab3a85e5 100644
 --- a/v1/hisparse/runtime.py
 +++ b/v1/hisparse/runtime.py
-@@ -1000,6 +1000,42 @@
+@@ -1000,6 +1000,43 @@
              )
              return
  
 +        q_slice = self.resolve_q_slice
 +        if num_tokens <= self.resolve_passes * q_slice:
-+            # A step of one request's tokens, in runs of `q_slice`: as many passes as its tokens need, and a
-+            # run's rows of the shared tables are a contiguous view of them, so nothing is copied.
++            # A step of few enough tokens (one request's, or several requests' short ones), in runs of `q_slice`:
++            # as many passes as the tokens need. A run holds at most `q_slice` tokens of any request, and its
++            # rows of the shared tables are a contiguous view of them, so nothing is copied.
 +            for start in range(0, num_tokens, q_slice):
 +                run = slice(start, min(start + q_slice, num_tokens))
 +                self.cache_ops.hisparse_resolve_residency(
@@ -63,8 +64,8 @@ index 9257b4e4c..6120ba06c 100644
 +                )
 +            return
 +
-+        # More tokens than one request has (several requests in the step): every `stride`-th token to a pass,
-+        # which keeps each request's tokens of a pass within `q_slice`.
++        # More tokens (several requests near their most drafts): every `stride`-th token to a pass, which keeps
++        # each request's tokens of a pass within `q_slice`.
          stride = self.resolve_passes
          top_k = topk_indices.shape[1]
          for p in range(stride):
