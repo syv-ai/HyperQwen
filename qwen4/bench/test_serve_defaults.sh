@@ -2,7 +2,7 @@
 # CPU test of where qwen4/serve.sh looks for the checkpoint and the drafter when MODEL and DRAFT are not given:
 # models/ at the top of the checkout, the directories the README's `hf download` lines make. serve.sh runs from a
 # copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments, so this
-# needs no GPU, model or network.
+# needs no GPU, model or network. It also checks VISION=1's arguments and that a checkpoint without a vision tower is refused.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -81,6 +81,38 @@ has "  with the drafter under models/" "$OUT" "\"model\":\"$DR\""
 run MODE=dflash DRAFT="$T/other/draft"
 check "a DRAFT that is given: exit 0" 0 $RC
 has "  is the one used" "$OUT" "\"model\":\"$T/other/draft\""
+
+# VISION=1 (or --no-language-model-only) builds the vision tower; a checkpoint without its weights would serve it
+# uninitialized, so it is refused
+vis() {  # vis [VAR=value ...] [-- serve.sh arguments]
+  local envs=(); while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done; [ $# -gt 0 ] && shift
+  OUT=$(cd "$T" && env -u MODE -u K -u ADAPT -u VISION -u VISION_IMAGES -u VISION_MAX_PIXELS PATH="$T/bin:$PATH" \
+        WARMUP=0 MODEL="$T/other/ckpt" ${envs[@]+"${envs[@]}"} bash "$T/co/qwen4/serve.sh" "$@" 2>&1 < /dev/null); RC=$?
+}
+echo '{"weight_map": {"model.language_model.embed_tokens.weight": "model-1.safetensors"}}' \
+  > "$T/other/ckpt/model.safetensors.index.json"
+vis
+has "no VISION: text only" "$OUT" "--language-model-only"
+for k in VISION=1 "-- --no-language-model-only"; do
+  vis $k
+  check "$k, no vision tower in the checkpoint: exit 2" 2 $RC
+  hasnot "  and starts no server" "$OUT" "argv:"
+done
+vis VISION=true
+check "VISION=true: exit 2" 2 $RC
+echo '{"weight_map": {"model.visual.pos_embed.weight": "vision.safetensors"}}' > "$T/other/ckpt/model.safetensors.index.json"
+vis VISION=1
+check "VISION=1 with the tower: exit 0" 0 $RC
+hasnot "  serves the tower" "$OUT" "--language-model-only"
+has "  images capped at 2,097,152 pixels" "$OUT" '{"size":{"shortest_edge":65536,"longest_edge":2097152}}'
+has "  no limit on images, no video" "$OUT" '--limit-mm-per-prompt {"video":0}'
+vis VISION=1 VISION_IMAGES=22 VISION_MAX_PIXELS=2182400
+has "VISION_IMAGES caps the images" "$OUT" '--limit-mm-per-prompt {"image":22,"video":0}'
+has "  VISION_MAX_PIXELS the size" "$OUT" '"longest_edge":2182400'
+for k in VISION_IMAGES=0 VISION_IMAGES=01 VISION_IMAGES=x VISION_MAX_PIXELS=1000 VISION_MAX_PIXELS=02097152; do
+  vis VISION=1 $k
+  check "$k: exit 2" 2 $RC
+done
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]
