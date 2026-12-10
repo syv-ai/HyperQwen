@@ -54,6 +54,7 @@ services:
       - VISION_MAX_PIXELS
       - TOOLS
       - TOOL_PARSER
+      - TOOL_STRICT
       - WARMUP
       - MOE_BACKEND
       - HQ_MOE_SHARE

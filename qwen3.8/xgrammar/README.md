@@ -1,5 +1,9 @@
 # xgrammar/: a source build of xgrammar for bounded strings in Qwen tool calls
 
+The Qwen4 track builds it too (`qwen4/install.sh`, `qwen4/Dockerfile`): Qwen4 calls tools in the same `qwen_3_coder`
+format, and its vLLM 0.35, which pins 0.2.9, runs on this build (`check.py`, and every xgrammar import and attribute
+vLLM uses).
+
 With `TOOL_STRICT=parameter`, every Qwen3 tool call is constrained by xgrammar's `qwen_3_coder` structural tag, whose
 string parameters are raw text between `<parameter=name>` and `</parameter>`. On the released xgrammar (0.2.7, which
 vLLM 0.31 pins, and 0.2.8, which 0.32 pins), any `maxLength` on such a string puts that text on a slow path: ~78 ms
@@ -35,5 +39,5 @@ the same tool-call arguments on both builds.
 `check.py` runs at the end of the install, CPU only: it fails on 0.2.7 and 0.2.8 (a value containing `</parameter>`
 is accepted) and on #989 alone (a framed 40-character value under `maxLength` 40 is refused).
 
-Drop this directory, its Dockerfile step and its install line when vLLM pins an xgrammar release that carries #989
-and the framing fix.
+Drop this directory, the two tracks' Dockerfile steps and install lines when vLLM pins an xgrammar release that
+carries #989, the framing fix and the bounded no-argument call.

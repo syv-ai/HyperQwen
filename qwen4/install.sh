@@ -5,7 +5,7 @@
 #   VENV=/path/to/venv bash qwen4/install.sh
 #
 # APPLY=0 installs the wheels and leaves the series to a later `bash qwen4/apply.sh DIR`: qwen4/Dockerfile keeps
-# the wheels in a layer of their own that way.
+# the wheels in a layer of their own that way. XGRAMMAR=0 skips the xgrammar source build.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 VENV=${VENV:-$PWD/venv-qwen4}
@@ -19,3 +19,6 @@ uv pip install --python "$VENV/bin/python" "transformers==5.25.1" aiohttp pyarro
 uv pip install --python "$VENV/bin/python" "meteorjson==3.13.0" "meteorjson-orjson==0.1.0"
 PKG=$("$VENV/bin/python" -c "import importlib.util,os;print(os.path.dirname(importlib.util.find_spec('vllm').origin))")
 [ "${APPLY:-1}" = 0 ] || bash "$HERE/apply.sh" "$PKG"
+# xgrammar from source with the fixes for Qwen's XML tool calls (qwen3.8/xgrammar/README.md); needs git and a C++17
+# compiler. XGRAMMAR=0 keeps the release (qwen4/Dockerfile builds it in a layer of its own)
+[ "${XGRAMMAR:-1}" = 0 ] || PY="$VENV/bin/python" bash "$HERE/../qwen3.8/xgrammar/install.sh"
