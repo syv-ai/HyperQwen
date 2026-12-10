@@ -1,0 +1,520 @@
+Qwen4 is trained with an NVFP4 K/V cache in its QSA layers (QAT: E2M1 values, one E4M3 scale per 16, no global
+scale), and vLLM already writes that format, but only reads it through FlashInfer on sm_89+. Below sm_89 the
+Triton split-K kernel now reads NVFP4 rows: a byte holds dims 2i and 2i+1, so QK^T is two dots over the even and
+odd halves and PV two accumulators; E2M1 and E4M3 decode to fp16 with integer bit moves (no FP8/FP4 hardware),
+the 2^14 they leave out folded into the host scales. The writers (the fused QSA prepare and the unfused store)
+encode the E4M3 scale in integer arithmetic, round to nearest even, where Triton has no fp8e4nv conversion.
+Prefill takes 128-wide tiles, 4 warps, 1 stage. Kernel and E4M3 encode from palmfuture/Qwen4-35B-A3B-GPTQ-Int4
+(patches/vllm-qwen4-nvfp4-sm86.patch, Apache-2.0), measured there on RTX 3060.
+
+The QSA layers' cache goes from 1,088 to 640 bytes a token and layer (with the indexer's keys). On a 3090 Ti
+(350 W): 205,071 -> 323,125 tokens at KVM=2800000000 SEQS=1, 128,687 -> 209,129 in the production profile
+(MODE=mtp K=4, LM screen, vision, 8 sequences). Next-token NLL over three 100k-token texts (English, Italian,
+code), against a bf16 cache: fp8 +0.0007, NVFP4 +0.0022. Speed at 1 to 8 streams as with fp8 (within run-to-run
+noise); with a 12k-token prompt 115 against 118 tok/s and 1.53 against 1.46 s to the first token.
+
+Kind: feature
+What: `--kv-cache-dtype nvfp4` on sm_80/sm_86 (qwen4/serve.sh `KV=nvfp4`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from 4dfd309 (qsa-nvfp4-sm86); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qsa.py
+index 725527a..9343c5e 100644
+--- a/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -312,6 +312,230 @@
+             tl.extra.cuda.gdc_launch_dependents()
+ 
+ 
++@triton.jit
++def _e2m1_fp16(nibble):
++    """fp16 of an E2M1 nibble times 2^-14, exact for all 16 codes: the three magnitude bits go to fp16
++    bits 11..9 (low exponent bits and the top mantissa bit, so 0.5 lands on the subnormal 2^-15), the sign to bit 15."""
++    bits = ((nibble & 7) << 9) | ((nibble & 8) << 12)
++    return bits.to(tl.uint16).to(tl.float16, bitcast=True)
++
++
++@triton.jit
++def _e4m3_fp16(code):
++    """fp16 of a positive E4M3 scale byte, exact (2^-9..448 are normal fp16): bits 6..0 to fp16 bits
++    13..7 give the value times 2^-8."""
++    bits = (code.to(tl.int32) & 0x7F) << 7
++    return (bits.to(tl.uint16).to(tl.float16, bitcast=True) * 256.0).to(tl.float16)
++
++
++@triton.jit(
++    do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
++    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
++)
++def _qsa_sparse_paged_gqa_splitk_nvfp4_kernel(
++    q_ptr,
++    k_cache_ptr,
++    v_cache_ptr,
++    indices_ptr,
++    positions_or_counts_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    partial_output_ptr,
++    partial_lse_ptr,
++    output_ptr,
++    softmax_scale,
++    output_scale,
++    output_gate_ptr,
++    stride_q_row,
++    stride_q_head,
++    stride_k_block,
++    stride_k_token,
++    stride_k_head,
++    stride_v_block,
++    stride_v_token,
++    stride_v_head,
++    stride_indices_row,
++    stride_counts,
++    stride_table_req,
++    stride_output_row,
++    stride_output_head,
++    stride_output_gate_row,
++    stride_output_gate_head,
++    num_rows,
++    num_cache_blocks,
++    num_requests,
++    TOPK: tl.constexpr,
++    BLOCK_TOPK: tl.constexpr,
++    COMPRESS_RATIO: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    NUM_QUERY_HEADS: tl.constexpr,
++    NUM_SPLITS: tl.constexpr,
++    NUM_TILES: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
++    launch_pdl: tl.constexpr = False,
++) -> None:
++    """_qsa_sparse_paged_gqa_splitk_kernel over QAT NVFP4 rows (HEAD_DIM/2 bytes of E2M1 pairs, then
++    HEAD_DIM/16 E4M3 scales of 16 values each) without FP8/FP4 hardware. A byte holds dims 2i (low nibble) and
++    2i+1 (high nibble), so K, V, Q and the output are handled as even and odd halves: QK^T is two dots, PV two
++    accumulators, and no nibble interleave is needed. K and V decode to fp16 x 2^-14 exactly; the host folds 2^14
++    into softmax_scale and output_scale."""
++    row = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    split_id = tl.program_id(2)
++    if launch_pdl:
++        tl.extra.cuda.gdc_wait()
++    request = tl.load(token_to_req_ptr + row)
++    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
++
++    if PHYSICAL_BLOCK_STRIDE:
++        valid_count = tl.load(positions_or_counts_ptr + row * stride_counts)
++    else:
++        position = tl.load(positions_or_counts_ptr + row * stride_counts)
++        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++
++    HALF: tl.constexpr = HEAD_DIM // 2
++    GROUPS: tl.constexpr = HEAD_DIM // 16
++    head_offsets = tl.arange(0, BLOCK_M)
++    half_offsets = tl.arange(0, HALF)
++    group_offsets = tl.arange(0, GROUPS)
++    column_offsets = tl.arange(0, BLOCK_N)
++    first_head = kv_head * GROUP_SIZE
++    head_mask = head_offsets[:, None] < GROUP_SIZE
++    q_rows = q_ptr + row * stride_q_row + (first_head + head_offsets[:, None]) * stride_q_head
++    q_even = tl.load(q_rows + 2 * half_offsets[None, :], mask=head_mask, other=0.0).to(tl.float16)
++    q_odd = tl.load(q_rows + 2 * half_offsets[None, :] + 1, mask=head_mask, other=0.0).to(tl.float16)
++
++    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
++    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    acc_even = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
++    acc_odd = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
++    score_scale = softmax_scale * 1.4426950408889634
++
++    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
++
++    for tile in range(split_id, tile_end, NUM_SPLITS):
++        columns = tile * BLOCK_N + column_offsets
++        if PHYSICAL_BLOCK_STRIDE:
++            selected_token = tl.load(
++                indices_ptr + row * stride_indices_row + columns,
++                mask=columns < TOPK,
++                other=-1,
++            )
++        else:
++            selected_token = qsa_selected_tokens(
++                indices_ptr + row * stride_indices_row,
++                position,
++                columns,
++                BLOCK_TOPK,
++                COMPRESS_RATIO,
++            )
++        safe_token = tl.maximum(selected_token, 0)
++        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
++        if PHYSICAL_BLOCK_STRIDE:
++            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
++            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
++            valid &= page_offset < PAGE_SIZE
++        else:
++            selected_page = safe_token // PAGE_SIZE
++            page_offset = safe_token % PAGE_SIZE
++            valid &= selected_page < PAGE_TABLE_WIDTH
++            physical_page = tl.load(
++                block_table_ptr
++                + safe_request * stride_table_req
++                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
++                mask=valid,
++                other=-1,
++            )
++        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++
++        k_rows = (
++            k_cache_ptr
++            + safe_page[None, :] * stride_k_block
++            + page_offset[None, :] * stride_k_token
++            + kv_head * stride_k_head
++        )
++        k_packed = tl.load(k_rows + half_offsets[:, None], mask=valid[None, :], other=0).to(tl.int32)
++        # One load per scale byte ([HEAD_DIM/16, BLOCK_N]), widened to the 8 packed bytes it covers in registers:
++        # a load indexed d // 8 issued HALF single-byte loads a column, more than the FP8 row itself.
++        k_scale16 = _e4m3_fp16(tl.load(k_rows + HALF + group_offsets[:, None], mask=valid[None, :], other=0))
++        k_scale = tl.reshape(tl.broadcast_to(k_scale16[:, None, :], (GROUPS, 8, BLOCK_N)), (HALF, BLOCK_N))
++        scores = tl.dot(q_even, _e2m1_fp16(k_packed & 15) * k_scale)
++        scores = tl.dot(q_odd, _e2m1_fp16(k_packed >> 4) * k_scale, acc=scores)
++
++        v_rows = (
++            v_cache_ptr
++            + safe_page[:, None] * stride_v_block
++            + page_offset[:, None] * stride_v_token
++            + kv_head * stride_v_head
++        )
++        v_packed = tl.load(v_rows + half_offsets[None, :], mask=valid[:, None], other=0).to(tl.int32)
++        v_scale16 = _e4m3_fp16(tl.load(v_rows + HALF + group_offsets[None, :], mask=valid[:, None], other=0))
++        v_scale = tl.reshape(tl.broadcast_to(v_scale16[:, :, None], (BLOCK_N, GROUPS, 8)), (BLOCK_N, HALF))
++
++        scores *= score_scale
++        scores = tl.where(valid[None, :], scores, -1.0e20)
++        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
++        alpha = tl.math.exp2(max_value - next_max)
++        probabilities = tl.where(
++            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
++        )
++        p16 = probabilities.to(tl.float16)
++        acc_even = tl.dot(p16, _e2m1_fp16(v_packed & 15) * v_scale, acc=acc_even * alpha[:, None])
++        acc_odd = tl.dot(p16, _e2m1_fp16(v_packed >> 4) * v_scale, acc=acc_odd * alpha[:, None])
++        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
++        max_value = next_max
++
++    has_values = normalizer > 0
++    inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
++    out_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
++    out_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
++    even_dims = 2 * half_offsets[None, :]
++    if NUM_SPLITS == 1:
++        out_rows = (
++            output_ptr
++            + row * stride_output_row
++            + (first_head + head_offsets[:, None]) * stride_output_head
++        )
++        gate_rows = (
++            output_gate_ptr
++            + row * stride_output_gate_row
++            + (first_head + head_offsets[:, None]) * stride_output_gate_head
++        )
++        # Same BF16 attention-output rounding before the FP32 gate as the stock kernel.
++        gate_even = tl.load(gate_rows + even_dims, mask=head_mask, other=0.0).to(tl.float32)
++        gate_odd = tl.load(gate_rows + even_dims + 1, mask=head_mask, other=0.0).to(tl.float32)
++        out_even = out_even.to(output_ptr.dtype.element_ty).to(tl.float32) * tl.sigmoid(gate_even)
++        out_odd = out_odd.to(output_ptr.dtype.element_ty).to(tl.float32) * tl.sigmoid(gate_odd)
++        tl.store(out_rows + even_dims, out_even, mask=head_mask)
++        tl.store(out_rows + even_dims + 1, out_odd, mask=head_mask)
++    else:
++        partial_lse = tl.where(
++            has_values,
++            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
++            -float("inf"),
++        )
++        partial_row = (split_id * num_rows + row).to(tl.int64)
++        partial_rows = (
++            partial_output_ptr
++            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None]) * HEAD_DIM
++        )
++        tl.store(partial_rows + even_dims, out_even, mask=head_mask)
++        tl.store(partial_rows + even_dims + 1, out_odd, mask=head_mask)
++        tl.store(
++            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
++            partial_lse,
++            mask=head_offsets < GROUP_SIZE,
++        )
++        if launch_pdl:
++            tl.extra.cuda.gdc_launch_dependents()
++
++
+ @triton.jit(do_not_specialize=["num_rows"])
+ def _qsa_merge_splitk_kernel(
+     partial_output_ptr,
+@@ -726,8 +950,10 @@
+     positions: torch.Tensor | None = None,
+     compress_ratio: int = 0,
+     valid_counts: torch.Tensor | None = None,
++    nvfp4: bool = False,
+ ) -> torch.Tensor:
+-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
++    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches
++    (or QAT NVFP4 rows with `nvfp4=True`: BF16 query, no scales).
+ 
+     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
+     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
+@@ -767,13 +993,19 @@
+         assert q.device == positions.device and positions.stride(0) == 1
+     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
+         raise ValueError("QSA valid counts must be one int32 count per query")
+-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
++    row_width = q.shape[2] // 2 + q.shape[2] // 16 if nvfp4 else q.shape[2]
++    if row_width != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+         raise ValueError("QSA sparse attention requires valid grouped-query heads")
+     head_dim = q.shape[2]
+     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
+     assert k_cache.dtype == v_cache.dtype
+     is_fp8 = k_cache.dtype != torch.bfloat16
+-    if is_fp8:
++    if nvfp4:
++        # K and V decode to their value x 2^-14 (see the NVFP4 kernel).
++        assert k_cache.dtype == torch.uint8 and q.dtype == torch.bfloat16
++        softmax_scale = head_dim**-0.5 * 16384.0
++        output_scale = 16384.0
++    elif is_fp8:
+         assert k_scale is not None and v_scale is not None
+         # Host pre-multiply: fold the K dequant scale into the attention scale
+         # and pass V's dequant scale as the kernel's output scale.
+@@ -814,7 +1046,7 @@
+     if not q.shape[0]:
+         return out
+ 
+-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
++    if not nvfp4 and valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
+         q.shape[0] * k_cache.shape[2], k_cache.dtype
+     ):
+         assert positions is not None
+@@ -847,6 +1079,7 @@
+         positions=positions,
+         compress_ratio=compress_ratio,
+         valid_counts=valid_counts,
++        nvfp4=nvfp4,
+     )
+ 
+ 
+@@ -866,6 +1099,7 @@
+     positions: torch.Tensor | None,
+     compress_ratio: int,
+     valid_counts: torch.Tensor | None,
++    nvfp4: bool = False,
+ ) -> torch.Tensor:
+     """The split-K kernel (and merge) at _select_config's config."""
+     is_fp8 = k_cache.dtype != torch.bfloat16
+@@ -884,6 +1118,13 @@
+     block_n, partial_warps, num_tiles, num_splits = _select_config(
+         q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+     )
++    partial_stages = 2
++    if nvfp4 and use_prefill_config and not (_is_sm120() or _is_sm90() or _is_sm100()):
++        # NVFP4 prefill on RTX 3060, 1,024 rows: 128 / 4 warps / 1 stage 3.16 ms against the table's
++        # 64 / 2 / 2 4.23 ms at 200K (FP8 3.05 ms); also best at 36K and 490K (bench_sweep.py, 2026-12-06).
++        block_n, partial_warps, partial_stages = 128, 4, 1
++        num_tiles = triton.cdiv(selection_width, block_n)
++        num_splits = 1
+ 
+     # Split=1 writes output directly and compiles out all workspace accesses.
+     if num_splits == 1:
+@@ -904,7 +1145,12 @@
+     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
+     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
+     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+-    _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
++    kernel = (
++        _qsa_sparse_paged_gqa_splitk_nvfp4_kernel
++        if nvfp4
++        else _qsa_sparse_paged_gqa_splitk_kernel
++    )
++    kernel[partial_grid](
+         q,
+         k_cache,
+         v_cache,
+@@ -952,7 +1198,7 @@
+         if physical_indices
+         else 0,
+         num_warps=partial_warps,
+-        num_stages=2,
++        num_stages=partial_stages,
+         launch_pdl=use_pdl,
+     )
+     if num_splits == 1:
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py b/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+index 8d2842d..deafc6a 100644
+--- a/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+@@ -20,17 +20,52 @@
+ 
+ 
+ @triton.jit
+-def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
++def _e4m3_rne_code(v):
++    """E4M3 code of a positive fp32 in [2**-9, 448], round to nearest
++    even, in integer arithmetic (Triton has no fp8e4nv conversion below sm_89)."""
++    bits = v.to(tl.int32, bitcast=True)
++    exp = (bits >> 23) & 0xFF
++    mant = bits & 0x7FFFFF
++    r = mant >> 20
++    rem = mant & 0xFFFFF
++    up = (rem > 0x80000) | ((rem == 0x80000) & ((r & 1) == 1))
++    r = r + up.to(tl.int32)
++    code_norm = ((exp - 120 + (r >> 3)) << 3) | (r & 7)
++    t = v * 512.0
++    m = tl.floor(t)
++    f = t - m
++    mi = m.to(tl.int32)
++    mi = mi + ((f > 0.5) | ((f == 0.5) & ((mi & 1) == 1))).to(tl.int32)
++    return tl.where(exp >= 121, code_norm, mi)
++
++
++@triton.jit
++def _e4m3_decode(code):
++    """fp32 value of an E4M3 code (sign bit ignored: scales are positive)."""
++    c = code.to(tl.int32) & 0x7F
++    e = c >> 3
++    m = c & 7
++    normal = (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True)
++    return tl.where(e == 0, m.to(tl.float32) * (1.0 / 512.0), normal)
++
++
++@triton.jit
++def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr, HAS_FP8: tl.constexpr = True):
+     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
+     abs_x = tl.abs(groups)
+     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
+-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
+-    scale_bytes = tl.where(
+-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
+-    ).to(tl.uint8)
++    if HAS_FP8:
++        scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
++        scale_bytes = tl.where(
++            amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
++        ).to(tl.uint8)
++        s = scale.to(tl.float32)[:, None]
++    else:
++        scale_code = _e4m3_rne_code(tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0))
++        scale_bytes = tl.where(amax < float("inf"), scale_code, 0x7F).to(tl.uint8)
++        s = _e4m3_decode(scale_code)[:, None]
+     # Scaled midpoints and alternating comparisons give round-to-nearest-even
+     # without division rounding a value to the wrong side of a tie.
+-    s = scale.to(tl.float32)[:, None]
+     code = (
+         (abs_x > 0.25 * s).to(tl.int32)
+         + (abs_x >= 0.75 * s).to(tl.int32)
+@@ -60,6 +95,7 @@
+     num_blocks,
+     PAGE_SIZE: tl.constexpr,
+     HEAD_DIM: tl.constexpr,
++    HAS_FP8: tl.constexpr = True,
+ ):
+     row = tl.program_id(0)
+     head = tl.program_id(1)
+@@ -81,7 +117,7 @@
+         + (slot % PAGE_SIZE) * stride_token
+         + head * stride_head
+     )
+-    _store_qat_row(dst, x, HEAD_DIM)
++    _store_qat_row(dst, x, HEAD_DIM, HAS_FP8)
+ 
+ 
+ def qsa_store_nvfp4_cache(
+@@ -99,6 +135,7 @@
+         cache.shape[0],
+         PAGE_SIZE=cache.shape[1],
+         HEAD_DIM=rows.shape[2],
++        HAS_FP8=current_platform.has_device_capability(89),
+         num_warps=4,
+     )
+ 
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_prepare.py b/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+index 66f4e9a..e477243 100644
+--- a/models/qwen4_exp/nvidia/ops/qsa_prepare.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+@@ -192,6 +192,7 @@
+     MAIN_D: tl.constexpr,
+     MAIN_PAGE_SIZE: tl.constexpr,
+     MAIN_NVFP4: tl.constexpr,
++    MAIN_HAS_FP8: tl.constexpr = True,
+     launch_pdl: tl.constexpr = False,
+ ):
+     if launch_pdl:
+@@ -261,9 +262,14 @@
+                     key = tl.where(
+                         dims < HALF, lower, tl.where(dims < 2 * HALF, upper, y)
+                     )
+-                    _store_qat_row(dst, key.to(tl.bfloat16).to(tl.float32), MAIN_D)
+                     _store_qat_row(
+-                        dst + MAIN_D // 2 + MAIN_D // 16, v.to(tl.float32), MAIN_D
++                        dst, key.to(tl.bfloat16).to(tl.float32), MAIN_D, MAIN_HAS_FP8
++                    )
++                    _store_qat_row(
++                        dst + MAIN_D // 2 + MAIN_D // 16,
++                        v.to(tl.float32),
++                        MAIN_D,
++                        MAIN_HAS_FP8,
+                     )
+                 else:
+                     _store_rotated(dst, y, o1, o2, main_k_scale)
+@@ -696,6 +702,7 @@
+         MAIN_HK=num_main_kv_heads,
+         MAIN_D=main_head_dim,
+         MAIN_NVFP4=main_nvfp4,
++        MAIN_HAS_FP8=current_platform.has_device_capability(89),
+         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
+         launch_pdl=use_pdl,
+         num_warps=1,
+diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
+index 3e26392..63857ea 100644
+--- a/models/qwen4_exp/nvidia/qsa.py
++++ b/models/qwen4_exp/nvidia/qsa.py
+@@ -449,7 +449,9 @@
+             if head_size != 256:
+                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
+             cap = current_platform.get_device_capability()
+-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
++            # sm_80/sm_86 read NVFP4 in the Triton split-K kernel (integer E4M3/E2M1
++            # decode); FlashInfer's NVFP4 QSA needs sm_89+.
++            if cap is None or cap < (8, 0) or cap.major not in (8, 9, 10):
+                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
+         self.cache_head_size = (
+             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+@@ -559,6 +561,25 @@
+                     force_single_query=layer.indexer.skip_topk,
+                 )
+                 return output
++            if not current_platform.has_device_capability(89):
++                # sm_80/sm_86: the Triton split-K kernel decodes NVFP4 (qsa-nvfp4-sm86)
++                from .ops.qsa import qsa_sparse_paged_attention
++
++                qsa_sparse_paged_attention(
++                    query,
++                    key_cache,
++                    value_cache,
++                    block_indices,
++                    attn_metadata.block_table,
++                    token_to_req,
++                    use_prefill_config,
++                    out,
++                    output_gate=output_gate.contiguous(),
++                    positions=positions,
++                    compress_ratio=layer.indexer.compress_ratio,
++                    nvfp4=True,
++                )
++                return output
+             qsa_nvfp4_paged_attention(
+                 query,
+                 key_cache,
