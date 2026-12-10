@@ -48,4 +48,5 @@ spec-lookup-places.patch
 hisparse-sm86-mtp-slice.patch
 gdn-replay-host-kv.patch
 hisparse-pass-count.patch
+hisparse-host-alloc.patch
 xgrammar-unique-items.patch

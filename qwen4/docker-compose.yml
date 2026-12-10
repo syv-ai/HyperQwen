@@ -55,6 +55,7 @@ services:
       - HQ_MOE_SHARE
       - HQ_MOE_MANAGED
       - HOST_KV
+      - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8
       - HQ_LM_SCREEN
       - HQ_W4
