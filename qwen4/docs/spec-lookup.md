@@ -40,7 +40,8 @@ of the 200 GSM8K answers did. The same problems get solved within one: 152 of 16
 `MODE=dflash`, 152 and 151 in `MODE=mtp`; 196 of 200 both ways in `MODE=dflash`, 194 in `MODE=mtp`.
 
 Two requests at a time that both copy the 220 lines get 1,244 and 1,367 tok/s in `MODE=dflash` (1,314 and 1,170
-in `MODE=mtp`).
+in `MODE=mtp`). With the settings for long requests (`MML=32768`, below) a file of 1,100 lines and 8,567 tokens
+comes back at 2,081 tok/s in `MODE=dflash` and 2,012 in `MODE=mtp`, and with the rename at 1,923 and 1,831.
 
 ## What it does
 
@@ -72,14 +73,20 @@ every request in it is copying.
   such pages whatever its length, so the same `KVM` holds fewer tokens. The default 700 MB hold 12,101 tokens in
   `MODE=mtp` and 10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`), which is still the two requests of
   4,096 tokens the modes ship with; at `MML=8192` it is 19,721 and 17,625 (37,281 and 29,239). `KCOPY=24` gives
-  most of it back (30,996 and 24,401 at `MML=8192`), `LOOKUP=0` all of it; a larger `KVM` buys it instead.
+  most of it back (30,996 and 24,401 at `MML=8192`), `LOOKUP=0` all of it; a larger `KVM` buys it instead. The
+  settings for long requests hold 90,415 tokens in `MODE=mtp` (`MML=32768 SEQS=4 KVM=1600000000`) and 83,558 in
+  `MODE=dflash` (`MML=32768 KVM=1500000000`), and one request of 163,840 tokens still fits in `MODE=mtp`
+  (`MML=163840 SEQS=1 KVM=2200000000`: 167,936 tokens, 175,400 with `KCOPY=24`).
 - **Card memory.** 0.33 to 0.36 GiB more than without it (the CUDA graphs of the two row counts and the buffers
   of a 64-row step).
 - **Start.** 4 to 7 s longer (the same graphs).
 - **Prefix caching** (`--enable-prefix-caching`) caches whole pages of a prompt, and a page now holds 784 tokens
   in `MODE=mtp` and 864 in `MODE=dflash` (256 and 272 with `LOOKUP=0`): a prompt that is asked again reuses its
   first pages and reads at most that many tokens again. The 220-line request sent a second time starts its
-  answer after 0.2 s instead of 0.6.
+  answer after 0.2 s instead of 0.6. The flag keeps a page of recurrent state for every page of a prompt, at
+  the size above: with it the settings for long requests hold 56,772 tokens in `MODE=mtp` and 54,494 in
+  `MODE=dflash`, which is one request of 32,768 tokens and what the cache keeps of the one before (79,389 and
+  73,361 with `KCOPY=24`).
 
 ## Settings
 

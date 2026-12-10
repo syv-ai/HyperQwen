@@ -17,7 +17,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 692 tok/s against 589), slower on prose (208 against 230) |
 | long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](long-contexts.md)) Past 320k tokens: `HOST_KV=11` in front of the `conc` line keeps the context's K/V in 11 GiB of host memory, for one request of up to 1M tokens (a 1M-token prompt starts to answer after 295 s) |
-| a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (18% in `MODE=mtp` with `MML=32768 SEQS=4 KVM=1700000000`), and `MODE=conc` refuses it: see [Serving](#serving) |
+| a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (with the settings for long prompts above it holds 56,772 tokens in `MODE=mtp` instead of 90,415, and 54,494 instead of 83,558 in `MODE=dflash`; 79,389 and 73,361 with `KCOPY=24`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
@@ -135,11 +135,15 @@ What the recipe sets, and why:
   the earlier prompt, not the earlier answer, and the extra state blocks per request cost about 10% of the KV cache
   (112,646 instead of 125,850 tokens at `SEQS=8 KVM=1700000000 K=2 ADAPT=0`). `repeat_check.py` then sees the first run of a
   prompt longer than one GDN block (192 tokens at K=2, 256 at K=8) differ in its logprobs from the cached runs (the text does not).
-  On the 3090 at the launcher's 1 to 8 drafts (`MML=32768 SEQS=4 KVM=1700000000`) the cost is 18% (100,525 instead
-  of 122,710 tokens), a 26k-token prompt answers after 0.12-0.13 s cached and 5.0-5.9 s cold, and
+  On the 3090 at the launcher's 1 to 8 drafts (`MML=32768 SEQS=4 KVM=1700000000`, `LOOKUP=0`) the cost is 18%
+  (100,525 instead of 122,710 tokens), a 26k-token prompt answers after 0.12-0.13 s cached and 5.0-5.9 s cold, and
   `overlap_check.py` flags none of 26 answers while 142k of 202k prompt tokens come from the cache. A long
   prompt's cached answer can be worded differently from its cold one, which is the answer of a boot without the
   flag: the 26k-token prompt returns its three planted codes either way, as a numbered list when cached.
   `MODE=dflash` takes the flag too (`MML=16384 KVM=1200000000`: QA 65/65, none of 10 answers flagged, a 12k-token
   prompt after 0.27 s instead of 3.2 s, and on a cached prompt past its window the drafter has 0.40-0.49 of its
-  drafts kept). With Docker the flag follows `serve`, or goes in `SERVE_ARGS` with compose.
+  drafts kept). With `spec-lookup` a page is three times the size, and the cache keeps a page of recurrent state
+  for every page of a prompt: `MML=32768 SEQS=4 KVM=1600000000` then holds 56,772 tokens with the flag and 90,415
+  without it (79,389 with `KCOPY=24`), `MODE=dflash` with `MML=32768 KVM=1500000000` 54,494 and 83,558 (73,361),
+  and with `MML=16384 KVM=1200000000` 27,232. With Docker the flag follows `serve`, or goes in `SERVE_ARGS` with
+  compose.
