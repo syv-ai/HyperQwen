@@ -35,13 +35,14 @@ two kernels and the scheduler's look at its text, 0.02 to 0.06 ms a step: the bo
 prompts.
 
 A draft is kept only where it is the target's own token, so the lookup changes how fast an answer comes and not
-what the model writes: each of the copy tasks came back with the same lines with it and without, except the one
-with the new `if` in `MODE=dflash`, where the model indents a different stretch. As with any other number of
-drafts in a step, an answer can part from the `LOOKUP=0` run's where the model is undecided between two tokens,
-because a row's logits move a little with how the tokens before it were grouped into steps: 21 of the 164
-HumanEval answers and 2 of the 200 GSM8K answers did in `MODE=dflash`, 20 and 2 in `MODE=mtp`. In the three
-that part where a step of one row has the two tokens furthest apart, every token of both runs was the best of
-the step that kept it. The same problems get solved within one: 152 of 164 with it and 153 without in
+what the model writes: each of the copy tasks came back with the same lines of its source with it and without,
+except the one with the new `if` in `MODE=dflash`, where the model indents a different stretch. (What the quote
+task writes behind its quote is new text, and differs between two runs like any other answer.) As with any
+other number of drafts in a step, an answer can part from the `LOOKUP=0` run's where the model is undecided
+between two tokens, because a row's logits move a little with how the tokens before it were grouped into steps:
+21 of the 164 HumanEval answers and 2 of the 200 GSM8K answers did in `MODE=dflash`, 20 and 2 in `MODE=mtp`. In
+the three that part where a step of one row has the two tokens furthest apart, every token of both runs was the
+best of the step that kept it. The same problems get solved within one: 152 of 164 with it and 153 without in
 `MODE=dflash`, 152 and 151 in `MODE=mtp`; 196 of 200 both ways in `MODE=dflash`, 194 in `MODE=mtp`.
 
 Two requests at a time that both copy the 220 lines get 1,244 and 1,367 tok/s in `MODE=dflash` (1,314 and 1,170
