@@ -17,8 +17,8 @@
 # SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
-# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md);
-# extra arguments go to `vllm serve`.
+# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
+# HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced); extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}

@@ -63,6 +63,7 @@ services:
       - HQ_DFLASH_W8
       - HQ_DFLASH_SCREEN
       - HQ_ATTN_BLOCK
+      - HQ_UNIQUE_ITEMS
       - VLLM_API_KEY
       - HF_TOKEN
     volumes:
