@@ -18,7 +18,9 @@
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
-# HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced); extra arguments go to `vllm serve`.
+# HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
+# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free);
+# extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
@@ -38,6 +40,48 @@ case "$HOST_KV" in
   ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
 esac
 HOST_KV=$((10#$HOST_KV))
+
+# low-ram: the engine keeps the model's n-gram table in pinned host memory, 33 GB of it, so a server takes 37 GB
+# of the host and 48 with HOST_KV=11. LOW_RAM=1 reads the table from the checkpoint's files instead: 4 GB of the
+# host (15 with HOST_KV=11) and the same answers, 8% slower with one stream and 14% with 96, and a long prompt is
+# read 23% slower (docs/serving.md). LOW_RAM=0 keeps the table in memory. Unset, the disk is taken when the host
+# has less memory free than the table in memory needs with the first start's compile: 42 GiB and HOST_KV.
+free_gib() {  # the host memory a server can have, in whole GiB; nothing where it cannot be read
+  local a lim cur stat cache c=${HQ_CGROUP:-/sys/fs/cgroup}
+  a=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' "${HQ_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
+  # a container's limit: cgroup v2, then v1 (whose "no limit" is a number near 2^63). What the group has in use
+  # counts without its page cache, which the kernel gives back: a container that has read a checkpoint stands at
+  # its limit and has most of it free.
+  if [ -r "$c/memory.max" ]; then
+    lim=$(cat "$c/memory.max" 2>/dev/null || true); cur=$(cat "$c/memory.current" 2>/dev/null || true)
+    stat=$c/memory.stat
+  else
+    lim=$(cat "$c/memory/memory.limit_in_bytes" 2>/dev/null || true)
+    cur=$(cat "$c/memory/memory.usage_in_bytes" 2>/dev/null || true); stat=$c/memory/memory.stat
+  fi
+  case "$lim" in ''|*[!0-9]*|???????????????????*) echo "$a"; return 0 ;; esac   # "max", nothing, 19 digits or more
+  case "$cur" in ''|*[!0-9]*) cur=0 ;; esac
+  cache=$(awk '$1 == "inactive_file" || $1 == "active_file" { own += $2 }
+               $1 == "total_inactive_file" || $1 == "total_active_file" { all += $2; tot = 1 }
+               END { printf "%d", (tot ? all : own) / 1048576 }' "$stat" 2>/dev/null || true)
+  case "$cache" in ''|*[!0-9]*) cache=0 ;; esac
+  cur=$(( cur / 1048576 - cache )); [ "$cur" -ge 0 ] || cur=0
+  lim=$(( (lim / 1048576 - cur) / 1024 )); [ "$lim" -ge 0 ] || lim=0
+  if [ -z "$a" ] || [ "$lim" -lt "$a" ]; then a=$lim; fi
+  echo "$a"
+}
+case "${LOW_RAM:-auto}" in
+  0|1) ;;
+  auto)
+    LOW_RAM=0; have=$(free_gib); need=$(( 42 + HOST_KV ))
+    if [ -n "$have" ] && [ "$have" -lt "$need" ]; then
+      LOW_RAM=1
+      echo "[qwen4] $have GiB of host memory free, and the n-gram table in memory needs $need: it is read from the" \
+           "disk (LOW_RAM=1: the same answers, 8% slower with one stream, 14% with 96). LOW_RAM=0 keeps it in memory." >&2
+    fi ;;
+  *) echo "LOW_RAM=$LOW_RAM: 1 (the n-gram table from the disk), 0 (in host memory); unset: by the host's free memory" >&2
+     exit 2 ;;
+esac
 
 # FlashInfer compiles its sampling module on the first boot with the nvcc of CUDA_HOME or CUDA_PATH, else the first
 # one on PATH, and passes --compress-mode=size. An nvcc that predates the option stops the boot with "nvcc fatal :
@@ -93,6 +137,7 @@ common=(--served-model-name qwen4 --language-model-only --trust-remote-code --re
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
         --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
+[ "$LOW_RAM" = 1 ] && common+=(--engram-config.disk_offload=true)
 # tool calling: the parser has to match the call format of the checkpoint's chat template
 [ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
 
