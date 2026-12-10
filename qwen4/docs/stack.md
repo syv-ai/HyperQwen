@@ -76,6 +76,7 @@ re-export and may be edited; the hunks may not.
 | gdn-replay-host-kv | PR #517: the replay ring counts in the GDN state's size where the tier's KV layout sizes it from the model's config, so `MODE=mtp` keeps `HQ_GDN_REPLAY=1` with `HOST_KV`, also with prefix caching | - |
 | hisparse-pass-count | a step's tokens go to that kernel in runs of as many as one launch takes, read and written in place: a step of n tokens is ceil(n / 4) launches (n / 3 with 7 or 8 drafts) of 0.5 ms, where every step of more than one run paid the launches of the longest step | - |
 | hisparse-host-alloc | issue #531: HiSparse's kernels read the host pool through its host address, and under WSL2 a kernel cannot read memory pinned with `cudaHostRegister` that way, so the first request with `HOST_KV` ended in an illegal memory access. Where the device says so (`cudaDevAttrCanUseHostPointerForRegisteredMem` is 0) the pool comes from `cudaHostAlloc`, in the same size; elsewhere nothing changes | `HQ_HOST_ALLOC` (unset: by the device; 1: always; 0: never) |
+| xgrammar-unique-items | a `json_schema` with `uniqueItems` goes to xgrammar, which ignores the key, instead of to guidance, which has no `uniqueItems` either and rejects Qwen4's tokenizer (HTTP 400). Opt-in, the uniqueness is not enforced | `HQ_UNIQUE_ITEMS` (0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer

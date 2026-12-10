@@ -48,7 +48,7 @@ request at a time, greedy summaries of 600 tokens:
 | in front of the serve line | prompt tokens | first token after | decode | most of the card's 24,576 MiB in use |
 |---|---|---|---|---|
 | `HOST_KV=11`, `MODE=conc` | 300k / 500k / 1,000k | 58 / 113 / 295 s | 154 / 148 / 129 tok/s | 23,552 MiB |
-| `HOST_KV=6`, `MODE=mtp` (up to 524,288 tokens) | 300k / 500k | 63 / 124 s | 215 / 211 tok/s | 23,574 MiB |
+| `HOST_KV=6`, `MODE=mtp` (up to 524,288 tokens) | 300k / 500k | 63 / 124 s | 234 / 216 tok/s | 23,584 MiB |
 
 A 1M-token prompt starts to answer after 295 s where `HQ_MOE_MANAGED=1` (below) takes 825, and is then decoded at
 129 tok/s instead of 27-35.
@@ -57,8 +57,10 @@ Twelve codes planted at even distances in the prompt, with the question for all 
 under their archives' names at 300k, 400k and 1M tokens in `MODE=conc` and at 300k and 400k in `MODE=mtp`.
 At 500k tokens ten of the twelve come back, and the two that are missing are the same with the tier in
 `MODE=conc` and with all of the K/V on the card (`HQ_MOE_MANAGED=1 MML=524288`: the same answer and the same
-log-probabilities, to the last bit). `MODE=mtp` returns eleven there, and ten with prefix caching. That miss is
-the model's on that text, not the tier's. The arithmetic QA is 65/65 in both modes with the tier.
+log-probabilities, to the last bit). `MODE=mtp` returned eleven there with up to 3 drafts a step (ten with
+prefix caching) and returns all twelve with the 6 it drafts now: a greedy answer changes with the draft limit
+where the model is undecided. Those misses are the model's on that text, not the tier's. The arithmetic QA is
+65/65 in both modes with the tier.
 
 The answers are the card's own. With the same chunk size, the log-probabilities of every token of an answer and
 of the five likeliest alternatives of each are the same to the last bit with the K/V on the card and with most
@@ -166,15 +168,16 @@ fell by 55 GiB while the container showed 42 GiB of its 46 GiB limit, and a 60 G
 services went into swap during the boot. Size the host by its free memory.
 
 A larger prefill chunk reads a prompt a little faster. With `--max-num-batched-tokens 4096` at the end of the
-serve line (`serve.sh` passes 1024) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
+serve line (`serve.sh` passed 1024 then) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
 prompt in `MODE=mtp` after 0.56-0.60 s instead of 0.67-0.82, and 0.56 GB less of the card stay free (0.66 GB in
 `MODE=mtp`); the NLL of the mixed eval set is 1.5643 against 1.5632. Measured again on the 3090 (2026-12-09,
 `MODE=mtp`): prompts of 1.5k / 2.5k / 3.5k tokens start to answer after 0.26 / 0.41 / 0.56 s instead of 0.32 /
 0.48 / 0.66, and with `MML=32768` an 8k-token prompt is read at 6,290 tok/s against 5,420-5,470 and a 26k-token one
 at 6,040-6,070 against 5,180-5,220, for 0.81 GB more of the card (22.8 of 24 GB in use; 23.0 in `MODE=dflash`
 before `dflash2-draft-fast` took 0.2 GB off its drafter, and the times are the same there). 2048 gives about
-half of that for 0.33 GB. 8192 does not fit next to the single-stream defaults: its first prompt runs out of
-memory and the engine stops.
+half of that for 0.33 GB, and `serve.sh` takes it at the single-stream defaults since 2026-12-10; with a larger
+`KVM` it stays at 1024 ([Serving](serving.md#the-recipe) has both measurements). 8192 does not fit next to the
+single-stream defaults: its first prompt runs out of memory and the engine stops.
 
 Several long prompts at once, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that
 `MODE=conc` takes without the GPTQ sidecar hold 173k tokens, `KVM=1600000000` holds 115k in `MODE=mtp`). Greedy chats of 256

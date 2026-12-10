@@ -20,6 +20,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (with the settings for long prompts above it holds 56,772 tokens in `MODE=mtp` instead of 90,415, and 54,494 instead of 83,558 in `MODE=dflash`; 79,389 and 73,361 with `KCOPY=24`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
+| `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
 
 Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
@@ -55,6 +56,21 @@ What the recipe sets, and why:
   same to the last bit with either block size (`repeat_check.py` with `COMPARE=`). The ring has a record for
   every draft row a step can have, so with the 63 rows of a step that copies (`KCOPY`, below) the block is 784
   tokens in `MODE=mtp` and 864 in `MODE=dflash`.
+- `--max-num-batched-tokens`: a prompt is read in chunks of 2048 tokens in `MODE=mtp` and `MODE=dflash` at the
+  mode's own KV cache size, of 1024 in `MODE=conc` (its KV cache takes what the card has) and with a larger `KVM`,
+  and of 4096 with `HOST_KV`. On the 3090 with the defaults, 2048 against 1024: a prompt of 1,500 / 2,500 / 3,500
+  tokens starts to answer after 0.27 / 0.45 / 0.62 s instead of 0.39 / 0.56 / 0.73 in `MODE=mtp`, and after 0.27 /
+  0.44 / 0.61 s instead of 0.38 / 0.56 / 0.72 in `MODE=dflash`, with 0.3 GB more of the card in use at the peak
+  (23,158 MiB against 22,864, and 23,264 against 23,000). The settings for long prompts leave less room. With
+  `MML=32768 SEQS=4 KVM=1600000000` the card is at 23,926 MiB and 2048 still fits (`--max-num-batched-tokens 2048`
+  at the end of the line: an 8k-token prompt starts after 1.40 s instead of 1.50 and a 26k one after 4.60 s
+  instead of 4.95, at 24,116 MiB). With `MML=163840 SEQS=1 KVM=2200000000` it is at 24,150 MiB and the first
+  request with 2048 runs out of memory. So the launcher keeps 1024 once `KVM` is above the mode's own.
+- PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
+  passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
+  defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
+  memory while decoding, and with `MML=163840 SEQS=1 KVM=2200000000` the server's first request failed for lack
+  of memory. vLLM refuses it next to a KV connector (`HOST_KV`).
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.

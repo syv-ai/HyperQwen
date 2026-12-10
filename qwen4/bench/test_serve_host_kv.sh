@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CPU test of what qwen4/serve.sh hands to `vllm serve` with and without HOST_KV (the host-memory KV tier for
-# long contexts): `vllm` is a stub that prints the KV layout of its environment and its arguments, so this needs
-# no GPU, model or network.
+# long contexts), and of its prefill chunk and allocator defaults: `vllm` is a stub that prints the KV layout and
+# allocator of its environment and its arguments, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_host_kv.sh
 set -u
@@ -9,7 +9,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/plain" "$T/w4"
 : > "$T/w4/w4_gptq.safetensors"   # a checkpoint with the GPTQ sidecar: the int4 GDN projections and 96 streams
-printf '#!/usr/bin/env bash\necho "layout=$VLLM_KV_CACHE_LAYOUT replay=${HQ_GDN_REPLAY-unset} screen=$HQ_LM_SCREEN argv: $*"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "layout=$VLLM_KV_CACHE_LAYOUT replay=${HQ_GDN_REPLAY-unset} screen=$HQ_LM_SCREEN argv: $* | alloc=${PYTORCH_CUDA_ALLOC_CONF-unset}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 connector() {  # the argument serve.sh adds for a pool of $1 GiB
   printf '%s' "--kv-transfer-config {\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$1}}"
@@ -22,7 +22,7 @@ run() {
   shift
   OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP \
-        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
+        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
         ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
 }
 check() {  # what, wanted, got
@@ -120,6 +120,33 @@ for bad in 1.5 -1 11GiB yes; do
   has "  with a message" "$OUT" "HOST_KV=$bad: whole GiB"
   hasnot "  and no server" "$OUT" "argv:"
 done
+
+# The prefill chunk: 2048 tokens with a drafter at the mode's own KV cache size, 1024 otherwise
+run MODE=mtp --
+has "MODE=mtp: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+for kvm in 700000000 500000000; do
+  run MODE=mtp KVM=$kvm --
+  has "  KVM=$kvm (not above the mode's own): 2048" "$OUT" "--max-num-batched-tokens 2048 "
+done
+run MODE=mtp MML=32768 SEQS=4 KVM=1600000000 --
+has "  a larger KV cache (the settings for long prompts): 1024, the card is nearly full there" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=mtp KVM=1G --
+has "  a KVM that is not a count of bytes: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=dflash DRAFT="$T/w4" --
+has "MODE=dflash: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+run MODE=dflash DRAFT="$T/w4" MML=32768 KVM=1500000000 --
+has "  a larger KV cache: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+run MODE=conc KVM=1000000000 --
+has "conc with a smaller KV cache: still 1024" "$OUT" "--max-num-batched-tokens 1024 "
+
+# The launcher leaves PyTorch's allocator alone (on the 3090 expandable segments brought 0.04 GB at the defaults,
+# cost 0.08 GB with the settings for long prompts and stopped the 163,840-token server at its first request); a
+# value of the environment reaches the server
+has "conc: no allocator setting" "$PLAIN" "alloc=unset"
+run MODE=mtp --
+has "MODE=mtp: no allocator setting" "$OUT" "alloc=unset"
+run MODE=mtp PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True --
+has "  one from the environment is kept" "$OUT" "alloc=expandable_segments:True"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]

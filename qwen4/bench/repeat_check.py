@@ -11,7 +11,7 @@ apart the two runs can pick differently and go on with different text: 11 of 400
 repository's docs, 6 at a tie and 5 at 0.125. That is printed as TIE with the distance and not counted, as long as
 the text-only run's token is within TIE (0.13) of the best one in the logprobs run. The prompts
 are 20 to 1300 tokens long: the MoE token sort changes kernel at 33 tokens, the int8 GEMMs at 17 and 65 rows, and a
-prompt above 1024 tokens is prefilled in two chunks. On a server with a context of 4096 tokens or more (MML=4096)
+prompt above the prefill chunk (1024 tokens in conc, 2048 with a drafter) is prefilled in two. On a server with a context of 4096 tokens or more (MML=4096)
 a prompt of 2863 tokens is added: past 2048 tokens of context the sparse attention selects 512 of the key
 blocks it has, and that selection has to repeat too (qsa-topk-order). OTHER=k sends an unrelated request before
 every k-th run. PORT as for serve.sh. Requests that run at the same time are not covered: what a request is

@@ -17,8 +17,8 @@
 # SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
-# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md);
-# extra arguments go to `vllm serve`.
+# host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
+# HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced); extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
@@ -91,7 +91,7 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 # picks FlashInfer's CUTLASS MoE and starts a long first-boot JIT build.
 common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
-        --max-num-batched-tokens "$([ "$HOST_KV" -gt 0 ] && echo 4096 || echo 1024)" --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
+        --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
 # tool calling: the parser has to match the call format of the checkpoint's chat template
 [ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
@@ -103,7 +103,7 @@ common=(--served-model-name qwen4 --language-model-only --trust-remote-code --re
 warm() {
   [ "${WARMUP:-1}" = 1 ] && [ -z "${HQ_HCOLLECT:-}" ] || return 0
   # $$ stays the server's pid: `exec vllm serve` below replaces this shell
-  ( PORT="${PORT:-8000}" python3 "$HERE/scripts/warmup.py" "$1" $$ & )
+  ( PORT="${PORT:-8000}" WARM_CHUNK=$nbt WARM_MML="${MML:-$mml}" python3 "$HERE/scripts/warmup.py" "$1" $$ & )
 }
 # mtp and dflash: how many tokens a step drafts follows how the request's last drafts were accepted (spec-adapt-k):
 # few on prose, where the target keeps 1.3 of eight MTP drafts, up to K on code and copies, where it keeps 4.7.
@@ -211,7 +211,18 @@ if [ "$HOST_KV" -gt 0 ]; then
   mml=$(( HOST_KV * per )); [ "$mml" -le "$top" ] || mml=$top
   seqs=1
 fi
-args=(--max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}" --kv-cache-memory "${KVM:-$kvm}")
+# Prefill chunk: 1024 tokens; 2048 with a drafter at the mode's own KV cache size, where a prompt of 1,500 to
+# 3,500 tokens starts to answer 15 to 30% sooner for 0.3 GB of the card (docs/serving.md). With a larger KV cache
+# (KVM, as the settings for long prompts give) the card is nearly full: at 163,840 tokens the first request with
+# 2048 runs out of memory. conc's KV cache takes the card too. 4096 with HOST_KV (docs/long-contexts.md).
+nbt=1024
+case "${KVM:-$kvm}" in
+  *[!0-9]*) ;;
+  *) [ "$MODE" = conc ] || [ "${KVM:-$kvm}" -gt "$kvm" ] || nbt=2048 ;;
+esac
+[ "$HOST_KV" -gt 0 ] && nbt=4096
+args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}"
+      --kv-cache-memory "${KVM:-$kvm}")
 [ "$HOST_KV" -gt 0 ] && args+=(--kv-transfer-config
   "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}")
 # With a drafter, a graph for every batch size a verify step can have. With HOST_KV the same list: vLLM derives
