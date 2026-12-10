@@ -128,6 +128,11 @@ What the recipe sets, and why:
   320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
   chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 6 drafts
   (`K`, at most 8; [Long contexts](long-contexts.md)).
+- `HOST_CHATS=<n>` (off; with `HOST_KV`, in `MODE=mtp`). The chats of the pool that left the card stay ready in
+  host memory: the index of the pool's tokens and two GDN states a chat, through vLLM's `OffloadingConnector`
+  next to the tier (`MultiConnector`, `PerGroupCPUOffloadingSpec`), with prefix caching on. Of twelve 40k-token
+  chats that take turns, one that comes back has its first token after 0.34 s instead of 7.1 s
+  ([Long contexts](long-contexts.md)).
 - `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
   here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
   on the first boot (RTX 5090 report).
