@@ -20,6 +20,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (with the settings for long prompts above it holds 56,772 tokens in `MODE=mtp` instead of 90,415, and 54,494 instead of 83,558 in `MODE=dflash`; 79,389 and 73,361 with `KCOPY=24`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
+| a host with less than 42 GB of free memory | nothing: `serve.sh` sees it, says so, and reads the model's n-gram table from the checkpoint's files instead of keeping it in memory. The server then takes 5 GiB of host memory instead of 37 and gives the same answers, about 10% slower with one stream and 15-20% with 96 ([`LOW_RAM`](#the-recipe); `LOW_RAM=0` in front keeps the table in memory, `LOW_RAM=1` takes the disk on any host) |
 | `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
 
@@ -66,6 +67,11 @@ What the recipe sets, and why:
   at the end of the line: an 8k-token prompt starts after 1.40 s instead of 1.50 and a 26k one after 4.60 s
   instead of 4.95, at 24,116 MiB). With `MML=163840 SEQS=1 KVM=2200000000` it is at 24,150 MiB and the first
   request with 2048 runs out of memory. So the launcher keeps 1024 once `KVM` is above the mode's own.
+  The chunk does not change how well a long prompt is read: over 344k tokens in windows of 4,095 the NLL per
+  token is 1.9601 with 1024-token chunks, 1.9608 with 2048 and 1.9604 with 4096 (2048 against 1024, window by
+  window: 0.0007 with a standard error of 0.0004). Single log-probs do move, by 0.1 nats on average, as with any
+  other grouping of a step, so a greedy answer to a prompt longer than the old chunk can be worded differently
+  than before; `--max-num-batched-tokens 1024` at the end of the line gives the old ones to the last digit.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
@@ -74,6 +80,28 @@ What the recipe sets, and why:
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
+- `LOW_RAM` (unset: by the host's free memory). The engine keeps the model's n-gram table in pinned host memory,
+  32 GiB, which makes a server 36.5 GiB of the host (48.5 with `HOST_KV=11`). `LOW_RAM=1` passes
+  `--engram-config.disk_offload=true`: the rows a step needs are read from the checkpoint's file, and the server
+  takes 4.5 GiB (5.8 in a first start, which compiles; 15.4 with `HOST_KV=11`). Unset, `serve.sh` takes the disk
+  when `MemAvailable`, or what a container's memory limit leaves, is below 42 GiB plus `HOST_KV`, and says so in
+  one line; `LOW_RAM=0` keeps the table in memory. The answers do not change: the gate's prompts give the same
+  tokens and log-probs to the last digit as the server with the table in memory, QA is 65/65, and a 300k-token
+  request returns the same 191 tokens. On the 3090 box (the checkpoint on an NVMe SSD), with the container held
+  to the free memory of a smaller host:
+
+  | free host memory | the table | one stream in `MODE=mtp`: prose / math / code | 96 streams in `MODE=conc` | a 300k-token prompt, `MODE=conc HOST_KV=11` |
+  |---|---|---|---|---|
+  | 63 GiB | in memory | 224 / 387 / 399 tok/s | 2,779-2,801 tok/s | first token after 58 s, then 149 tok/s |
+  | 24 GiB | disk | 206 / 310-345 / 361-365 | | 86 s, then 134 tok/s |
+  | 16 GiB | disk | 201 / 355 / 362 (a first start) | 2,300-2,327 | |
+  | 12 GiB | disk | 202 / 340 / 358 | | |
+  | 8 GiB | disk | 208 / 357 / 370 | | |
+
+  One of the two prose runs at 24 GiB read 154 tok/s. With `LOW_RAM=1` set by hand and the whole box's memory
+  free, so that the page cache holds the file, one stream costs the same (207-210 tok/s on prose against 228 in
+  the same minutes), 96 streams lose 14-15%, and the 300k-token prompt starts to answer after 75 s. A slower disk
+  than an NVMe SSD was not measured.
 - `HQ_LM_SCREEN=1`. Vocabulary-sharded target heads use the normal tensor-parallel logits processor.
   An unsharded head reads a 4-bit plane of itself first and rescores only the rows that can reach
   the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from

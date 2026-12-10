@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # CPU test of where qwen4/serve.sh looks for the checkpoint and the drafter when MODEL and DRAFT are not given:
 # models/ at the top of the checkout, the directories the README's `hf download` lines make. And of the draft rows
-# it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). serve.sh runs from a
-# copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and what
-# it was given of the environment, so this needs no GPU, model or network.
+# it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). And of LOW_RAM, the
+# n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free. serve.sh runs
+# from a copy of the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and
+# what it was given of the environment, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -21,7 +22,8 @@ FAILS=0; N=0
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK \
-        -u HQ_W4 -u HQ_W4_SIDECAR -u VENV PATH="$T/bin:$PATH" WARMUP=0 "$@" bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
+        -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
+        bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
 }
 check() {  # what, wanted, got
@@ -114,6 +116,85 @@ run MODE=mtp LOOKUP= KCOPY=;     rows "empty values are the defaults (a compose 
 for bad in KCOPY=64 KCOPY=x LOOKUP=-1 LOOKUP=1.5; do
   run MODE=mtp "$bad"
   check "MODE=mtp $bad: exit 2" 2 $RC
+  hasnot "  and starts no server" "$OUT" "argv:"
+done
+
+# LOW_RAM: the n-gram table in host memory, or read from the disk. The runs above pass LOW_RAM=0, so that they do
+# not depend on the machine; here the host's free memory is a file and its cgroup a directory.
+DISK=--engram-config.disk_offload=true
+G=1073741824
+mem() {  # GiB available [, the cgroup v2 limit ("max" or bytes), what it has in use, how much of that is page cache]
+  printf 'MemTotal:       %d kB\nMemFree:         1000 kB\nMemAvailable:   %d kB\n' $(( ($1 + 4) * 1048576 )) $(( $1 * 1048576 )) > "$T/meminfo"
+  rm -rf "$T/cg"; mkdir -p "$T/cg"
+  [ $# -lt 2 ] || { echo "$2" > "$T/cg/memory.max"; echo "${3:-0}" > "$T/cg/memory.current"; }
+  [ $# -lt 4 ] || printf 'anon 1000\nfile %d\ninactive_file %d\nactive_file %d\nshmem 0\n' "$4" $(( $4 / 4 )) $(( $4 - $4 / 4 )) > "$T/cg/memory.stat"
+}
+auto() { run LOW_RAM=auto HQ_MEMINFO="$T/meminfo" HQ_CGROUP="$T/cg" "$@"; }
+run MODE=mtp
+hasnot "LOW_RAM=0: the table stays in host memory" "$OUT" "$DISK"
+run MODE=mtp LOW_RAM=1
+check "LOW_RAM=1: exit 0" 0 $RC
+has "  the table is read from the disk" "$OUT" " $DISK "
+hasnot "  without a word about it" "$OUT" "[qwen4]"
+run MODE=conc LOW_RAM=1
+has "  in MODE=conc too" "$OUT" " $DISK "
+mem 90; auto MODE=mtp
+check "90 GiB free: exit 0" 0 $RC
+hasnot "  the table stays in host memory" "$OUT" "$DISK"
+hasnot "  without a word about it" "$OUT" "[qwen4]"
+mem 42; auto MODE=mtp
+hasnot "42 GiB free: still in host memory" "$OUT" "$DISK"
+mem 41; auto MODE=mtp
+check "41 GiB free: exit 0" 0 $RC
+has "  the table is read from the disk" "$OUT" " $DISK "
+has "  and the launcher says so, with both numbers" "$OUT" "[qwen4] 41 GiB of host memory free, and the n-gram table in memory needs 42"
+has "  and how to keep it in memory" "$OUT" "LOW_RAM=0"
+mem 14; auto MODE=conc
+has "14 GiB free, MODE=conc: from the disk" "$OUT" " $DISK "
+mem 50; auto MODE=conc HOST_KV=11
+has "50 GiB free with HOST_KV=11 (42 and 11 needed): from the disk" "$OUT" " $DISK "
+has "  the need it names counts the pool" "$OUT" "needs 53"
+mem 53; auto MODE=conc HOST_KV=11
+hasnot "53 GiB free with HOST_KV=11: in host memory" "$OUT" "$DISK"
+mem 120 max; auto MODE=mtp
+hasnot "a cgroup without a limit: the host's memory counts" "$OUT" "$DISK"
+mem 120 $(( 36 * 1073741824 )); auto MODE=mtp
+has "a container limited to 36 GiB on a 120 GiB host: from the disk" "$OUT" " $DISK "
+has "  the limit is what it names" "$OUT" "[qwen4] 36 GiB of host memory free"
+mem 120 $(( 64 * 1073741824 )) $(( 30 * 1073741824 )); auto MODE=mtp
+has "a 64 GiB limit with 30 GiB in use: from the disk" "$OUT" "[qwen4] 34 GiB of host memory free"
+mem 120 $(( 64 * 1073741824 )) $(( 2 * 1073741824 )); auto MODE=mtp
+hasnot "a 64 GiB limit with 2 GiB in use: in host memory" "$OUT" "$DISK"
+mem 20 $(( 64 * 1073741824 )); auto MODE=mtp
+has "a 64 GiB limit on a host with 20 GiB free: the smaller one counts" "$OUT" "[qwen4] 20 GiB of host memory free"
+mem 120 $(( 64 * G )) $(( 64 * G )) $(( 50 * G )); auto MODE=mtp
+hasnot "a 64 GiB limit, full, 50 GiB of it page cache: in host memory" "$OUT" "$DISK"
+mem 120 $(( 64 * G )) $(( 64 * G )) $(( 30 * G )); auto MODE=mtp
+has "a 64 GiB limit, full, 30 GiB of it page cache: from the disk" "$OUT" "[qwen4] 30 GiB of host memory free"
+mem 120 $(( 64 * G )) $(( 10 * G )) $(( 30 * G )); auto MODE=mtp
+hasnot "page cache above what is in use (a stale counter): no less than nothing in use" "$OUT" "$DISK"
+# cgroup v1: its files, and 2^63 rounded to pages for "no limit"
+mem 120; mkdir -p "$T/cg/memory"; echo 9223372036854771712 > "$T/cg/memory/memory.limit_in_bytes"
+echo 1000000 > "$T/cg/memory/memory.usage_in_bytes"; auto MODE=mtp
+hasnot "cgroup v1 without a limit: in host memory" "$OUT" "$DISK"
+echo $(( 32 * 1073741824 )) > "$T/cg/memory/memory.limit_in_bytes"; auto MODE=mtp
+has "cgroup v1 limited to 32 GiB: from the disk" "$OUT" " $DISK "
+echo $(( 64 * G )) > "$T/cg/memory/memory.limit_in_bytes"; echo $(( 60 * G )) > "$T/cg/memory/memory.usage_in_bytes"
+printf 'cache 1\ninactive_file 5\nactive_file 5\ntotal_inactive_file %d\ntotal_active_file %d\n' $(( 20 * G )) $(( 25 * G )) > "$T/cg/memory/memory.stat"
+auto MODE=mtp
+hasnot "cgroup v1, 64 GiB limit, 60 in use, 45 of it page cache (the hierarchy's counters): in host memory" "$OUT" "$DISK"
+printf 'cache 1\ninactive_file %d\nactive_file %d\n' $(( 10 * G )) $(( 5 * G )) > "$T/cg/memory/memory.stat"; auto MODE=mtp
+has "  with 15 GiB of page cache: from the disk" "$OUT" "[qwen4] 19 GiB of host memory free"
+run MODE=mtp LOW_RAM=auto HQ_MEMINFO="$T/none" HQ_CGROUP="$T/none"
+check "where the memory cannot be read: exit 0" 0 $RC
+hasnot "  the table stays in host memory" "$OUT" "$DISK"
+mem 14; auto MODE=mtp LOW_RAM=0
+hasnot "LOW_RAM=0 on a host with 14 GiB free: in host memory, as asked" "$OUT" "$DISK"
+mem 14; run MODE=mtp LOW_RAM= HQ_MEMINFO="$T/meminfo" HQ_CGROUP="$T/cg"
+has "an empty LOW_RAM is the default (a compose file passes it so): by the host's memory" "$OUT" " $DISK "
+for bad in LOW_RAM=2 LOW_RAM=yes LOW_RAM=disk; do
+  run MODE=mtp "$bad"
+  check "$bad: exit 2" 2 $RC
   hasnot "  and starts no server" "$OUT" "argv:"
 done
 
