@@ -38,7 +38,7 @@ checkpoint.
 
 You need an NVIDIA card with 24 GB, Linux or WSL2, Docker with the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
-40 GB of free memory and 60 GB of free disk.
+60 GB of free disk and 16 GB of free memory (42 GB for full speed).
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen/qwen4

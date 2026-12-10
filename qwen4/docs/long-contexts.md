@@ -53,6 +53,10 @@ request at a time, greedy summaries of 600 tokens:
 A 1M-token prompt starts to answer after 295 s where `HQ_MOE_MANAGED=1` (below) takes 825, and is then decoded at
 129 tok/s instead of 27-35.
 
+The server with `HOST_KV=11` takes 48.5 GiB of host memory. On a host with less than 53 GiB free the launcher
+reads the model's n-gram table from the disk ([`LOW_RAM`](serving.md#the-recipe)) and it takes 15.4: the
+300k-token prompt then starts to answer after 75 to 86 s and is decoded at 134 tok/s, with the same answer.
+
 Twelve codes planted at even distances in the prompt, with the question for all of them at its end, come back
 under their archives' names at 300k, 400k and 1M tokens in `MODE=conc` and at 300k and 400k in `MODE=mtp`.
 At 500k tokens ten of the twelve come back, and the two that are missing are the same with the tier in

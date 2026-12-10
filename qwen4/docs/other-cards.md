@@ -14,7 +14,9 @@ From the PR #499 field reports:
   lower `SEQS` and `KVM`.
 - The first boot builds FlashInfer's sampling module (about 60 s, 3.2 GB of host memory at peak). In a container
   capped at 36 GB a first boot died there once without a traceback; with the module built and a 42 GB cap it was
-  clean (RTX 4090 report).
+  clean (RTX 4090 report). Since `LOW_RAM` the launcher reads the model's n-gram table from the disk when less
+  than 42 GiB are free, and a first start then peaks at 5.8 GiB of host memory
+  ([what it costs](serving.md#the-recipe)).
 - FlashInfer compiles that module with the `nvcc` of `CUDA_HOME` or `CUDA_PATH`, else the first one on `PATH`, and
   passes `--compress-mode=size`. An `nvcc` that predates the option (Ubuntu's `nvidia-cuda-toolkit`, CUDA 12.4, in
   the WSL2 report; 12.8 has it) stops the first boot with `nvcc fatal : Unknown option '--compress-mode=size'`.

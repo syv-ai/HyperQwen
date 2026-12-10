@@ -22,7 +22,7 @@ run() {
   shift
   OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP \
-        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
+        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 MODEL="$T/w4" \
         ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
 }
 check() {  # what, wanted, got

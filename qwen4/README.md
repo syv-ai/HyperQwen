@@ -13,7 +13,8 @@ You need:
 - an NVIDIA card with 24 GB (measured on an RTX 3090; testers ran it on the RTX 3090 Ti, 4090 and 5090)
 - Linux or WSL2, with an NVIDIA driver for CUDA 13 (tested: 615)
 - Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
-- 40 GB of free memory and 60 GB of free disk (the model is 43 GB, the image 11 GB)
+- 60 GB of free disk (the model is 43 GB, the image 11 GB) and 16 GB of free memory; with 42 GB of it the
+  answers come about 10% faster
 
 **1. Start it**
 
@@ -112,10 +113,10 @@ drafter in another place is `MODEL=<directory>` or `DRAFT=<directory>` in front.
 - **The download was interrupted**: start it again. It keeps the files that are whole.
 - **It stops while starting, short of GPU memory**: something else is using the card, a desktop or another
   process. [What to lower](docs/other-cards.md)
-- **The first start dies without an error**: the container or WSL2 may be capped below the memory it needs. A
-  20 GB table and the token embeddings stay in host memory, not on the card: a tester's container capped at 36 GB
-  died in its first start, and ran clean with 42 GB once the first start's compile was done.
-  [The report](docs/other-cards.md)
+- **The first start dies without an error**: the container or WSL2 is short of memory. The model keeps a 32 GB
+  table in host memory, not on the card, and with less than 42 GB free the server reads it from the disk
+  instead and says so in its log. `LOW_RAM=1` in front of the line does that on any host.
+  [What it costs](docs/serving.md#the-recipe)
 - **WSL2**: loading the model from a Windows drive (`/mnt/c`) starved a tester's 32 GB host of memory.
   [What helped](docs/other-cards.md)
 - **Answers are one character repeated**, and the log says `this server does not answer with text`: the
