@@ -113,6 +113,15 @@ the mean than 3 (the copied list 24% more, quoted passages 12%, prose 2% less, p
 3.1%: with 8, a step of 3 drafts already takes two launches. With 6 drafts the list of codes comes at 431 tok/s
 behind 300k tokens and at 340 behind 500k, twelve of twelve each time.
 
+Under WSL2 the pool is allocated another way. HiSparse's kernels read it through its host address, and there a
+kernel cannot read memory that was pinned with `cudaHostRegister` that way
+(`cudaDevAttrCanUseHostPointerForRegisteredMem` is 0): the first request ended in `CUDA error: an illegal memory
+access was encountered` (issue #531). Where the device reports that, the pool comes from `cudaHostAlloc`, in the
+same size (`hisparse-host-alloc`; `HQ_HOST_ALLOC=1` does it on any machine, `0` never). On our 3090 under Linux
+the answers behind 90k tokens are the same to the last bit of every log-probability with either pool, at the same
+speed. The issue's reporter ran the change under WSL2 on a 3090 at 250 W: 336k tokens in `MODE=conc HOST_KV=4`
+(first token after 77 s, 120 tok/s) and 509k in `MODE=mtp HOST_KV=6` with prefix caching (169 s, 170 tok/s).
+
 The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
 1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock
 prefill staging, which copies every page of a request to the card for every layer of every chunk, gathers in

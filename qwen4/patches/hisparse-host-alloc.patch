@@ -1,0 +1,183 @@
+HiSparse's kernels read the host pool of the attention K/V through its host
+address (csrc/hisparse_kernels.cu: "CUDA UVA uses the host pointer as is"),
+and the pool is a torch buffer pinned with cudaHostRegister. A kernel can
+read registered memory at its host address only where the device reports
+cudaDevAttrCanUseHostPointerForRegisteredMem. Under WSL2 it reports 0, and
+the first request of a server with a host pool (HOST_KV) ended in "CUDA
+error: an illegal memory access was encountered" (issue #531: an RTX 3090
+under Windows 11, MODE=conc and MODE=mtp).
+
+Where the device reports 0, the pool now comes from cudaHostAlloc(portable |
+mapped), in the same page-rounded size. Such memory is addressable at its
+host address under unified addressing, which is how the n-gram table (20 GB
+from torch's pinned allocator) is read on those machines already.
+cudaHostGetDevicePointer has to return the host address, or the boot stops
+with a message. Nothing is registered, so nothing is unregistered at
+shutdown, and the pool is not freed: it lives as long as the engine process.
+torch's pinned allocator is not used for the pool because it rounds a
+request up, which is why vLLM registers the pool itself.
+
+Where the device reports 1, allocate_pinned_host_pool does what it did.
+HQ_HOST_ALLOC=1 takes the pool from cudaHostAlloc on any machine and
+HQ_HOST_ALLOC=0 never does. The pool that HiSparse shares between the
+tensor-parallel ranks of a node (an mmap that every rank registers) is not
+changed: only MLA sources get one, and Qwen4's are not.
+
+Measured on an RTX 3090 under Linux, where the device reports 1 (MODE=mtp
+HOST_KV=6, one request behind 90k tokens: a list of twelve codes, a summary
+and a program): with the patch and no knob, the tokens and every
+log-probability of the three answers are those of the build before it; with
+HQ_HOST_ALLOC=1 they are the same again, to the last bit (193, 626 and 470
+values), at the same speed (475, 231 and 289 tok/s against 475, 230 and
+288; first token after 15.6 s both ways). With the pool from cudaHostAlloc a
+300k-token prompt returns its twelve codes in MODE=mtp (first token after
+63 s, 430 tok/s) and in MODE=conc HOST_KV=11 (58 s, 158 tok/s).
+
+Under WSL2 the issue's reporter ran the same change on a 3090: 336k tokens
+in MODE=conc HOST_KV=4 and 509k in MODE=mtp HOST_KV=6, no illegal access.
+
+Kind: fix
+What: with the attention K/V in host memory (HiSparse), the pool comes from cudaHostAlloc on a device whose kernels cannot read registered host memory through its host address (WSL2)
+Upstream: candidate (vLLM's HiSparse pins its pool the same way)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM's HiSparse takes a device-addressable pool where registered host memory is not
+
+--- exported from f60ce32c3 (hisparse-host-alloc); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/hisparse/hq_host_alloc.py b/v1/hisparse/hq_host_alloc.py
+new file mode 100644
+index 000000000..26cf713c1
+--- /dev/null
++++ b/v1/hisparse/hq_host_alloc.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen: the HiSparse host pool from cudaHostAlloc where registered memory is not device-addressable.
++
++HiSparse's kernels read the host pool through its host address. For memory pinned with cudaHostRegister that
++holds only where the device reports cudaDevAttrCanUseHostPointerForRegisteredMem. Under WSL2 it reports 0, and
++the first request of a server with a host pool ended in "CUDA error: an illegal memory access was encountered"
++(issue #531). Memory from cudaHostAlloc(portable | mapped) is addressable at its host address under unified
++addressing, so there the pool is allocated that way, in the same size. Where the device reports 1 nothing
++changes. HQ_HOST_ALLOC=1 takes the pool from cudaHostAlloc anyway and HQ_HOST_ALLOC=0 never does.
++
++The pool is not freed: it lives as long as the engine process, whose exit returns it.
++
++The decision and the allocation run without a GPU against a stand-in runtime (bench/test_host_alloc.py).
++"""
++import ctypes
++import os
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++CAN_USE_HOST_POINTER = 91  # cudaDevAttrCanUseHostPointerForRegisteredMem
++PORTABLE, MAPPED = 0x01, 0x02  # cudaHostAllocPortable, cudaHostAllocMapped
++_needed: bool | None = None
++
++
++def _cudart() -> ctypes.CDLL:
++    """The CUDA runtime library this process has loaded (the one torch runs on)."""
++    torch.cuda.init()
++    paths = set()
++    try:
++        with open("/proc/self/maps") as f:
++            for line in f:
++                path = line.rsplit(None, 1)[-1]
++                if "libcudart.so" in os.path.basename(path):
++                    paths.add(path)
++    except OSError:
++        pass
++    for name in (*sorted(paths), "libcudart.so.13", "libcudart.so.12", "libcudart.so"):
++        try:
++            return ctypes.CDLL(name)
++        except OSError:
++            continue
++    raise RuntimeError("no CUDA runtime library (libcudart) to call")
++
++
++def host_pointer_usable() -> bool:
++    """What the device reports for cudaDevAttrCanUseHostPointerForRegisteredMem."""
++    value = ctypes.c_int(1)
++    err = _cudart().cudaDeviceGetAttribute(ctypes.byref(value), CAN_USE_HOST_POINTER, torch.cuda.current_device())
++    if err != 0:
++        raise RuntimeError(f"cudaDeviceGetAttribute failed (error {err})")
++    return value.value != 0
++
++
++def needed() -> bool:
++    """Whether the host pool has to come from cudaHostAlloc. Decided once."""
++    global _needed
++    if _needed is None:
++        forced = os.environ.get("HQ_HOST_ALLOC")
++        if forced in ("0", "1"):
++            _needed = forced == "1"
++        else:
++            try:
++                _needed = not host_pointer_usable()
++            except Exception as e:  # keep the registered pool, which is what every boot did before
++                logger.warning("HiSparse: could not ask the device about registered host memory (%s)", e)
++                _needed = False
++        if _needed:
++            logger.info(
++                "HiSparse: the host pool comes from cudaHostAlloc (%s)",
++                "HQ_HOST_ALLOC=1" if forced == "1" else
++                "kernels cannot read registered host memory through its host address here",
++            )
++    return _needed
++
++
++def allocate(size: int) -> torch.Tensor:
++    """`size` bytes of page-locked host memory that a kernel reads at its host address, as an int8 tensor."""
++    rt = _cudart()
++    rt.cudaHostAlloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
++    rt.cudaHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
++    ptr = ctypes.c_void_p()
++    err = rt.cudaHostAlloc(ctypes.byref(ptr), size, PORTABLE | MAPPED)
++    if err != 0 or not ptr.value:
++        raise RuntimeError(f"cudaHostAlloc of {size / 2**30:.1f} GiB of host memory failed (error {err})")
++    dev = ctypes.c_void_p()
++    err = rt.cudaHostGetDevicePointer(ctypes.byref(dev), ptr, 0)
++    if err != 0 or dev.value != ptr.value:
++        rt.cudaFreeHost.argtypes = [ctypes.c_void_p]
++        rt.cudaFreeHost(ptr)
++        raise RuntimeError(
++            f"memory from cudaHostAlloc is not addressable at its host address on this device (error {err})"
++        )
++    # a view of the memory that does not own it; the tensor keeps the view
++    return torch.frombuffer((ctypes.c_int8 * size).from_address(ptr.value), dtype=torch.int8)
+diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
+index 3ab3a85e5..4d96d2230 100644
+--- a/v1/hisparse/runtime.py
++++ b/v1/hisparse/runtime.py
+@@ -23,6 +23,7 @@
+ from vllm.utils.mem_utils import get_max_shared_memory_bytes
+ from vllm.utils.torch_utils import async_tensor_h2d
+ from vllm.v1.attention.backend import max_decode_query_len
++from vllm.v1.hisparse import hq_host_alloc
+ from vllm.v1.hisparse.backend import get_hisparse_backend
+ from vllm.v1.hisparse.types import SparseKVResidencyUpdate
+ from vllm.v1.kv_offload.cpu.shared_offload_region import (
+@@ -240,6 +241,10 @@
+     """Allocate and deterministically register an exact-size host KV region."""
+     page = 4096
+     padded_size = round_up(size, page)
++    if hq_host_alloc.needed():
++        # HyperQwen (hisparse-host-alloc): registered memory is not device-addressable here (WSL2)
++        registered = hq_host_alloc.allocate(padded_size)
++        return registered[:size], registered
+     backing = torch.empty(padded_size + page, dtype=torch.int8, device="cpu")
+     aligned_offset = (-backing.data_ptr()) % page
+     registered = backing[aligned_offset : aligned_offset + padded_size]
+@@ -290,7 +295,8 @@
+         else:
+             check_hisparse_host_memory(size)
+             self.backing, self.registered = allocate_pinned_host_pool(size)
+-            self.pinned = [self.registered]
++            # a pool from cudaHostAlloc has no registration to undo at teardown (hisparse-host-alloc)
++            self.pinned = [] if hq_host_alloc.needed() else [self.registered]
+         return self.backing
+ 
+ 

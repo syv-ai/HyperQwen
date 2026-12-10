@@ -30,5 +30,7 @@ From the PR #499 field reports:
   `qwen4/Dockerfile` is that recipe.
 - WSL2: loading the checkpoint from a Windows drive (`/mnt/<drive>`) fills the WSL page cache and starved a 32 GB
   host; `autoMemoryReclaim=dropCache` in `.wslconfig` helped (same report).
+- WSL2: `HOST_KV` stopped at its first request with `CUDA error: an illegal memory access was encountered`
+  (issue #531). Fixed by `hisparse-host-alloc`: [long contexts](long-contexts.md).
 - SM90, SM10x and SM12x: with the int8 GDN state the GDN prefill runs on the Triton kernel, not FlashInfer's
   (gdn-state-int8-prefill). `HQ_GDN_STATE_INT8=0` gives FlashInfer's prefill back, at the bf16 state's capacity.
