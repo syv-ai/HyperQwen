@@ -1,0 +1,71 @@
+hisparse-sm86-mtp-slice resolves a decode step of more tokens than the
+resolver's shared memory takes in one launch (4 tokens up to 6 drafts, 3
+with 7 or 8, on a card with 99 KiB per block) in a fixed number of passes:
+every step of more tokens than one launch takes pays the passes of the
+longest step (3 with 8 drafts, also for a step of 4 tokens), and each pass
+gathers its tokens' rows into temporaries and copies six result tables back.
+
+A step of one request's tokens now goes in runs of as many tokens as a
+launch takes: a step of n tokens is ceil(n / q_slice) launches, and a run's
+rows of the group's shared tables are contiguous views of them, so a launch
+reads and writes them in place. The kernel bounds the valid-row count by
+its own rows, so a run gets the count less the rows before it. A step of
+more tokens than one request can have (several requests) keeps the
+round-robin passes, which bound each request's tokens of a pass.
+
+The partition of a step's tokens into launches does not change what a row
+attends to: a launch moves the slots it touches to the front of the
+request's LRU order and takes its misses' slots from the back, and the hot
+buffer holds every row a step can reference, so no launch takes a slot an
+earlier launch of the step filled.
+
+--- exported from 5872d274e (hisparse-pass-count); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
+index 9257b4e4c..3ab3a85e5 100644
+--- a/v1/hisparse/runtime.py
++++ b/v1/hisparse/runtime.py
+@@ -1000,6 +1000,43 @@
+             )
+             return
+ 
++        q_slice = self.resolve_q_slice
++        if num_tokens <= self.resolve_passes * q_slice:
++            # A step of few enough tokens (one request's, or several requests' short ones), in runs of `q_slice`:
++            # as many passes as the tokens need. A run holds at most `q_slice` tokens of any request, and its
++            # rows of the shared tables are a contiguous view of them, so nothing is copied.
++            for start in range(0, num_tokens, q_slice):
++                run = slice(start, min(start + q_slice, num_tokens))
++                self.cache_ops.hisparse_resolve_residency(
++                    host_cache,
++                    hot.cache,
++                    self.hot_block_table,
++                    topk_indices[run],
++                    device_topk_rows[run],
++                    group.device_global_indices,
++                    group.lru_slots,
++                    request_state_indices,
++                    self.region_stride,
++                    self.max_union_rows,
++                    group.swap_stats,
++                    physical_topk_indices[run],
++                    hot.attention_block_stride,
++                    req_ids[run],
++                    block_table,
++                    block_size,
++                    None if valid_topk_counts is None else valid_topk_counts[run],
++                    swap_host_physical_rows[run],
++                    swap_device_physical_rows[run],
++                    swap_counts[run],
++                    res_bt,
++                    res_bs,
++                    # the kernel bounds the count by its rows, and with none left takes every row as padding
++                    num_valid_rows if start == 0 else num_valid_rows - start,
++                )
++            return
++
++        # More tokens (several requests near their most drafts): every `stride`-th token to a pass, which keeps
++        # each request's tokens of a pass within `q_slice`.
+         stride = self.resolve_passes
+         top_k = topk_indices.shape[1]
+         for p in range(stride):

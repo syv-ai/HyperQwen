@@ -1,0 +1,257 @@
+Slice HiSparse residency resolution across query passes to unlock MTP K >= 4 on SM86/SM89.
+
+`hisparse_resolve_residency` computes a per-request union hash table in shared memory sized by
+`8 * max_union_rows + 2 * device_buffer_size`, which exceeds SM86/SM89's 101,376 B per-block
+shared memory limit for `num_speculative_tokens >= 4` (max_query_len >= 5, index_topk = 2048).
+
+When a single pass exceeds per-block shared memory, `_plan_residency_passes()` splits each
+verify step into `S = cdiv(max_query_len, q_slice)` strided passes (`slice(p, num_tokens, S)`),
+so every pass sees at most `q_slice` contiguous tokens per request (e.g., `K = 5` -> 2 passes of
+3 tokens, `device_buffer_size = 12,288`, 79,140 B <= 101,376 B; `K = 8` -> 3 passes of 3 tokens,
+`device_buffer_size = 18,459`, 93,102 B <= 101,376 B). Because `device_buffer_size >= max_query_len * top_k`,
+rows resolved in earlier passes stay at the MRU end of `lru_slots` and are never evicted by
+later passes in the same step; a single `hisparse_gather_compact` call then swaps all misses.
+All indexing and `num_valid_rows` math stays on GPU (zero CPU sync, CUDA Graph compatible), and
+configs that fit in 1 pass (K <= 3 on SM86, or Hopper/Blackwell) take the exact original fast path.
+
+Kind: feature
+What: lift the SM86/SM89 `K <= 3` speculative-decode limit under `HOST_KV` (HiSparse) to `K = 5..8` without C++/CUDA changes
+Upstream: candidate (applies cleanly to upstream vLLM HiSparse on 99 KB smem GPUs)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 + HyperQwen main (a5c90cd)
+Retires-when: upstream `hisparse_resolve_residency` supports multi-pass or reduced-smem union on <= 99 KB GPUs
+
+diff --git a/v1/hisparse/runtime.py b/v1/hisparse/runtime.py
+--- a/v1/hisparse/runtime.py
++++ b/v1/hisparse/runtime.py
+@@ -135,7 +135,13 @@
+         # leave one additional top-k of LRU slack.
+         configured_size = config.device_buffer_size
+         if configured_size is None:
+-            device_buffer_size = (max_query_len + 1) * model_top_k
++            # For large spec-decode windows (K >= 4), tight hot buffer saves
++            # VRAM and keeps smem per slice well within SM86's 99 KB budget.
++            device_buffer_size = (
++                (max_query_len + 1) * model_top_k
++                if max_query_len <= 4
++                else max_query_len * model_top_k
++            )
+         else:
+             device_buffer_size = configured_size
+ 
+@@ -176,31 +182,46 @@
+         )
+ 
+ 
+-def _check_residency_shared_memory(
++def _plan_residency_passes(
+     device: torch.device, config: ResolvedHiSparseConfig
+-) -> None:
+-    """Reject a config whose residency resolver exceeds per-block shared memory."""
+-    # Minimum resolver layout: union hash keys and values (plus an empty slot),
+-    # per-chunk offsets, five counters, done bits, and the int16 compacted LRU.
+-    # The kernel uses remaining shared memory to lower the hash-table load.
++) -> tuple[int, int, int]:
++    """Return (passes, q_slice, per_pass_max_union_rows) fitting per-block smem."""
+     hot_size = config.device_buffer_size
+     num_chunks = cdiv(hot_size, 32)
+-    required = 4 * (2 * (config.max_union_rows + 1) + 3 * num_chunks + 7) + 2 * hot_size
++    max_q = max(config.max_union_rows // config.top_k, 1)
+     device_index = (
+         device.index
+         if device.index is not None
+         else torch.accelerator.current_device_index()
+     )
+     available = get_max_shared_memory_bytes(device_index)
+-    if required > available:
+-        raise ValueError(
+-            "HiSparse residency resolution needs "
+-            f"{required} B of shared memory per block for "
+-            f"device_buffer_size={config.device_buffer_size} and "
+-            f"{config.max_union_rows} rows per request "
+-            "(decode query length x index_topk), but the device allows "
+-            f"{available} B. Lower device_buffer_size or num_speculative_tokens."
+-        )
++
++    def _smem(union_rows: int) -> int:
++        return 4 * (2 * (union_rows + 1) + 3 * num_chunks + 7) + 2 * hot_size
++
++    if _smem(config.max_union_rows) <= available:
++        return 1, max_q, config.max_union_rows
++
++    for q_slice in range(max_q - 1, 0, -1):
++        union_rows = q_slice * config.top_k
++        req = _smem(union_rows)
++        if req <= available:
++            passes = cdiv(max_q, q_slice)
++            logger.info(
++                "HiSparse residency resolver sliced into %d passes "
++                "(q_slice=%d, max_union_rows=%d, smem=%d B <= %d B, "
++                "device_buffer_size=%d, max_query_len=%d).",
++                passes, q_slice, union_rows, req, available, hot_size, max_q,
++            )
++            return passes, q_slice, union_rows
++
++    required = _smem(config.top_k)
++    raise ValueError(
++        "HiSparse residency resolution needs "
++        f"{required} B of shared memory per block even for 1 token/pass with "
++        f"device_buffer_size={config.device_buffer_size}, but the device allows "
++        f"{available} B. Lower device_buffer_size."
++    )
+ 
+ 
+ def check_hisparse_host_memory(pool_bytes: int) -> None:
+@@ -685,8 +706,14 @@
+         # block table and need not be contiguous in the shared slab.
+         self.region_stride = config.device_buffer_size
+         self.max_union_rows = config.max_union_rows
++        self.resolve_passes = 1
++        self.resolve_q_slice = max(config.max_union_rows // config.top_k, 1)
+         if self.device.type == "cuda":
+-            _check_residency_shared_memory(self.device, config)
++            (
++                self.resolve_passes,
++                self.resolve_q_slice,
++                self.max_union_rows,
++            ) = _plan_residency_passes(self.device, config)
+ 
+         row_bytes = row_width * kv_dtype.itemsize
+         if row_bytes % 16 != 0:
+@@ -938,33 +965,113 @@
+ 
+         # Rows past num_valid_rows and rows without request state come out as
+         # -1 so the attention kernel masks them.
+-        self.cache_ops.hisparse_resolve_residency(
+-            host_cache,
+-            hot.cache,
+-            self.hot_block_table,
+-            topk_indices,
+-            device_topk_rows,
+-            group.device_global_indices,
+-            group.lru_slots,
+-            request_state_indices,
+-            self.region_stride,
+-            self.max_union_rows,
+-            group.swap_stats,
+-            physical_topk_indices,
+-            hot.attention_block_stride,
+-            req_id_per_token[:num_tokens].contiguous(),
+-            block_table,
+-            block_size,
+-            valid_topk_counts,
+-            swap_host_physical_rows,
+-            swap_device_physical_rows,
+-            swap_counts,
+-            resident.block_table if resident is not None else None,
++        req_ids = req_id_per_token[:num_tokens]
++        res_bt = resident.block_table if resident is not None else None
++        res_bs = (
+             resident.view.block_size
+             if resident is not None and resident.view is not None
+-            else 0,
+-            num_valid_rows,
++            else 0
+         )
++        if self.resolve_passes <= 1 or num_tokens <= self.resolve_q_slice:
++            self.cache_ops.hisparse_resolve_residency(
++                host_cache,
++                hot.cache,
++                self.hot_block_table,
++                topk_indices,
++                device_topk_rows,
++                group.device_global_indices,
++                group.lru_slots,
++                request_state_indices,
++                self.region_stride,
++                self.max_union_rows,
++                group.swap_stats,
++                physical_topk_indices,
++                hot.attention_block_stride,
++                req_ids.contiguous(),
++                block_table,
++                block_size,
++                valid_topk_counts,
++                swap_host_physical_rows,
++                swap_device_physical_rows,
++                swap_counts,
++                res_bt,
++                res_bs,
++                num_valid_rows,
++            )
++            return
++
++        stride = self.resolve_passes
++        top_k = topk_indices.shape[1]
++        for p in range(stride):
++            sl = slice(p, num_tokens, stride)
++            sub_n = len(range(*sl.indices(num_tokens)))
++            if sub_n == 0:
++                continue
++            sub_topk = topk_indices[sl].contiguous()
++            sub_req = req_ids[sl].contiguous()
++            sub_nvr = ((num_valid_rows - p + stride - 1).clamp_min(0) // stride).to(
++                num_valid_rows.dtype
++            )
++            sub_dev = torch.empty(
++                (sub_n, top_k), dtype=device_topk_rows.dtype, device=device_topk_rows.device
++            )
++            sub_phys = torch.empty(
++                (sub_n, top_k),
++                dtype=physical_topk_indices.dtype,
++                device=physical_topk_indices.device,
++            )
++            sub_vtc = (
++                torch.empty(
++                    (sub_n,), dtype=valid_topk_counts.dtype, device=valid_topk_counts.device
++                )
++                if valid_topk_counts is not None
++                else None
++            )
++            sub_sh = torch.empty(
++                (sub_n, top_k),
++                dtype=swap_host_physical_rows.dtype,
++                device=swap_host_physical_rows.device,
++            )
++            sub_sd = torch.empty(
++                (sub_n, top_k),
++                dtype=swap_device_physical_rows.dtype,
++                device=swap_device_physical_rows.device,
++            )
++            sub_sc = torch.empty(
++                (sub_n,), dtype=swap_counts.dtype, device=swap_counts.device
++            )
++            self.cache_ops.hisparse_resolve_residency(
++                host_cache,
++                hot.cache,
++                self.hot_block_table,
++                sub_topk,
++                sub_dev,
++                group.device_global_indices,
++                group.lru_slots,
++                request_state_indices,
++                self.region_stride,
++                self.max_union_rows,
++                group.swap_stats,
++                sub_phys,
++                hot.attention_block_stride,
++                sub_req,
++                block_table,
++                block_size,
++                sub_vtc,
++                sub_sh,
++                sub_sd,
++                sub_sc,
++                res_bt,
++                res_bs,
++                sub_nvr,
++            )
++            device_topk_rows[sl].copy_(sub_dev)
++            physical_topk_indices[sl].copy_(sub_phys)
++            if valid_topk_counts is not None and sub_vtc is not None:
++                valid_topk_counts[sl].copy_(sub_vtc)
++            swap_host_physical_rows[sl].copy_(sub_sh)
++            swap_device_physical_rows[sl].copy_(sub_sd)
++            swap_counts[sl].copy_(sub_sc)
+ 
+     def _swap_rows(self, shared_rows: slice) -> None:
+         hot = self.hot

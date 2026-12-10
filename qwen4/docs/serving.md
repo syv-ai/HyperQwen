@@ -71,8 +71,8 @@ What the recipe sets, and why:
   turns it off). Requests without tools are not affected.
 - `HOST_KV=<GiB>` (off). The attention K/V of a context in that much pinned host memory, for contexts past the
   320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
-  chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 3 drafts
-  without the replay ring ([Long contexts](long-contexts.md)).
+  chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 6 drafts
+  (`K`, at most 8; [Long contexts](long-contexts.md)).
 - `MOE_BACKEND=marlin`. `--moe-backend marlin` is what `auto` resolves to on SM86 and SM89 and what every number
   here was measured on. On SM120 `auto` picks FlashInfer's CUTLASS MoE and starts a JIT build of about 100 files
   on the first boot (RTX 5090 report).

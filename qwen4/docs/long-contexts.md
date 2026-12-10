@@ -64,8 +64,9 @@ The answers are the card's own. With the same chunk size, the log-probabilities 
 of the five likeliest alternatives of each are the same to the last bit with the K/V on the card and with most
 of them in host memory: at 300k tokens against a boot without the tier (chunks of 1024: a 276-token summary and
 the list of twelve codes), at 500k tokens against `HQ_MOE_MANAGED=1` with all of the K/V on the card (chunks of
-4096: the list of codes), and in `MODE=mtp` at 90k tokens against a boot with everything on the card and at 300k
-and 500k between card caches of 1.2, 1.4 and 1.5 GB.
+4096: the list of codes), and in `MODE=mtp` at 90k tokens against a boot with everything on the card (with 3, 6 and
+8 drafts at most, and for an answer whose every step has the most drafts and so two or three launches of the
+resolver) and at 300k and 500k between card caches of 1.2, 1.4 and 1.5 GB.
 The 4096-token chunk that the launcher sets with `HOST_KV` changes the last bits, as it does without the tier
 (below): `repeat_check.py` against a default boot differs in one of 21 checks, the log-probabilities behind its
 prompt of two 1024-token chunks. An answer does not depend on the requests the server had before it.
@@ -86,13 +87,31 @@ and 121 s); a request that is already answering gets one token per chunk of anot
 and the drafts take 1.2 GB more of the card than `MODE=conc`: with that mode's settings a 300k-token prompt left
 400 MiB of the card free and a 1M-token prompt killed the engine. So the launcher stops at half the length,
 keeps 1.2 GB of KV cache on the card and leaves out the LM head's screen (0.5 GB; `HQ_LM_SCREEN=1` puts it
-back). PR #512 ran MTP at that length and without the screen too, with 1.45 GB of card cache. A step drafts up
-to 3 tokens, not 8: the tier's pages have no room for the replay ring (`HQ_GDN_REPLAY=0`: a GDN state block per
-draft token), and on SM86 the kernel that resolves which rows are on the card has shared memory for 3 drafts
-(`K=4` is refused). A one-line prompt has its first token after 0.11 s. With `--enable-prefix-caching` after the
-line, a 500k-token text that was read once (127 s) answers the next question about it after 0.8 s; as without
-the tier, the answers of a boot with the flag differ in the last bits from those of a boot without it.
-`MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
+back). PR #512 ran MTP at that length and without the screen too, with 1.45 GB of card cache. A one-line
+prompt has its first token after 0.10 s. With `--enable-prefix-caching` after the line, a 500k-token text that
+was read once (127 s) answers the next question about it after 0.8 s (a 300k-token one, read in 66 s, after
+0.5 s); as without the tier, the answers of a boot with the flag differ in the last bits from those of a boot
+without it. `MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
+
+A step drafts up to 6 tokens with the tier, not 8 (`K=8` in front allows 8), and keeps their GDN updates in the
+replay ring as without it (PR #517). On SM86 the kernel that resolves which of a step's rows are on the card has
+shared memory for the rows of 4 tokens, of 3 once a step can hold 8 or 9, so a longer step takes one launch of
+it for each such run; with 6 drafts a step of 3 is still one launch and no step takes more than two. Behind 90k
+tokens a step takes 6.7 ms and 0.92 ms more per draft, and the second launch 0.15 ms (with `K=8` 0.45 ms, and
+the third 0.2). One request at a time behind 90k tokens of text, greedy (2026-12-10), the mean of five answers
+in prose / of five programs / a list of twelve codes copied from the text:
+
+| drafts at most | prose | programs | the copied list | the card at 90k / 500k tokens |
+|---|---|---|---|---|
+| 3 (the limit before) | 237 tok/s | 332 | 396 | 23,212 / 23,574 MiB |
+| 6 | 239 | 322 | 478 | 23,290 / 23,566 MiB |
+| 8 (`K=8`) | 241 | 319 | 505 | 23,290 / 23,660 MiB |
+
+A greedy answer parts from another limit's where the model is undecided, so those are different texts per row.
+Replayed over 16 recorded answers, the same text for every limit, 6 drafts give 4.5% more tokens per second in
+the mean than 3 (the copied list 24% more, quoted passages 12%, prose 2% less, programs 1% less) and 8 drafts
+3.1%: with 8, a step of 3 drafts already takes two launches. With 6 drafts the list of codes comes at 431 tok/s
+behind 300k tokens and at 340 behind 500k, twelve of twelve each time.
 
 The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
 1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock

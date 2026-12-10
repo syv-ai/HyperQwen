@@ -95,19 +95,23 @@ has "  with LOOKUP=0 the 8 drafts" "$OUT" '"num_speculative_tokens":8'
 has "  the packed layout, the replay ring" "$OUT" "layout=BLHNC replay=1 screen=1 argv: serve $T/w4 "
 run MODE=mtp HOST_KV=12 --
 check "MODE=mtp with HOST_KV=12: exit 0" 0 $RC
-has "  3 drafts" "$OUT" '"num_speculative_tokens":3'
-has "  token rows in BLNHC order, a GDN state block per draft token, no LM-head screen" "$OUT" "layout=BLNHC replay=0 screen=0 argv: serve $T/w4 "
+has "  6 drafts" "$OUT" '"num_speculative_tokens":6'
+has "  token rows in BLNHC order, the replay ring, no LM-head screen" "$OUT" "layout=BLNHC replay=1 screen=0 argv: serve $T/w4 "
 has "  up to 524,288 tokens, 1.2 GB of card cache" "$OUT" "--max-model-len 524288 --max-num-seqs 1 --kv-cache-memory 1200000000 $(connector 12)"
 check "  one list of graph sizes, the drafter's" 1 "$(printf '%s\n' "$OUT" | grep -o -e '--compilation-config' | wc -l | tr -d ' ')"
 run MODE=mtp HOST_KV=4 --
 has "MODE=mtp with HOST_KV=4: 90,000 tokens a GiB" "$OUT" "--max-model-len 360000 --max-num-seqs 1 "
 run MODE=mtp HOST_KV=4 HQ_LM_SCREEN=1 --
-has "  HQ_LM_SCREEN=1 keeps the screen" "$OUT" "layout=BLNHC replay=0 screen=1 argv: serve $T/w4 "
+has "  HQ_LM_SCREEN=1 keeps the screen" "$OUT" "layout=BLNHC replay=1 screen=1 argv: serve $T/w4 "
 run MODE=mtp HOST_KV=11 K=2 --
 has "  K below the limit is taken" "$OUT" '"num_speculative_tokens":2'
-run MODE=mtp HOST_KV=11 K=4 --
-check "  K=4: exit 2" 2 $RC
-has "  with a message" "$OUT" "K=4: with HOST_KV a step drafts at most 3 tokens"
+run MODE=mtp HOST_KV=11 K=8 --
+has "  and K=8, the MTP head's most" "$OUT" '"num_speculative_tokens":8'
+run MODE=mtp HOST_KV=11 ADAPT=0 --
+has "  ADAPT=0: 2 drafts in every step, as without the tier" "$OUT" '"num_speculative_tokens":2'
+run MODE=mtp HOST_KV=11 K=9 --
+check "  K=9: exit 2" 2 $RC
+has "  with a message" "$OUT" "K=9: with HOST_KV a step drafts at most 8 tokens"
 hasnot "  and no server" "$OUT" "argv:"
 
 for bad in 1.5 -1 11GiB yes; do
