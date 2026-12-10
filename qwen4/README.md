@@ -118,6 +118,10 @@ drafter in another place is `MODEL=<directory>` or `DRAFT=<directory>` in front.
   [The report](docs/other-cards.md)
 - **WSL2**: loading the model from a Windows drive (`/mnt/c`) starved a tester's 32 GB host of memory.
   [What helped](docs/other-cards.md)
+- **Answers are one character repeated**, and the log says `this server does not answer with text`: the
+  model's kernels compute wrongly on that machine. Seen once, in `MODE=conc`, where `MODE=mtp` answered
+  normally ([#526](https://github.com/syv-ai/HyperQwen/issues/526)). `bash qwen4/bench/which_switch.sh` starts
+  the mode with one switch off at a time and prints which one brings the text back: add its table there.
 - **A request is refused as too long**: [Modes](#modes) has the limits, [Options](#options) raises them.
 - **Without Docker, the first start stops in a compile step**: [the cases testers ran into](docs/other-cards.md)
 
