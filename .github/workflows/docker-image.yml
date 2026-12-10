@@ -188,6 +188,7 @@ jobs:
           bash qwen4/bench/test_serve_host_kv.sh
           bash qwen4/bench/test_serve_defaults.sh
           python3 qwen4/bench/test_warmup.py
+          bash qwen4/bench/test_which_switch.sh
 
       - uses: docker/setup-buildx-action@v3
 

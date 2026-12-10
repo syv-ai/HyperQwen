@@ -12,13 +12,14 @@
 #
 # MODE (conc), MODEL, DRAFT and PORT are serve.sh's; in the image MODEL is the published checkpoint under /models
 # when it is there. START_TIMEOUT (900): the seconds one start may take. The servers' logs go to LOGS
-# (which_switch.logs). Nothing is changed on disk but those logs.
+# (which_switch.logs). Nothing is changed on disk but those logs. bench/test_which_switch.sh is its CPU test.
 set -u
 set -m   # a server and what it starts are one process group, stopped together
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export MODE=${MODE:-conc}
 LOGS=${LOGS:-which_switch.logs}
 START_TIMEOUT=${START_TIMEOUT:-900}
+POLL=${POLL:-5}   # seconds between two looks at a server's log
 if [ -z "${MODEL:-}" ] && [ -f /models/Qwen4-35B-A3B-HyperQwen/config.json ]; then
   export MODEL=/models/Qwen4-35B-A3B-HyperQwen
 fi
@@ -55,22 +56,22 @@ case "$MODE" in
 esac
 [ $# -gt 0 ] && rows=("$@")
 
-free_card() {  # wait until the card's memory is given back (or 60 s)
+free_card() {  # wait until the card's memory is given back: 60 s at most, 10 s where nvidia-smi does not say
   local i u
   for i in $(seq 1 30); do
     u=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
-    [ -z "$u" ] && { sleep 10; return; }
+    case "$u" in ''|*[!0-9]*) sleep 10; return ;; esac
     [ "$u" -lt 1500 ] && return
     sleep 2
   done
 }
 
 one() {  # a row's setting ("" for the mode as it is): start, read the warm-up's lines, stop
-  local set=$1 log=$2 pid t=0 said
+  local set=$1 log=$2 pid said end=$((SECONDS + START_TIMEOUT))
   ( exec env $set WARMUP=1 bash "$HERE/../serve.sh" > "$log" 2>&1 ) &
   pid=$!
-  while kill -0 $pid 2>/dev/null && [ $t -lt "$START_TIMEOUT" ] && ! grep -E -q '^\[qwen4 warm-up\] (done|the server)' "$log"; do
-    sleep 5; t=$((t + 5))
+  while kill -0 $pid 2>/dev/null && [ $SECONDS -lt $end ] && ! grep -E -q '^\[qwen4 warm-up\] (done|the server)' "$log"; do
+    sleep "$POLL"
   done
   if grep -q '^\[qwen4 warm-up\] WARNING' "$log"; then
     said="NOT TEXT: $(grep -m1 '^\[qwen4 warm-up\] WARNING' "$log" | sed 's/.*answer with text: //; s/\. The model.*//')"
@@ -84,7 +85,7 @@ one() {  # a row's setting ("" for the mode as it is): start, read the warm-up's
   fi
   # the server, its engine and the warm-up; then the card has to be free again
   kill -TERM -- -$pid 2>/dev/null
-  for _ in $(seq 1 30); do kill -0 -- -$pid 2>/dev/null || break; sleep 2; done
+  for _ in $(seq 1 240); do kill -0 -- -$pid 2>/dev/null || break; sleep 0.25; done
   kill -KILL -- -$pid 2>/dev/null; wait $pid 2>/dev/null
   free_card
   printf '%-36s %s\n' "${set:-as it is}" "$said"
