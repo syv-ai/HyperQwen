@@ -134,7 +134,7 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
   esac
   LOOKUP=$((10#$LOOKUP)) KCOPY=$((10#$KCOPY))
   # $5: whether the mode's drafter leaves its own slots to the text (dflash). Without that, and without more rows
-  # than K (ADAPT=0, a KCOPY of K or less, HOST_KV's three drafts), the text has no slot to go to.
+  # than K (ADAPT=0, a KCOPY of K or less, HOST_KV), the text has no slot to go to.
   rows=$K   # the most draft tokens of a step, the drafter's or the text's
   [ "$LOOKUP" = 0 ] || [ "$ADAPT" = 0 ] || [ "$HOST_KV" -gt 0 ] || [ "$KCOPY" -le "$K" ] || rows=$KCOPY
   if [ "$LOOKUP" -gt 0 ] && { [ "$rows" -gt "$K" ] || [ "${5:-0}" = 1 ]; }; then
@@ -163,14 +163,15 @@ case "$MODE" in
     mml=2048 spec= ;;
   mtp)
     export HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
+    export HQ_GDN_REPLAY=1
     if [ "$HOST_KV" -gt 0 ]; then
-      # host-kv: the tier's pages have no room for the replay ring, so the GDN state keeps vLLM's block per draft
-      # token, and on sm_86 the kernel that resolves which rows are on the card has shared memory for 3 drafts
-      export HQ_GDN_REPLAY=0
-      adapt 0.15 3 2 22
-      [ "$K" -le 3 ] || { echo "K=$K: with HOST_KV a step drafts at most 3 tokens (qwen4/docs/long-contexts.md)" >&2; exit 2; }
+      # host-kv: on sm_86 the kernel that resolves which of a step's rows are on the card has shared memory for
+      # the rows of 4 tokens (of 3 with 7 or 8 drafts), and a step of more tokens takes one launch for each such
+      # run, 0.5 ms each (hisparse-sm86-mtp-slice, hisparse-pass-count). With 6 drafts a step of the last token
+      # and 3 drafts is still one launch and no step is more than two.
+      adapt 0.15 6 2 22
+      [ "$K" -le 8 ] || { echo "K=$K: with HOST_KV a step drafts at most 8 tokens (qwen4/docs/long-contexts.md)" >&2; exit 2; }
     else
-      export HQ_GDN_REPLAY=1
       adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
     fi
     mml=4096 seqs=2 kvm=700000000
@@ -203,7 +204,7 @@ if [ "$HOST_KV" -gt 0 ]; then
   # in chunks of 4096 tokens (the rows a chunk brings to the card shrink little with the chunk, so larger chunks
   # read a prompt faster), with a card cache for the index (0.64 GB at 1M tokens), the pages being written and
   # every layer's hot rows. conc goes up to the model's 1M. mtp takes 1.2 GB more of the card (the MTP layer, the
-  # bf16 GDN state, three drafts), and the prefill of a 1M-token prompt runs out of memory there: up to 524,288
+  # bf16 GDN state, the drafts), and the prefill of a 1M-token prompt runs out of memory there: up to 524,288
   # tokens, with a smaller card cache.
   if [ "$MODE" = conc ]; then per=100000 top=1048576 kvm=1500000000; else per=90000 top=524288 kvm=1200000000; fi
   mml=$(( HOST_KV * per )); [ "$mml" -le "$top" ] || mml=$top

@@ -100,7 +100,8 @@ run MODE=mtp LOOKUP=0;           rows "MODE=mtp LOOKUP=0: the drafter's eight" 8
 run MODE=mtp KCOPY=8;            rows "MODE=mtp KCOPY=8: no more rows than K, and MTP keeps its slots" 8 none 256
 run MODE=mtp ADAPT=0;            rows "MODE=mtp ADAPT=0: K rows in every step" 2 none 192
 run MODE=mtp K=4 LOOKUP=24;      rows "MODE=mtp K=4 LOOKUP=24" 63 24:4:24 784
-run MODE=mtp HOST_KV=4;          rows "MODE=mtp HOST_KV=4: the tier's three drafts" 3 none 208
+run MODE=mtp HOST_KV=4;          rows "MODE=mtp HOST_KV=4: the tier's six drafts" 6 none 240
+run MODE=mtp HOST_KV=4 K=8;      rows "MODE=mtp HOST_KV=4 K=8: the most" 8 none 256
 run MODE=dflash;                 rows "MODE=dflash: the most rows" 63 16:7:24 864
 run MODE=dflash KCOPY=48;        rows "MODE=dflash KCOPY=48" 48 16:7:24 704
 run MODE=dflash KCOPY=7;         rows "MODE=dflash KCOPY=7: the text in the drafter's slots" 7 16:7:24 272
