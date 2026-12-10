@@ -1,8 +1,8 @@
 # Benchmarks
 
-[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-**Benchmarks** · [Tried and rejected](tried-and-rejected.md)
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) ·
+[Serving](serving.md) · [Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · **Benchmarks** · [Tried and rejected](tried-and-rejected.md)
 
 `bench/`, against a running server on port 8000:
 

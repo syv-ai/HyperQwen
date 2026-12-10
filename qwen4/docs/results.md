@@ -1,17 +1,18 @@
 # Results
 
 [← Qwen4-35B-A3B: setup](../README.md) · **Results** · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
-Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05 to 12-08:
+Measured on a rented RTX 3090 (vast.ai, driver 615, 270 W cap, shared Broadwell host), 2026-12-05 to 12-10:
 
 | workload | result |
 |---|---|
 | 96 concurrent prose streams, closed loop, 512 tokens, T=0.7 (`MODE=conc`) | **2811-2831 tok/s** sustained (64: 2654-2655, 48: 2306-2315, 32: 1911-1914, 24: 1622-1629, 16: 1292-1308). With `HQ_MOE_SHARE=0`: 2740-2759 (64: 2564-2567, 48: 2241, 32: 1880-1884, 24: 1556-1570) |
 | single stream, no speculation (`MODE=conc`) | 184-195 tok/s |
-| single stream, MTP head (`MODE=mtp`), streamed, greedy | prose 230-231 tok/s, math 400, code 408 (1.67 / 4.79 / 4.25 tokens per step), TTFT ~80 ms; HumanEval problems 589, GSM8K 472 |
-| single stream, DFlash2 drafter (`MODE=dflash`), streamed, greedy | prose 206-209 tok/s, math 449-452, code 435-437 (1.75 / 5.52 / 4.78 tokens per step); HumanEval problems 692, GSM8K 544 |
+| single stream, MTP head (`MODE=mtp`), streamed, greedy | prose 226 tok/s, math 383-388, code 397-400 (1.67 / 4.79 / 4.25 tokens per step), TTFT ~80 ms; HumanEval problems 757, GSM8K 471; a file sent back with edits 1,180-2,024 ([Copies and edits](spec-lookup.md)) |
+| single stream, DFlash2 drafter (`MODE=dflash`), streamed, greedy | prose 205 tok/s, math 431-438, code 415-418 (1.75 / 5.52 / 4.80 tokens per step); HumanEval problems 881, GSM8K 545; a file sent back with edits 1,063-2,125 |
 | quality, int8 dense + int4 GDN projections + int8 HC + NVFP4 experts + int8 GDN state | arithmetic QA 65/65 one question at a time; with 32 or 65 at a time one borderline question (350, answered 310) flips in about one run in five, with `moe-share` and without; NLL 1.563 on the mixed eval set (1.553 with int8 GDN projections); with 20-96 unrelated texts in every step the NLL of 343k tokens stays within 0.002 of the unshared router's (`moe-share`) |
 
 **If you serve `MODE=mtp` to more than one request at a time, update to `gdn-replay-conv-window`** (2026-12-07).
@@ -57,21 +58,21 @@ with on a plain 3090.
 
 One request at a time, greedy, on the four prompts of the [qwen4_fast](https://github.com/chenwainuo/qwen4_fast)
 board (256 new tokens) and on its HumanEval-164 and GSM8K-200 runs (512 new tokens, thinking off), with
-`bench/board.py` and `bench/suites.py` on the 3090 at 270 W, 2026-12-08 (the two DFlash2 columns 2026-12-09, with
-`dflash2-draft-fast`). A cell is decode tok/s with the tokens
+`bench/board.py` and `bench/suites.py` on the 3090 at 270 W, 2026-12-08 (the first two columns 2026-12-10 at
+`MML=8192`, with `spec-lookup`; the fourth 2026-12-09). A cell is decode tok/s with the tokens
 per step in parentheses; a suite cell is the number solved, then the mean of the problems' rates and the fastest
 problem, with the tokens per step of the whole suite. The last column is what qwen4_fast publishes for an RTX
 3090 with its own engine and 3-bit experts (`BENCHMARK_REPORT.md`, 2026-12-08), not a run of ours:
 
 | workload | `MODE=mtp` | `MODE=dflash` | MTP, 2 drafts in every step (`ADAPT=0`) | DFlash2, 7 drafts in every step (`ADAPT=0`) | qwen4_fast, published |
 |---|---|---|---|---|---|
-| prose essay | 288.6 (2.31) | 263.6 (2.37) | 303.3 (2.21) | 244.0 (2.44) | 205.0 (2.52) |
-| quicksort with comments | 424.2 (3.94) | 451.4 (4.49) | 357.8 (2.61) | 474.7 (4.74) | 304.9 (3.85) |
-| 20 JSON records | 465.0 (4.74) | 451.1 (4.49) | 381.9 (2.78) | 450.7 (4.49) | 410.5 (5.12) |
-| a rename in a 30-line file, 212 tokens | 625.9 (7.07) | 737.3 (7.57) | 391.1 (2.94) | 734.6 (7.57) | 606.1 (7.89); 654.2 with its prompt lookup |
-| the same four with thinking on | 303.4 / 371.4 / 380.2 / 511.0 | 299.2 / 397.1 / 366.9 / 535.2 | 316.4 / 329.2 / 339.7 / 383.0 | 300.6 / 418.4 / 364.0 / 531.5 | 290.7 / 337.5 / 325.3 / 459.8 |
-| HumanEval-164 | 151/164, 588.6, 702.5 (6.34) | 153/164, 691.5, 845.2 (6.77) | 149/164, 386.2, 425.7 (2.87) | 153/164, 694.9, 856.6 (6.77) | 149/164, 563.7, 640.0 (7.17) |
-| GSM8K-200 | 194/200, 471.6, 611.7 (4.49) | 196/200, 544.2, 811.9 (5.08) | 193/200, 369.0, 405.3 (2.70) | 195/200, 557.4, 806.7 (5.22) | 196/200, 463.7, 591.5 (5.82) |
+| prose essay | 285.6 (2.31) | 261.5 (2.37) | 303.3 (2.21) | 244.0 (2.44) | 205.0 (2.52) |
+| quicksort with comments | 420.8 (3.94) | 447.7 (4.49) | 357.8 (2.61) | 474.7 (4.74) | 304.9 (3.85) |
+| 20 JSON records | 460.4 (4.74) | 447.1 (4.49) | 381.9 (2.78) | 450.7 (4.49) | 410.5 (5.12) |
+| a rename in a 30-line file, 212 tokens | 773.3 (12.47) | 946.9 (14.13) | 391.1 (2.94) | 734.6 (7.57) | 606.1 (7.89); 654.2 with its prompt lookup |
+| the same four with thinking on | 301.1 / 368.7 / 378.1 / 603.8 | 296.1 / 393.1 / 363.1 / 594.0 | 316.4 / 329.2 / 339.7 / 383.0 | 300.6 / 418.4 / 364.0 / 531.5 | 290.7 / 337.5 / 325.3 / 459.8 |
+| HumanEval-164 | 152/164, 757.5, 1,365.9 (8.66) | 152/164, 880.7, 1,404.5 (9.68) | 149/164, 386.2, 425.7 (2.87) | 153/164, 694.9, 856.6 (6.77) | 149/164, 563.7, 640.0 (7.17) |
+| GSM8K-200 | 194/200, 470.8, 611.0 (4.49) | 196/200, 545.4, 809.1 (5.08) | 193/200, 369.0, 405.3 (2.70) | 195/200, 557.4, 806.7 (5.22) | 196/200, 463.7, 591.5 (5.82) |
 
 Without a drafter every row is 194 tok/s: a step takes 5.15 ms and yields one token, and a prompt
 is read at 5,854 / 5,677 tok/s (2,048 / 8,192 tokens; qwen4_fast publishes 5,337 / 5,197). With the MTP head a step
@@ -88,8 +89,13 @@ cell and its neighbour need not be the same text.
 
 Neither drafter changes what the model answers beyond the last bits of a step: the target verifies every token.
 HumanEval and GSM8K score alike in the four columns, arithmetic QA is 65/65 in each, `repeat_check.py` passes and
-`overlap_check.py` flags no answer in both modes. qwen4_fast also keeps a lookup of the prompt for long copies
-(1,042 tok/s on a 220-line edit); nothing here does that yet.
+`overlap_check.py` flags no answer in both modes.
+
+The rename and the HumanEval answers repeat text of their prompt, and the first two columns draft it from there
+(`spec-lookup`): without it (`LOOKUP=0`) the rename runs at 623.9 and 733.8 tok/s and HumanEval at 592.2 and
+690.6. A 220-line file sent back with an identifier renamed runs at 1,643 tok/s in `MODE=mtp` and 1,526 in
+`MODE=dflash` (qwen4_fast publishes 1,042 for a 220-line edit with its prompt lookup); see
+[Copies and edits](spec-lookup.md).
 
 For reference, Strata (llama.cpp fork, UD-IQ4_XS + MTP) reports about 230 tok/s prose and 250 code single-stream
 on a 3090.

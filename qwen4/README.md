@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on one 24 GB GPU
 
-**On one RTX 3090 at 270 W: 230 tok/s for one user on prose, 400 to 690 on code and math, and about 2,820 tok/s
+**On one RTX 3090 at 270 W: 226 tok/s for one user on prose, 385 to 880 on code and math, and about 2,820 tok/s
 over 96 requests at once, behind an OpenAI-compatible API.**
 
 [Quick start](#quick-start) · [Modes](#modes) · [Options](#options) · [Without Docker](#without-docker) ·
@@ -58,8 +58,8 @@ A card runs one mode at a time. To change it, run the `up` line again with anoth
 
 | `MODE=` | made for | on an RTX 3090 at 270 W | as shipped |
 |---|---|---|---|
-| `mtp` | one user | 230 tok/s on prose, 400 on math and code, 589 on HumanEval problems | 2 requests at a time, 4,096 tokens each |
-| `dflash` | one user's code, edits and worked math | 208 tok/s on prose, 435 to 452 on math and code, 692 on HumanEval problems | 2 requests at a time, 4,096 tokens each |
+| `mtp` | one user | 226 tok/s on prose, 385 to 400 on math and code, 757 on HumanEval problems, 1,180 to 2,020 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
+| `dflash` | one user's code, edits and worked math | 205 tok/s on prose, 415 to 435 on math and code, 881 on HumanEval problems, 1,060 to 2,130 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
 | `conc`, the default | many short requests at once | about 2,820 tok/s over 96 requests | 96 requests at a time of up to 2,048 tokens; all 96 fit when they have about 560 tokens each, [fewer when they are longer](docs/results.md#streams-and-context) |
 
 A request's tokens are its prompt and its answer together; [Options](#options) raises the limits. `dflash`
@@ -136,6 +136,7 @@ log.
 | [Results](docs/results.md) | every measurement on the 3090, field reports from other cards, how many requests fit at which length |
 | [Long contexts](docs/long-contexts.md) | 32k to 320k tokens on the card, and the model's 1M with `HOST_KV` |
 | [Serving](docs/serving.md) | what to start it with, every knob of `serve.sh`, and why the defaults are what they are |
+| [Copies and edits](docs/spec-lookup.md) | an answer that repeats the request's text, such as a file sent back with an edit, is drafted from that text: what it gives and what it takes |
 | [Docker](docs/docker.md) | the image, `docker run` without compose, your own checkpoint, how it was tested, updating |
 | [Other cards and shared cards](docs/other-cards.md) | what testers ran into on the 4090 and 5090, under WSL2 and in capped containers |
 | [Checkpoint](docs/checkpoint.md) | what the download is, and how to convert it yourself |

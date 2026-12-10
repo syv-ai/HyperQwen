@@ -21,6 +21,7 @@ run() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
+        -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP \
         -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
         ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
 }
@@ -88,7 +89,9 @@ run MODE=dflash DRAFT="$T/drafter" --
 has "  and without HOST_KV it starts as before" "$OUT" "layout=BLHNC replay=1 screen=1 argv: serve $T/w4 "
 
 run MODE=mtp --
-has "MODE=mtp without HOST_KV: 8 drafts, the replay ring" "$OUT" '"num_speculative_tokens":8'
+has "MODE=mtp without HOST_KV: the MTP head's 8 drafts, 63 rows for a text that repeats" "$OUT" '"num_speculative_tokens":63'
+run MODE=mtp LOOKUP=0 --
+has "  with LOOKUP=0 the 8 drafts" "$OUT" '"num_speculative_tokens":8'
 has "  the packed layout, the replay ring" "$OUT" "layout=BLHNC replay=1 screen=1 argv: serve $T/w4 "
 run MODE=mtp HOST_KV=12 --
 check "MODE=mtp with HOST_KV=12: exit 0" 0 $RC
