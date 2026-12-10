@@ -56,6 +56,15 @@ What the recipe sets, and why:
   same to the last bit with either block size (`repeat_check.py` with `COMPARE=`). The ring has a record for
   every draft row a step can have, so with the 63 rows of a step that copies (`KCOPY`, below) the block is 784
   tokens in `MODE=mtp` and 864 in `MODE=dflash`.
+- `--max-num-batched-tokens`: prompts are read in chunks of 2048 tokens in `MODE=mtp` and `MODE=dflash`, 1024 in
+  `MODE=conc` (its KV cache takes what the card has) and 4096 with `HOST_KV`. On the 3090 Ti in `MODE=mtp`, 2048
+  against 1024: an 8k-token prompt starts to answer after 1.06 s instead of 1.15, a 26k one after 3.53 s instead of
+  3.76, for 0.17 GB more of the card in use.
+- `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `MODE=mtp`. The GDN prefill's transient workspaces
+  fragment PyTorch's default allocator: 0.27 GB of the card, at the same speed. Not in `MODE=conc`, whose KV cache
+  fills the card (the boot ran out of memory mapping segments), nor with a KV connector (`HOST_KV`,
+  `--kv-offloading-size`, `--kv-transfer-config`), tensor parallelism, WSL2 or `HQ_MOE_MANAGED=1`; a value in the
+  environment (compose passes it on) is used as it is.
 - `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`. The QSA indexer's 512 MB prefill workspace is not profiled and OOMs next
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.

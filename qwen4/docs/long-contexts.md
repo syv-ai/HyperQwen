@@ -157,14 +157,14 @@ fell by 55 GiB while the container showed 42 GiB of its 46 GiB limit, and a 60 G
 services went into swap during the boot. Size the host by its free memory.
 
 A larger prefill chunk reads a prompt a little faster. With `--max-num-batched-tokens 4096` at the end of the
-serve line (`serve.sh` passes 1024) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
+serve line (`serve.sh` passed 1024 then; now 2048 in `MODE=mtp` and `MODE=dflash`) a 126k-token prompt starts to answer after 20.9 s instead of 23.9, a 3.5k-token
 prompt in `MODE=mtp` after 0.56-0.60 s instead of 0.67-0.82, and 0.56 GB less of the card stay free (0.66 GB in
 `MODE=mtp`); the NLL of the mixed eval set is 1.5643 against 1.5632. Measured again on the 3090 (2026-12-09,
 `MODE=mtp`): prompts of 1.5k / 2.5k / 3.5k tokens start to answer after 0.26 / 0.41 / 0.56 s instead of 0.32 /
 0.48 / 0.66, and with `MML=32768` an 8k-token prompt is read at 6,290 tok/s against 5,420-5,470 and a 26k-token one
 at 6,040-6,070 against 5,180-5,220, for 0.81 GB more of the card (22.8 of 24 GB in use; 23.0 in `MODE=dflash`
 before `dflash2-draft-fast` took 0.2 GB off its drafter, and the times are the same there). 2048 gives about
-half of that for 0.33 GB. 8192 does not fit next to the single-stream defaults: its first prompt runs out of
+half of that for 0.33 GB (0.17 GB more in use on the 3090 Ti, 2026-12-10, which `serve.sh` takes since). 8192 does not fit next to the single-stream defaults: its first prompt runs out of
 memory and the engine stops.
 
 Several long prompts at once, from the RTX 4090 report at `5af0836` with `MML=32768 SEQS=4` (the 2.0 GB of KV that

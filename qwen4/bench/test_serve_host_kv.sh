@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CPU test of what qwen4/serve.sh hands to `vllm serve` with and without HOST_KV (the host-memory KV tier for
-# long contexts): `vllm` is a stub that prints the KV layout of its environment and its arguments, so this needs
-# no GPU, model or network.
+# long contexts), and of its prefill chunk and allocator defaults: `vllm` is a stub that prints the KV layout and
+# allocator of its environment and its arguments, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_host_kv.sh
 set -u
@@ -9,7 +9,7 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/plain" "$T/w4"
 : > "$T/w4/w4_gptq.safetensors"   # a checkpoint with the GPTQ sidecar: the int4 GDN projections and 96 streams
-printf '#!/usr/bin/env bash\necho "layout=$VLLM_KV_CACHE_LAYOUT replay=${HQ_GDN_REPLAY-unset} screen=$HQ_LM_SCREEN argv: $*"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "layout=$VLLM_KV_CACHE_LAYOUT replay=${HQ_GDN_REPLAY-unset} screen=$HQ_LM_SCREEN argv: $* | alloc=${PYTORCH_CUDA_ALLOC_CONF-unset}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 connector() {  # the argument serve.sh adds for a pool of $1 GiB
   printf '%s' "--kv-transfer-config {\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$1}}"
@@ -22,7 +22,7 @@ run() {
   shift
   OUT=$(env -u MODE -u HOST_KV -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT -u HQ_W4 -u HQ_W4_SIDECAR \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP \
-        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
+        -u HQ_GDN_STATE_INT8 -u HQ_ATTN_BLOCK -u HQ_GDN_REPLAY -u HQ_MTP_VOCAB -u HQ_LM_SCREEN -u VENV -u DRAFT -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED PATH="$T/bin:$PATH" WARMUP=0 MODEL="$T/w4" \
         ${envs[@]+"${envs[@]}"} bash "$HERE/../serve.sh" "$@" 2>&1 < /dev/null); RC=$?
 }
 check() {  # what, wanted, got
@@ -120,6 +120,33 @@ for bad in 1.5 -1 11GiB yes; do
   has "  with a message" "$OUT" "HOST_KV=$bad: whole GiB"
   hasnot "  and no server" "$OUT" "argv:"
 done
+
+# MODE=mtp: expandable segments, unless a KV connector, tensor parallelism or managed experts rule them out
+has "conc: the default allocator (its KV cache fills the card)" "$PLAIN" "alloc=unset"
+run MODE=mtp --
+has "MODE=mtp: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+  has "  WSL2: the default allocator" "$OUT" "alloc=unset"
+else
+  has "  expandable segments" "$OUT" "alloc=expandable_segments:True"
+  for arg in "-tp 1" "--tensor-parallel-size=1"; do
+    run MODE=mtp -- $arg
+    has "$arg: still expandable segments" "$OUT" "alloc=expandable_segments:True"
+  done
+fi
+run MODE=mtp HOST_KV=11 K=2 --
+has "HOST_KV: the default allocator (vLLM refuses a connector under expandable segments)" "$OUT" "alloc=unset"
+for arg in "--kv-offloading-size 24" "--kv_offloading_size=24" "--kv-transfer-config {}" "--tensor-parallel-size 2" "-tp 2" \
+           "--tensor_parallel_size=2"; do
+  run MODE=mtp -- $arg
+  has "$arg: the default allocator" "$OUT" "alloc=unset"
+done
+run MODE=mtp HQ_MOE_MANAGED=1 --
+has "HQ_MOE_MANAGED=1: the default allocator" "$OUT" "alloc=unset"
+run MODE=mtp PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False --
+has "an allocator setting of the environment is kept" "$OUT" "alloc=expandable_segments:False"
+run MODE=mtp PYTORCH_ALLOC_CONF=expandable_segments:False --
+has "  PYTORCH_ALLOC_CONF too" "$OUT" "alloc=unset"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]
