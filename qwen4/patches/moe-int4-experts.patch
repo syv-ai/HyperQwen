@@ -1,0 +1,241 @@
+ModelOpt MIXED_PRECISION routed experts in INT4_PB_WO: symmetric int4 weights with one bf16 scale per group_size
+input columns, served by the WNA16 MoE oracle (Marlin uint4b8 on SM86). It is the 4-bit twin of INT8_PB_WO: the same
+MoE method, now parametric in num_bits, loads both. An INT4_PB_WO weight is stored already packed, int32
+`[out, in/8]` with value k at bits 4*(k%8) as q+8, which is a symmetric, desc_act-free GPTQ `qweight` transposed;
+`qwen4/scripts/int4_experts.py` swaps such experts into a checkpoint. A layer declares
+`{"quant_algo": "INT4_PB_WO", "group_size": G}`; as for INT8_PB_WO, every expert and projection of a MoE layer must
+share algo and group size. INT4_PB_WO is not a linear algo. Fix for stock vLLM on the way: the Marlin MoE scale
+permutation took w13's K as intermediate_size_per_partition instead of the hidden size, which picked the
+single-group permutation once the partition was no larger than the group (TP=4 at group 128 on Qwen4). With HQ_MOE_MANAGED=1 these experts (and INT8_PB_WO
+ones) move to managed memory like the NVFP4 ones.
+
+Kind: feature
+What: INT4_PB_WO routed experts (int4 GPTQ-style, group 128/64) in ModelOpt MIXED_PRECISION, on Marlin WNA16
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from f20e334 (moe-int4-experts); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/oracle/int_wna16.py b/model_executor/layers/fused_moe/oracle/int_wna16.py
+index b7dbb04..0225d78 100644
+--- a/model_executor/layers/fused_moe/oracle/int_wna16.py
++++ b/model_executor/layers/fused_moe/oracle/int_wna16.py
+@@ -792,13 +792,15 @@
+     )
+ 
+     # --- Permute scales ---
++    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
++    # HyperQwen (moe-int4-experts): w13's K is the hidden size. intermediate_size_per_partition picked the
++    # single-group permutation once it was no larger than the group (TP=4, group 128 on Qwen4: 512 / 4 = 128).
+     marlin_w13_scales = marlin_moe_permute_scales(
+         s=marlin_w13_scales,
+-        size_k=layer.intermediate_size_per_partition,
++        size_k=marlin_w13_scales.shape[1] * group_size_or_pack_factor,
+         size_n=marlin_w13_scales.shape[2],
+         group_size=group_size,
+     )
+-    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
+     marlin_w2_scales = marlin_moe_permute_scales(
+         s=marlin_w2_scales,
+         size_k=marlin_w2_scales.shape[1] * group_size_or_pack_factor,
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 645142f..025237e 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -117,8 +117,8 @@
+     kFp8Static128BlockSym,
+     kFp8StaticChannelSym,
+     kFp8StaticTensorSym,
++    kInt4Static,
+     kInt8Static,
+-    kInt8StaticGroupScale,
+     kMxfp8Dynamic,
+     kMxfp8Static,
+     kNvfp4Dynamic,
+@@ -150,7 +150,6 @@
+     set_weight_attrs,
+ )
+ from vllm.platforms import current_platform
+-from vllm.scalar_type import scalar_types
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+ from vllm.utils.b12x import B12X_BLOCK_CODECS
+ from vllm.utils.math_utils import cdiv
+@@ -167,7 +166,8 @@
+ # Each entry is (owning config's name, mixed-precision sub-config attribute).
+ # ``resolve`` turns the algo into a QuantSpec; this table only records which
+ # config object holds the checkpoint parameters resolve may read -- today just
+-# group_size, for the NVFP4 family and INT8_PB_WO.
++# group_size, for the NVFP4 family and INT8_PB_WO. Routed experts also take
++# INT4_PB_WO, which is not a linear algo (ModelOptIntPbWoMoEMethod).
+ #
+ # To add a format: one row here plus one row in resolve(). Every consumer below
+ # is derived, so nothing else needs editing.
+@@ -1787,7 +1787,7 @@
+         self, layer: torch.nn.Module, prefix: str
+     ) -> "QuantizeMethodBase | None":
+         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
+-            return ModelOptInt8PbWoMoEMethod(self.group_size, layer.moe_config)
++            return ModelOptIntPbWoMoEMethod(8, self.group_size, layer.moe_config)
+         return super().get_quant_method(layer, prefix)
+ 
+ 
+@@ -1947,28 +1947,33 @@
+         return (values * scale.unsqueeze(-1)).flatten(-2).to(layer.output_dtype)
+ 
+ 
+-class ModelOptInt8PbWoMoEMethod(FusedMoEMethodBase):
+-    """INT8_PB_WO routed experts on the shared WNA16 MoE oracle.
++class ModelOptIntPbWoMoEMethod(FusedMoEMethodBase):
++    """INT8_PB_WO / INT4_PB_WO routed experts on the shared WNA16 MoE oracle.
+ 
+-    Each expert loads ModelOpt's int8 `weight` and its `weight_scale`; the
+-    weights pack on load into the oracle's layout (uint8b128, four per int32
+-    along K). The steps mirror a per-QuantKey MoE scheme (setup in `__init__`,
+-    `create_weights`, `process_weights_after_loading`,
+-    `get_fused_moe_quant_config`), so this maps onto one for `kInt8Static`.
++    Each expert loads a `weight` and its `weight_scale` (`[out, in/group_size]`)
++    into the oracle's layout: values offset by 2**(num_bits-1), packed into
++    int32 along K. INT8_PB_WO stores ModelOpt's int8 `[out, in]` weight and
++    packs it on load (uint8b128, four per int32); INT4_PB_WO stores the packed
++    int32 `[out, in/8]` (uint4b8, eight per int32, value k at bits 4*(k%8)),
++    which is a symmetric, desc_act-free GPTQ `qweight` transposed. The steps
++    mirror a per-QuantKey MoE scheme (setup in `__init__`, `create_weights`,
++    `process_weights_after_loading`, `get_fused_moe_quant_config`), so this
++    maps onto one for `kInt8Static` / `kInt4Static`.
+     """
+ 
+-    def __init__(self, group_size: int, moe: FusedMoEConfig):
++    def __init__(self, num_bits: int, group_size: int, moe: FusedMoEConfig):
+         super().__init__(moe)
++        if num_bits not in (4, 8):
++            raise ValueError(f"INT_PB_WO experts are 4 or 8 bit, got {num_bits}")
++        self.algo = f"INT{num_bits}_PB_WO"
+         if not current_platform.is_cuda():
+             raise NotImplementedError(
+-                "ModelOpt INT8_PB_WO MoE experts are validated on NVIDIA GPUs only"
++                f"ModelOpt {self.algo} MoE experts are validated on NVIDIA GPUs only"
+             )
+-        self.weight_format = WNA16WeightFormat(num_bits=8, group_size=group_size)
++        self.weight_format = WNA16WeightFormat(num_bits=num_bits, group_size=group_size)
+         self.backend, self.experts_cls = select_wna16_moe_backend(
+             config=moe,
+-            weight_key=QuantKey(
+-                scalar_types.uint8b128, kInt8StaticGroupScale, symmetric=True
+-            ),
++            weight_key=kInt8Static if num_bits == 8 else kInt4Static,
+             quant_config=self.weight_format,
+             may_have_zp=False,
+             may_have_bias=False,
+@@ -1985,11 +1990,11 @@
+         **extra_weight_attrs,
+     ) -> None:
+         if self.moe.has_bias:
+-            raise NotImplementedError("ModelOpt INT8_PB_WO experts with biases")
++            raise NotImplementedError(f"ModelOpt {self.algo} experts with biases")
+         group_size = self.weight_format.group_size
+         if hidden_size % group_size or intermediate_size_per_partition % group_size:
+             raise ValueError(
+-                f"INT8_PB_WO experts need hidden_size ({hidden_size}) and the "
++                f"{self.algo} experts need hidden_size ({hidden_size}) and the "
+                 "intermediate size per partition "
+                 f"({intermediate_size_per_partition}) divisible by group_size "
+                 f"({group_size}); use another TP size or expert parallelism."
+@@ -1997,17 +2002,24 @@
+         load = extra_weight_attrs["weight_loader"]
+ 
+         def load_packed(param, loaded_weight, *args, **kwargs):
+-            return load(param, _pack_int8_pb_wo(loaded_weight), *args, **kwargs)
++            if self.weight_format.num_bits == 8:
++                loaded_weight = _pack_int8_pb_wo(loaded_weight)
++            elif loaded_weight.dtype != torch.int32:
++                raise ValueError(
++                    f"expected an int32 INT4_PB_WO weight, got {loaded_weight.dtype}"
++                )
++            return load(param, loaded_weight, *args, **kwargs)
+ 
+         # Group scales load like ModelOpt MXFP8's block scales, not per tensor.
+         scale = {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value}
+         packed = {"weight_loader": load_packed}
++        pack = 32 // self.weight_format.num_bits
+         w13 = (2 if self.moe.is_act_and_mul else 1) * intermediate_size_per_partition
+         for name, shape, dtype, attrs in (
+-            ("w13_weight", (w13, hidden_size // 4), torch.int32, packed),
++            ("w13_weight", (w13, hidden_size // pack), torch.int32, packed),
+             (
+                 "w2_weight",
+-                (hidden_size, intermediate_size_per_partition // 4),
++                (hidden_size, intermediate_size_per_partition // pack),
+                 torch.int32,
+                 packed,
+             ),
+@@ -2039,6 +2051,13 @@
+             names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+             for name, value in zip(names, converted[:4]):
+                 replace_parameter(layer, name, value)
++
++        # HyperQwen (moe-managed): the experts' weights in pageable memory, so the KV cache can take their room
++        from vllm.model_executor.layers.fused_moe import hq_moe_managed
++
++        hq_moe_managed.place(
++            layer, ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
++        )
+         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+         self.moe_kernel = make_wna16_moe_kernel(
+             moe_quant_config=self.moe_quant_config,
+@@ -2383,30 +2402,32 @@
+ 
+         return None
+ 
+-    def _int8_pb_wo_experts_group_size(
++    def _int_pb_wo_experts_format(
+         self, prefix: str, quant_algo: str | None
+-    ) -> int | None:
+-        """The group size of INT8_PB_WO routed experts, or None if they are not.
++    ) -> tuple[int, int] | None:
++        """`(num_bits, group_size)` of INT8_PB_WO / INT4_PB_WO routed experts,
++        or None if they are neither.
+ 
+         One kernel serves every expert and projection of a MoE layer, so if
+-        any of them is INT8_PB_WO, all must be, with one group size.
++        any of them is INTx_PB_WO, all must be, with one algo and group size.
+         """
++        bits = {"INT8_PB_WO": 8, "INT4_PB_WO": 4}
+         entries = {
+             (str(info.get("quant_algo")).upper(), info.get("group_size"))
+             for candidate in self._quantized_layer_prefix_candidates(prefix)
+             for key, info in self.quantized_layers.items()
+             if key.startswith(candidate + ".")
+         }
+-        if not entries and quant_algo == "INT8_PB_WO":
++        if not entries and quant_algo in bits:
+             entries = {(quant_algo, self._resolve_layer_field(prefix, "group_size"))}
+-        if all(algo != "INT8_PB_WO" for algo, _ in entries):
++        if all(algo not in bits for algo, _ in entries):
+             return None
+         if len(entries) == 1:
+-            ((_, group_size),) = entries
+-            if group_size:
+-                return group_size
++            ((algo, group_size),) = entries
++            if isinstance(group_size, int) and group_size > 0:
++                return bits[algo], group_size
+         raise ValueError(
+-            f"INT8_PB_WO routed experts {prefix} need one quant_algo and "
++            f"INTx_PB_WO routed experts {prefix} need one quant_algo and "
+             f"group_size for every expert and projection, got "
+             f"{sorted(entries, key=str)}."
+         )
+@@ -2490,9 +2511,9 @@
+             return build_linear_method(getattr(self, subcfg_attr), quant_algo, prefix)
+ 
+         if isinstance(layer, RoutedExperts):
+-            group_size = self._int8_pb_wo_experts_group_size(prefix, quant_algo)
+-            if group_size is not None:
+-                return ModelOptInt8PbWoMoEMethod(group_size, layer.moe_config)
++            int_format = self._int_pb_wo_experts_format(prefix, quant_algo)
++            if int_format is not None:
++                return ModelOptIntPbWoMoEMethod(*int_format, layer.moe_config)
+             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
+                 return Fp8MoEMethod(self.fp8_block_config, layer)
+             if quant_algo == "FP8":

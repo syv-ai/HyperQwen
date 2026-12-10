@@ -51,3 +51,4 @@ hisparse-pass-count.patch
 hisparse-host-alloc.patch
 qsa-indexer-fp8-sm86.patch
 hisparse-per-group-offload.patch
+moe-int4-experts.patch
