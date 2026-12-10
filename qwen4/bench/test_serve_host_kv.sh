@@ -121,23 +121,44 @@ for bad in 1.5 -1 11GiB yes; do
   hasnot "  and no server" "$OUT" "argv:"
 done
 
-# The prefill chunk: 2048 tokens with a drafter at the mode's own KV cache size, 1024 otherwise
+# The prefill chunk: 2048 tokens with a drafter at the mode's own KV cache size, 1024 otherwise. And the prefill
+# graphs with it: up to 1,024 tokens where the chunk is 2048, up to 256 (the list every other server gets) elsewhere
+SMALL='--compilation-config {"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
+LARGE='--compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,768,1024]}'
+one() {  # what: one list of graph sizes on the line, and neither key next to the other in it
+  check "$1" "1 1" "$(printf '%s\n' "$OUT" | grep -o -e '--compilation-config' | wc -l | tr -d ' ') $(printf '%s\n' "$OUT" | grep -o -e 'cudagraph_capture[a-z_]*sizes' | wc -l | tr -d ' ')"
+}
 run MODE=mtp --
 has "MODE=mtp: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+has "  and prefill graphs up to 1,024 tokens" "$OUT" "$LARGE"
+one "  that list alone (vLLM refuses the two keys together)"
 for kvm in 700000000 500000000; do
   run MODE=mtp KVM=$kvm --
   has "  KVM=$kvm (not above the mode's own): 2048" "$OUT" "--max-num-batched-tokens 2048 "
+  has "    and the graphs up to 1,024" "$OUT" "$LARGE"
 done
 run MODE=mtp MML=32768 SEQS=4 KVM=1600000000 --
 has "  a larger KV cache (the settings for long prompts): 1024, the card is nearly full there" "$OUT" "--max-num-batched-tokens 1024 "
+has "    and the graphs up to 256, as before" "$OUT" "$SMALL"
+one "    that list alone"
 run MODE=mtp KVM=1G --
 has "  a KVM that is not a count of bytes: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+has "    and the graphs up to 256" "$OUT" "$SMALL"
 run MODE=dflash DRAFT="$T/w4" --
 has "MODE=dflash: prompts in chunks of 2048 tokens" "$OUT" "--max-num-batched-tokens 2048 "
+has "  and prefill graphs up to 1,024 tokens" "$OUT" "$LARGE"
+one "  that list alone"
 run MODE=dflash DRAFT="$T/w4" MML=32768 KVM=1500000000 --
 has "  a larger KV cache: 1024" "$OUT" "--max-num-batched-tokens 1024 "
+has "    and the graphs up to 256" "$OUT" "$SMALL"
 run MODE=conc KVM=1000000000 --
 has "conc with a smaller KV cache: still 1024" "$OUT" "--max-num-batched-tokens 1024 "
+hasnot "  and vLLM's own graphs" "$OUT" "--compilation-config"
+run MODE=mtp HOST_KV=6 --
+has "MODE=mtp with HOST_KV: the graphs up to 256 (its chunk is 4096, its card nearly full)" "$OUT" "$SMALL"
+one "  that list alone"
+run MODE=mtp -- --max-num-batched-tokens 512
+has "an argument for vllm serve comes behind the graphs (vLLM drops the sizes above the chunk it names)" "$OUT" "768,1024]} --max-num-batched-tokens 512"
 
 # The launcher leaves PyTorch's allocator alone (on the 3090 expandable segments brought 0.04 GB at the defaults,
 # cost 0.08 GB with the settings for long prompts and stopped the 163,840-token server at its first request); a

@@ -72,6 +72,17 @@ What the recipe sets, and why:
   window: 0.0007 with a standard error of 0.0004). Single log-probs do move, by 0.1 nats on average, as with any
   other grouping of a step, so a greedy answer to a prompt longer than the old chunk can be worded differently
   than before; `--max-num-batched-tokens 1024` at the end of the line gives the old ones to the last digit.
+- Prefill graphs. A prefill step above the largest captured CUDA graph runs without one, and starting it takes
+  about 190 ms whatever its size. In `MODE=mtp` and `MODE=dflash` at the mode's own KV cache size the launcher
+  captures prefill graphs up to 1,024 tokens (`prefill_cudagraph_capture_token_sizes`; up to 256 with a larger
+  `KVM` and with `HOST_KV`, where the card is nearly full). On the 3090, one request at a time, a prompt of 285 /
+  435 / 535 / 735 / 935 tokens starts to answer after 88 / 106 / 133 / 147 / 182 ms instead of about 210, for
+  158 MiB of the card (23,220 MiB after the start in `MODE=mtp`). From 1,035 tokens on nothing changes, and
+  graphs of 1,536 and 2,048 tokens gain nothing: such a step takes the GPU 270 and 340 ms with or without one.
+  The text is read as well: NLL per token over 687k tokens in windows of 100 to 1,535 tokens, graphs up to 2,048
+  against none at all, +0.0001 with a standard error of 0.0006. Single log-probs move, as with the chunk, so a
+  greedy answer to a prompt of 257 to 1,024 tokens, or one whose last chunk has that size, can be worded
+  differently than before. `MODE=conc` keeps vLLM's own graphs, up to 192 tokens.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
@@ -171,7 +182,8 @@ What the recipe sets, and why:
   vLLM's adaptive verification (`enable_adaptive_verification`), which would verify fewer rows where the drafter
   is unsure, is refused at boot: the PLE short-conv backend cannot trim a step's rows on the device.
 - MTP: `HQ_GDN_REPLAY=1` makes drafts affordable. `HQ_MTP_VOCAB` cuts the draft head from 0.59 ms to a fraction of
-  that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms.
+  that. Graph capture sizes up to 256 keep short prefills in graphs, which takes TTFT from ~185 ms to ~80 ms
+  (up to 1,024 at the mode's own KV cache size: Prefill graphs, above).
 - `--no-enable-prefix-caching` by default in all modes. The int8 GDN state (`MODE=conc`) keeps a request's state in a
   form the prefix cache's block migration does not carry and refuses `--enable-prefix-caching` at boot. In
   `MODE=mtp` append `--enable-prefix-caching` to reuse a repeated prompt prefix (`gdn-replay-prefix-cache`): a cached
