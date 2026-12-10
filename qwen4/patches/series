@@ -51,3 +51,4 @@ hisparse-pass-count.patch
 hisparse-host-alloc.patch
 xgrammar-unique-items.patch
 hisparse-per-group-offload.patch
+hisparse-per-group-offload-fixes.patch
