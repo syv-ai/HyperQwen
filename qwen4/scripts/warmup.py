@@ -6,6 +6,10 @@ batch-size range: without this the first request, and the first one at each new 
 serve.sh starts this script in the background (WARMUP=0 turns that off). It waits for /health, sends a few short
 requests at each batch-size range the kernels specialize on, prints one line and exits.
 
+Its last request is a check: a greedy answer with its log-probabilities. A server whose kernels compute wrongly on
+the machine it runs on still starts and still answers, with one token repeated or with log-probabilities that are
+not numbers (issue #526). The check says so in a line of its own, where the log is read first.
+
     python qwen4/scripts/warmup.py [SEQS [PID]]     # SEQS: the server's --max-num-seqs (default 1)
 
 PID is the server's process id: if that process exits before the server is healthy (a failed boot), this script
@@ -67,6 +71,33 @@ def chat(model, prompt, greedy, errors, tokens=12):
         errors.append(str(e)[:120])
 
 
+def sane(model):
+    """None if a greedy answer is text with log-probabilities that are numbers, else what is wrong with it."""
+    body = {"model": model, "messages": [{"role": "user", "content": "Count from one to twenty in words."}],
+            "max_tokens": 24, "temperature": 0.0, "logprobs": True,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    try:
+        answer = json.loads(call("/v1/chat/completions", body))
+    except urllib.error.HTTPError as e:
+        text = e.read(400).decode("utf-8", "replace")
+        if "nan" in text.lower() or "out of range float" in text.lower():
+            return "the log-probabilities of an answer are not numbers"
+        return None  # refused for another reason (a server without log-probabilities): not this check's business
+    except Exception:
+        return None
+    try:
+        tokens = answer["choices"][0]["logprobs"]["content"]
+        values = [t["logprob"] for t in tokens]
+        words = [t["token"] for t in tokens]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if any(v is None or v != v or v in (float("inf"), float("-inf")) for v in values):
+        return "the log-probabilities of an answer are not numbers"
+    if len(words) >= 16 and len(set(words[1:])) <= 2:
+        return f"an answer is one token repeated ({words[-1]!r})"
+    return None
+
+
 def burst(model, n, greedy, errors, prompt="Write two sentences about the sea."):
     threads = [threading.Thread(target=chat, args=(model, f"{prompt} ({i})" if n > 1 else prompt, greedy, errors))
                for i in range(n)]
@@ -91,6 +122,11 @@ def main():
     # one burst per batch-size range the out-of-graph kernels specialize on (screen <= 16 rows, mid 17-128, large)
     for n in sorted({n for n in (2, 4, 16, 32, 64, 96, 128, seqs) if n <= seqs}):
         burst(model, n, False, errors)
+    wrong = sane(model)
+    if wrong:
+        print(f"[qwen4 warm-up] WARNING: this server does not answer with text: {wrong}. The model's kernels compute "
+              "wrongly on this machine (the card, its driver, or something that changes the card): see \"If it does "
+              "not start\" in qwen4/README.md", file=sys.stderr)
     note = f"; {len(errors)} request(s) failed, first: {errors[0]}" if errors else ""
     print(f"[qwen4 warm-up] done in {time.time() - t0:.1f} s (first request {first:.1f} s){note}", file=sys.stderr)
 
