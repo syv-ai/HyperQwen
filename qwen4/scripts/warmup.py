@@ -14,7 +14,8 @@ not numbers (issue #526). The check says so in a line of its own, where the log 
 
 PID is the server's process id: if that process exits before the server is healthy (a failed boot), this script
 exits too. Environment: PORT (8000), VLLM_API_KEY (sent as a bearer token if set), WARMUP_TIMEOUT (seconds to wait
-for the server, 1800). Standard library only.
+for the server, 1800), WARM_CHUNK and WARM_MML (the server's prefill chunk and context, 1024 and 2048). Standard
+library only.
 """
 import json
 import os
@@ -28,8 +29,10 @@ BASE = "http://127.0.0.1:" + os.environ.get("PORT", "8000")
 HEADERS = {"Content-Type": "application/json"}
 if os.environ.get("VLLM_API_KEY"):
     HEADERS["Authorization"] = "Bearer " + os.environ["VLLM_API_KEY"]
-# longer than serve.sh's 1024-token prefill chunk, so the chunked prefill (a second chunk with an initial state) runs
-LONG = " ".join(f"Item {i}: the quick brown fox jumps over the lazy dog near the riverbank." for i in range(90))
+# longer than the server's prefill chunk (WARM_CHUNK, from serve.sh) and within its context (WARM_MML), so the
+# chunked prefill (a second chunk with an initial state) runs; an item is 17 to 19 tokens
+_LONG_TOKENS = min(int(os.environ.get("WARM_CHUNK", "1024")) + 256, int(os.environ.get("WARM_MML", "2048")) - 300)
+LONG = " ".join(f"Item {i}: the quick brown fox jumps over the lazy dog near the riverbank." for i in range(max(1, _LONG_TOKENS // 19)))
 
 
 def call(path, body=None, timeout=600):

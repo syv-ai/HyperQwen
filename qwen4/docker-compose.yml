@@ -68,6 +68,8 @@ services:
       - HQ_DFLASH_SCREEN
       - HQ_ATTN_BLOCK
       - HQ_UNIQUE_ITEMS
+      - PYTORCH_CUDA_ALLOC_CONF
+      - PYTORCH_ALLOC_CONF
       - VLLM_API_KEY
       - HF_TOKEN
     volumes:
