@@ -1,8 +1,8 @@
 # Tried and rejected
 
-[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · **Tried and rejected**
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) ·
+[Serving](serving.md) · [Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) · **Tried and rejected**
 
 - Expert pruning to 208 or 224 of 256: arithmetic QA 65/65 fell to 37/65, even with diverse calibration.
 - A DFlash2 drafter in place of the MTP head for everything: it is `MODE=dflash` now, and on prose it is the
@@ -12,6 +12,14 @@
   draft needs the device to cut rows, which the PLE short-conv backend cannot.
   On the recorded acceptance a count that knew each step's outcome would give 20-25% more than the rule: that is
   what a trim on the device could reach.
+- For answers that repeat their prompt (`spec-lookup`), each in a replay of 293 recorded answers through the
+  scheduler's own module: a third row count between 24 and 63 (no gain); 63 rows alone (worse on short quotes
+  and HumanEval); the end of a run predicted from the spread of the runs or from the longest of the last four or
+  eight (the 40-record JSON edit fell from 1,197 to 969-1,059 tok/s); 24 rows for a source that was not followed
+  yet (HumanEval 6 to 7% slower, the board's edit 10%); no drafter pass in a step that takes its drafts from the
+  text (the scheduler sees a step's outcome two steps late, so every edit would cost two wide steps of one
+  token). More than 63 draft rows does not start: the sparse attention's index kernel takes 64 query rows of one
+  request on this card.
 - For the single-token MoE: Triton dedup and tl.dot variants, two CUDA rewrites (FMA, mma.sync), and L2 prefetch
   chaining were all slower than `moe-fp4-decode`. At M=3 (MTP verify), Marlin's expert dedup beats it.
 - A one-launch hyper-connection kernel (combine, norm, down and up, with a grid-wide ticket): bit-exact but

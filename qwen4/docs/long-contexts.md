@@ -1,8 +1,9 @@
 # Long contexts
 
 [← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · **Long contexts** · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · [Checkpoint](checkpoint.md) · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+[Checkpoint](checkpoint.md) · [Stack](stack.md) · [Benchmarks](benchmarks.md) ·
+[Tried and rejected](tried-and-rejected.md)
 
 The model takes up to 1,048,576 tokens of context. `MML` is what the server accepts, and the KV cache (`KVM`, in
 bytes) has to hold it: a token of context costs 10.9 KB in `MODE=conc`, 12.2 KB in `MODE=mtp` and 11.1 KB
@@ -12,7 +13,10 @@ in `MODE=dflash`. One request at a time (`SEQS=1`) on the 3090, greedy summaries
 |---|---|---|---|---|
 | conc | `MML=131072 SEQS=1` (the default cache holds 235k tokens) | 26k / 60k / 100k / 126k | 4.8 / 11.0 / 18.6 / 24.0 s | 188 / 185 / 182 / 180 tok/s |
 | conc | `MML=327680 SEQS=1 KVM=3600000000` (holds 329k tokens, 0.46 GB of the card stay free) | 200k / 320k | 38.9 / 66.4 s | 175 / 170 tok/s |
-| mtp | `MML=163840 SEQS=1 KVM=2200000000` (holds 175k tokens, 0.7 GB stay free) | 126k / 158k | 24.4-25.9 / 31.5-37.4 s | 342-343 / 269-271 tok/s |
+| mtp | `MML=163840 SEQS=1 KVM=2200000000 LOOKUP=0` (holds 175k tokens, 0.7 GB stay free) | 126k / 158k | 24.4-25.9 / 31.5-37.4 s | 342-343 / 269-271 tok/s |
+
+The `mtp` line was measured before `spec-lookup`, whose pages `LOOKUP=0` leaves out; without `LOOKUP=0` the line
+holds 168k tokens (175k with `KCOPY=24`) and a prompt of that length has not been sent that way.
 
 The prompt is read at about 5,000 tokens per second at every length. The 126k (mtp), 158k, 200k and 320k
 prompts were each sent twice and gave the same answer both times (`qsa-topk-order`), and of three codes planted
@@ -160,10 +164,10 @@ prefill chunks:
 
 The `mtp` rows with four streams were measured before `gdn-replay-conv-window`: they are speeds (the fix does
 not change the work of a step), and their answers were not checked.
-On the 3090 with the launcher's defaults (2026-12-08): `MODE=mtp` with `MML=32768 SEQS=4 KVM=1600000000` answers a
-26k-token prompt after 5.0 s at 259-262 tok/s, takes four 13k-token prompts at once, and `overlap_check.py 6000 2
-2` flags none of 4 answers. `MODE=dflash` with `MML=32768 KVM=1500000000` (holds 105k tokens): 4.8 s, then
-247-251 tok/s at 2.36 tokens per step and 9.4-9.6 ms a step (2026-12-09, with `dflash2-draft-fast`; the summary
-is another text than the day before, when it ran at 191-193 tok/s with 1.79 tokens per step, and at 179-181 before
-`gdn-null-state-scatter`, when the drafts past the drafter's window were rejected), two 13k-token prompts at once,
-none of 4 flagged.
+On the 3090 with the launcher's defaults (2026-12-08): `MODE=mtp` with `MML=32768 SEQS=4 KVM=1600000000` (holds
+90k tokens since `spec-lookup`) answers a 26k-token prompt after 5.0 s at 259-262 tok/s, takes four 13k-token
+prompts at once, and `overlap_check.py 6000 2 2` flags none of 4 answers. `MODE=dflash` with `MML=32768
+KVM=1500000000` (holds 84k tokens since `spec-lookup`, 105k before): 4.8 s, then 247-251 tok/s at 2.36 tokens
+per step and 9.4-9.6 ms a step (2026-12-09, with `dflash2-draft-fast`; the summary is another text than the day
+before, when it ran at 191-193 tok/s with 1.79 tokens per step, and at 179-181 before `gdn-null-state-scatter`,
+when the drafts past the drafter's window were rejected), two 13k-token prompts at once, none of 4 flagged.

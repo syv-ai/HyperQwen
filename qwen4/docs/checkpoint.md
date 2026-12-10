@@ -1,8 +1,8 @@
 # Checkpoint
 
-[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) · [Serving](serving.md) ·
-[Docker](docker.md) · [Other cards](other-cards.md) · **Checkpoint** · [Stack](stack.md) ·
-[Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
+[← Qwen4-35B-A3B: setup](../README.md) · [Results](results.md) · [Long contexts](long-contexts.md) ·
+[Serving](serving.md) · [Copies and edits](spec-lookup.md) · [Docker](docker.md) · [Other cards](other-cards.md) ·
+**Checkpoint** · [Stack](stack.md) · [Benchmarks](benchmarks.md) · [Tried and rejected](tried-and-rejected.md)
 
 [syvai/Qwen4-35B-A3B-HyperQwen](https://huggingface.co/syvai/Qwen4-35B-A3B-HyperQwen) is what the quick start downloads:
 the `-v2m` conversion below of the NVFP4 release at revision `b5e5f103`, with the int4 sidecar of this page in

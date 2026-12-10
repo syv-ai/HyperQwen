@@ -12,7 +12,9 @@
 #
 # Knobs: PORT (8000), K (the most draft tokens of a step: 8 in mtp, 7 in dflash), ADAPT (what one more draft token
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
-# then 2 in mtp), KVM (KV cache bytes), SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
+# then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
+# 0: off), KCOPY (63: the most draft tokens of such a step; K or less: never more than K), KVM (KV cache bytes),
+# SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md);
@@ -108,6 +110,15 @@ warm() {
 # ADAPT is what one more draft token costs relative to a step without drafts; it becomes HQ_SPEC_ADAPT, whose
 # r[:kmin[:alpha]] form it also takes (an HQ_SPEC_ADAPT of the environment is used when ADAPT is not given).
 # ADAPT=0 drafts K tokens in every step.
+#
+# A request that repeats an earlier part of its own text (a file sent back with an edit, a quoted passage, a table
+# with one column changed) drafts that text once LOOKUP of its tokens repeat (spec-lookup): such drafts cost a
+# verify row each and nothing else. The scheduler follows every request's text and gives a step 24 or KCOPY draft
+# rows while its requests are in a repeat that has been lasting, by how long their repeats have been running
+# between two edits; behind an edit the text is found again near the place it had reached. In MODE=dflash the text
+# also takes the drafter's own slots, since that drafter does not see further back than its window. The answer is
+# the one the model gives without it: a draft is kept only where the target's own token is the same. With ADAPT on;
+# the KV pages and the CUDA graphs are made for KCOPY rows (docs/spec-lookup.md has what that takes).
 adapt() {  # ADAPT's default, K's default with it, K's default without it, attention layers in the KV cache
   ADAPT=${ADAPT:-${HQ_SPEC_ADAPT:-$1}}
   ADAPT=${ADAPT// /}
@@ -117,11 +128,27 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
     ''|0*|*[!0-9]*) echo "K=$K: K is the most draft tokens of a step, a whole number from 1 up" >&2; exit 2 ;;
   esac
   export HQ_SPEC_ADAPT=$ADAPT
+  LOOKUP=${LOOKUP:-16} KCOPY=${KCOPY:-63}
+  case "$LOOKUP$KCOPY" in
+    ''|*[!0-9]*) echo "LOOKUP=$LOOKUP KCOPY=$KCOPY: whole numbers (LOOKUP=0: no drafts from the request's text)" >&2; exit 2 ;;
+  esac
+  LOOKUP=$((10#$LOOKUP)) KCOPY=$((10#$KCOPY))
+  # $5: whether the mode's drafter leaves its own slots to the text (dflash). Without that, and without more rows
+  # than K (ADAPT=0, a KCOPY of K or less, HOST_KV's three drafts), the text has no slot to go to.
+  rows=$K   # the most draft tokens of a step, the drafter's or the text's
+  [ "$LOOKUP" = 0 ] || [ "$ADAPT" = 0 ] || [ "$HOST_KV" -gt 0 ] || [ "$KCOPY" -le "$K" ] || rows=$KCOPY
+  if [ "$LOOKUP" -gt 0 ] && { [ "$rows" -gt "$K" ] || [ "${5:-0}" = 1 ]; }; then
+    # 64 rows of a request, its last token and 63 drafts, are the most the sparse attention's index kernel takes
+    [ "$rows" -le 63 ] || { echo "KCOPY=$KCOPY: a step verifies at most 63 draft tokens" >&2; exit 2; }
+    export HQ_SPEC_LOOKUP=$LOOKUP:$K:24   # 24 rows where the repeats are short, $rows where they are long
+  else
+    unset HQ_SPEC_LOOKUP
+  fi
   # Every KV group takes pages of the largest group's size, the GDN pair's: 2,195,456 bytes and 116,736 more per
   # draft token of the replay ring. The attention block is the most tokens that fit in that page, in steps of 16,
   # at 544 bytes per token and layer: 192 tokens at K=2, 256 at K=8. With 192 at K=8 a quarter of every attention
   # page would stay empty.
-  export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( (2195456 + 116736 * K) / (544 * $4) / 16 * 16 ))}
+  export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( (2195456 + 116736 * rows) / (544 * $4) / 16 * 16 ))}
 }
 # A mode sets its context length, sequences, KV cache bytes and, with a drafter, its speculative config.
 case "$MODE" in
@@ -147,7 +174,7 @@ case "$MODE" in
       adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
     fi
     mml=4096 seqs=2 kvm=700000000
-    spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$K}" ;;
+    spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$rows}" ;;
   dflash)
     # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
     # target's hidden states (dflash2-drafter), and the target verifies the step's draft count of them in one step.
@@ -163,9 +190,9 @@ case "$MODE" in
         echo "  hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir $DRAFT" >&2; exit 2; }
     fi
     draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
-    adapt 0.065 7 7 20
+    adapt 0.065 7 7 20 1
     mml=4096 seqs=2 kvm=700000000
-    spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$K,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
+    spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$rows,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
   *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
 esac
 if [ "$HOST_KV" -gt 0 ]; then
