@@ -22,8 +22,13 @@
 5. After a break: four tokens that repeat near the place the text had reached put the request back on its text
    (a token replaced, tokens put in, tokens left out), three do not, and neither do four once the break is out of
    reach; among equal repeats the nearest place, then the later one. And the text behind the drafter's drafts
-   starts where the drafter's last tokens lead.
-6. What a call costs at 4k, 32k and 320k tokens of history (printed, not judged).
+   starts where the drafter's last tokens lead, or where its drafts go back to the text behind the edit they
+   begin with; a place found that way is noted too, so a request that edits at every line start keeps it.
+6. A text with two places: a list of records, each copied with the same edit. Right behind the edit the last
+   tokens also stand in the record copied before; the place the request was following goes on behind a drafter
+   whose drafts line up with it, the other record is taken behind one whose drafts do not, and a place the
+   text has followed for the threshold's tokens is kept though more tokens repeat elsewhere.
+7. What a call costs at 4k, 32k and 320k tokens of history (printed, not judged).
 
 HQ_SPEC_LOOKUP's fields and the scheduler's side (which steps get more rows) are test_spec_adapt.py's, on CPU.
 """
@@ -41,26 +46,32 @@ class Reference:
     def __init__(self, reqs, L):
         self.max_depth, self.lead_most = L.MAX_DEPTH, L.LEAD_MOST
         self.local, self.local_depth, self.window, self.reach = L.LOCAL, L.LOCAL_DEPTH, L.WINDOW, L.REACH
+        self.agree, self.back, self.ahead, self.slots = L.AGREE, L.BACK, L.AHEAD, L.SLOTS
         self.pending = [None] * reqs  # (text length, slot, where the text went on, the text's token, the drafter's)
         self.lead = [0] * reqs
         self.place = [None] * reqs    # (where the text went on, the text's length) in the last step that found it
-        self.near_found = self.led_found = 0
+        self.near_found = self.led_found = self.stayed = self.two_places = self.held = self.lined_up = 0
 
     def add_request(self, req):
         self.pending[req], self.lead[req], self.place[req] = None, 0, None
 
-    def find(self, tokens, min_match):
-        """(the tokens that repeat, where the text went on from): the longest earlier occurrence of the last
-        tokens, the latest one among equals; (0, 0) where fewer than `min_match` repeat"""
+    def find(self, tokens, min_match, expect=None):
+        """(the tokens that repeat, where the text went on from), behind an earlier occurrence of the last
+        tokens, `min_match` of them at least: `expect`, the place the text would go on from had it followed
+        the one it was following, if the tokens repeat there; else the longest, among equals the nearest to
+        `expect`, then the later one (without a place: the latest). (0, 0) where fewer than `min_match` repeat"""
         n = len(tokens)
-        best = (0, 0)
+        best = (0, 0, 0, 0)
+        longest = 0
         for pos in range(1, n):
             m = 0
             while m < self.max_depth and pos - 1 - m >= 0 and tokens[pos - 1 - m] == tokens[n - 1 - m]:
                 m += 1
-            if m >= min_match and (m, pos) > best:
-                best = (m, pos)
-        return best
+            if m >= min_match:
+                best = max(best, (pos == expect, m, -abs(pos - (n if expect is None else expect)), pos))
+                longest = max(longest, m)
+        self.stayed += best[1] < longest  # it stays with its place though more tokens repeat elsewhere
+        return best[1], best[3]
 
     def near(self, tokens, center, top):
         """the same within `window` of `center` (from 1, below `top`), for `local` tokens or more: the longest
@@ -75,6 +86,17 @@ class Reference:
                 best = max(best, (m, -abs(pos - center), pos))
         return best[0], best[2]
 
+    def line_up(self, tokens, drafts, k_in, edit, want):
+        """(slot, place): the first slot behind `edit` at which the drafter's next `agree` drafts are the text's
+        tokens at a place from `back` before `want` to `ahead` behind it (the nearest, then the later one)"""
+        n = len(tokens)
+        for j in range(edit + 1, min(k_in - self.agree, self.slots - 1) + 1):
+            places = [(-abs(s - want), s) for s in range(max(want - self.back, 1), want + self.ahead + 1)
+                      if s + self.agree <= n and list(drafts[j : j + self.agree]) == tokens[s : s + self.agree]]
+            if places:
+                return j, max(places)[1]
+        return None
+
     def text(self, tokens, pos, k):
         period = max(len(tokens) - pos, 1)
         return [tokens[pos + j % period] for j in range(k)]
@@ -83,6 +105,7 @@ class Reference:
         """(the drafts of the step, the tokens that repeat); `min_match` 0: the request is not overlaid in this
         step (it sampled nothing, or it samples with a temperature next to a drafter that hands on probabilities)"""
         n = len(tokens)
+        tokens = list(tokens)
         own = list(drafts[:k_in]) + [tokens[-1] if n else 0] * (k - k_in)
         if req < 0:
             return own, 0
@@ -96,29 +119,54 @@ class Reference:
         self.pending[req] = None
         place = self.place[req] if min_match else None
         reach = place is not None and n - place[1] <= self.reach
-        match, pos = self.find(tokens, min_match) if min_match else (0, 0)
+        expect = place[0] + n - place[1] if reach else None
+        match, pos = self.find(tokens, min_match, expect) if min_match else (0, 0)
+        both = tokens + list(drafts[:k_in])  # the text with the drafter's drafts behind it
+        wide = k > k_in > 0
+        if match and reach and abs(pos - expect) > self.window and wide:
+            # a repeat somewhere else than the place the text was following. How long ago did the text leave it?
+            since = n - place[1]
+            kept = next((i for i in range(since) if tokens[place[0] + i] != tokens[place[1] + i]), since)
+            if since - kept < min_match:
+                # too few tokens ago to tell the two places apart: the old one goes on behind the drafter's
+                # drafts if those line up with it
+                self.two_places += 1
+                led, at = self.near(both, expect + k_in, n + 1)
+                if led:
+                    self.held += 1
+                    self.place[req] = (max(at - k_in, 0), n)
+                    return own[:k_in] + self.text(both, at, k - k_in), 0
         if match == 0 and reach:
-            match, pos = self.near(tokens, place[0] + n - place[1], n)
+            match, pos = self.near(tokens, expect, n)
             self.near_found += match > 0
         if match:
             self.place[req] = (pos, n)
         elif not reach:
             self.place[req] = None
         text = self.text(tokens, pos, k) if match else None
+        first = -1
         if match:
             first = next((j for j in range(k_in) if text[j] != drafts[j]), None)
             if first is not None:
                 self.pending[req] = (n, first, pos, text[first], drafts[first])
             if first is None or self.lead[req] > 0:
                 return text, match
-        if k > k_in and (match or reach):
+        if wide and (match or reach):
             # the text behind the drafter's drafts, from where their last tokens lead
-            both = list(tokens) + list(drafts[:k_in])
-            led, at = self.near(both, (pos if match else place[0] + n - place[1]) + k_in, n + 1)
+            led, at = self.near(both, (pos if match else expect) + k_in, n + 1)
             self.led_found += led > 0
             if led:
-                period = max(len(both) - at, 1)
-                return own[:k_in] + [both[at + j % period] for j in range(k - k_in)], match
+                if not match:
+                    self.place[req] = (max(at - k_in, 0), n)
+                return own[:k_in] + self.text(both, at, k - k_in), match
+            # or from where the drafts go back to the text behind the edit they begin with
+            got = self.line_up(tokens, drafts, k_in, first, pos + first + 1 if match else expect)
+            if got:
+                slot, at = got
+                self.lined_up += 1
+                if not match:
+                    self.place[req] = (max(at - slot, 0), n)
+                return own[:slot] + self.text(tokens, at, k - slot), match
             if match:
                 return own[:k_in] + text[k_in:], match
         return own, match
@@ -152,6 +200,7 @@ def main() -> int:
     # 1. histories that grow, against the plain model
     R, LEN = 6, 1000  # 1000: the last block of positions is a partial one
     rng = random.Random(0)
+    stayed = two_places = held = lined_up = 0
     # the threshold, whether only greedy requests are overlaid, the most draft rows of a step, the drafter's most
     for min_match, greedy_only, KMAX, KD in (
         (1, False, 8, 8), (3, False, 8, 8), (16, False, 8, 8), (1, True, 8, 8), (3, True, 8, 8), (16, True, 8, 8),
@@ -290,8 +339,16 @@ def main() -> int:
             and ref.near_found >= (20 if min_match > L.LOCAL else 0) and ref.led_found >= (40 if KD < KMAX else 5),
             f"{rows} rows, {overlaid} of them overlaid, the text in the drafter's slots in {ahead}, the lead up "
             f"{ups} times and down {downs}, the text found near its place {ref.near_found} times and behind the "
-            f"drafter's drafts {ref.led_found}, {wrong} wrong{'; ' + first if first else ''}",
+            f"drafter's drafts {ref.led_found} (where they go back to it {ref.lined_up}), kept its place against a "
+            f"longer repeat {ref.stayed} times, had two places {ref.two_places} times (the old one held "
+            f"{ref.held}), {wrong} wrong{'; ' + first if first else ''}",
         )
+        stayed, two_places = stayed + ref.stayed, two_places + ref.two_places
+        held, lined_up = held + ref.held, lined_up + ref.lined_up
+    check("those histories took every way a place is found",
+          stayed >= 20 and two_places > held >= 20 and lined_up >= 50,
+          f"kept against a longer repeat {stayed}, two places {two_places}, of which the old one held {held}, "
+          f"the text from where the drafts go back to it {lined_up}")
 
     # 2. cases with a known answer
     LEN, KMAX = 4096, 8
@@ -473,8 +530,8 @@ def main() -> int:
     check("three tokens of the text are too few: the drafter's seven, the last token behind them, the place kept",
           got == (list(range(U, U + KD)) + [doc[143]] * (ROWS - KD), 0, [140, n0], True), str(got[1:]))
     got = after([U + 100] + doc[141:144], doc[144:151])
-    check("but a drafter that goes on with the text leads to it: the text behind its drafts",
-          got == (doc[144:168], 0, [140, n0], True), str(got[1:]))
+    check("but a drafter that goes on with the text leads to it: the text behind its drafts, and the place noted",
+          got == (doc[144:168], 0, [144, n0 + 4], True), str(got[1:]))
     got = after(list(range(U + 200, U + 248)) + doc[140:145], doc[145:152])
     check("48 tokens put in: still within the window", got == (doc[145:169], 5, [145, n0 + 53], True), str(got[1:]))
     got = after(list(range(U + 200, U + 249)) + doc[140:145])
@@ -509,8 +566,109 @@ def main() -> int:
     check("one whose last tokens lead nowhere: the text behind its drafts, as it stood",
           got == (doc[140:143] + [U + 500, U + 501, U + 502, U + 503] + doc[147:164], L.MAX_DEPTH, [140, n0], True),
           str(got[1:]))
+    # the drafter's last drafts lead nowhere, but behind the edit it begins with its drafts are the text's again
+    got = after([], [U + 500, U + 501] + doc[141:144] + [U + 502, U + 503])
+    check("two tokens for one, three of the text, two that lead nowhere: the text from where the drafts met it",
+          got == ([U + 500, U + 501] + doc[141:163], L.MAX_DEPTH, [140, n0], True), str(got[1:]))
+    got = after([], [U + 500] + doc[141:143] + [U + 501, U + 502, U + 503, U + 504])
+    check("two of the text are too few", got[0] == [U + 500] + doc[141:143] + [U + 501, U + 502, U + 503, U + 504]
+          + doc[147:164], str(got[1:]))
+    got = after([], [U + 500] + doc[149:152] + [U + 501, U + 502, U + 503])
+    check("eight tokens left out behind the edit: still met", got[0] == [U + 500] + doc[149:172], str(got[1:]))
+    got = after([], [U + 500] + doc[150:153] + [U + 501, U + 502, U + 503])
+    check("nine: not met", got[0] == [U + 500] + doc[150:153] + [U + 501, U + 502, U + 503] + doc[147:164],
+          str(got[1:]))
+    got = after([], [U + 500] + doc[140:143] + [U + 501, U + 502, U + 503])
+    check("a token put in before the text's: met one token back", got[0] == [U + 500] + doc[140:163], str(got[1:]))
+    got = after([U + 100] + doc[141:144], [U + 500] + doc[145:148] + [U + 501, U + 502, U + 503])
+    check("after a break that left three tokens: the text from where the drafts meet it, and the place noted",
+          got == ([U + 500] + doc[145:168], 0, [144, n0 + 4], True), str(got[1:]))
 
-    # 6. what a call costs
+    def every_line(lines):
+        """a request that copies the document from doc[140] with a token of its own at the start of every line
+        of ten tokens, each of its steps ending two tokens behind such a token (too few to find the place by):
+        (the steps whose drafts were the drafter's seven with the text behind them, the place after the last)"""
+        st.all_token_ids.gpu[0].fill_(-7)
+        put(st, 0, base)
+        wide.add_request(0)
+        start = torch.tensor([[U + 600] + doc[141:147]], dtype=torch.int64, device=dev)
+        wide.overlay(start, idx, one, temp, ROWS, KD)  # the place is noted here, by the text's own tokens
+        text = base + [U + 600] + doc[141:143]
+        good = 0
+        for line in range(lines):
+            at = 140 + 10 * line
+            put(st, 0, text)
+            mine7 = doc[at + 3 : at + 10]  # the drafter has the rest of the line
+            out = wide.overlay(torch.tensor([mine7], dtype=torch.int64, device=dev), idx, one, temp, ROWS, KD)
+            good += out[0].tolist() == mine7 + doc[at + 10 : at + 27]
+            text = text + mine7 + [U + 601 + line] + doc[at + 11 : at + 13]
+        return good, wide.state[0, 6:8].tolist()
+
+    got = every_line(30)
+    check("an edit at the start of every line, 30 lines: the place is kept by what the drafter's drafts lead to",
+          got == (30, [140 + 300 - 7, n0 + 300 - 7]), str(got))
+
+    # 6. a text with two places
+    R_, S_, TA, TB = doc[1000:1020], doc[1020:1050], doc[1100:1160], doc[1200:1260]
+    OLD, NEW = 500001, 500002  # the token the records have, and the one the answer puts there
+    # two records that differ in their ends, and the answer so far: the first with NEW for OLD, then the start of
+    # the second
+    prompt = doc[:300] + R_ + [OLD] + S_ + TA + [7] + R_ + [OLD] + S_ + TB + [8, 9]
+    a_copy = len(prompt)           # where the answer's copy of the first record begins
+    b_old = 300 + 112 + 20         # the second record's OLD
+    records = prompt + R_ + [NEW] + S_ + TA + [7] + R_
+    n1 = len(records)
+
+    def record(tail, drafter, rows=ROWS):
+        """a new request with `records`, one step whose drafter writes the edit (NEW and six of the record), then
+        the target's `tail` and one more step of `rows` with `drafter`: (its drafts, the tokens that repeat, the
+        place noted)"""
+        st.all_token_ids.gpu[0].fill_(-7)
+        put(st, 0, records)
+        wide.add_request(0)
+        edit = torch.tensor([[NEW] + S_[:6]], dtype=torch.int64, device=dev)
+        out = wide.overlay(edit, idx, one, temp, ROWS, KD)
+        first = out[0].tolist() == [NEW] + S_[:23] and wide.state[0, 6:8].tolist() == [b_old, n1]
+        put(st, 0, records + list(tail))
+        out = wide.overlay(torch.tensor([list(drafter)], dtype=torch.int64, device=dev), idx, one, temp, rows,
+                           min(rows, KD))
+        return out[0, :rows].tolist(), int(wide.matched[0]), wide.state[0, 6:8].tolist(), first
+
+    there = a_copy + 21  # behind the answer's NEW in its copy of the first record
+    got = record([NEW] + S_[:14], S_[14:21])
+    check("behind the edit the last tokens stand in the record copied before; the drafter's drafts line up with "
+          "the place the text was following, which goes on behind them",
+          got == (S_[14:30] + TB[:8], 0, [b_old + 15, n1 + 15], True), str(got[1:]))
+    nowhere = list(range(U + 700, U + 707))
+    got = record([NEW] + S_[:14], nowhere)
+    check("behind a drafter whose drafts do not: the record copied before",
+          got == (nowhere + S_[21:30] + TA[:8], L.MAX_DEPTH, [there + 14, n1 + 15], True), str(got[1:]))
+    got = record([NEW] + S_[:15], S_[15:22])
+    check("sixteen tokens behind the edit the record copied before counts as any place does",
+          got == (S_[15:30] + TA[:9], L.MAX_DEPTH, [there + 15, n1 + 16], True), str(got[1:]))
+    got = record([NEW] + S_[:16], S_[16:23])
+    check("but a place the text has followed for sixteen tokens is kept, though more repeat elsewhere",
+          got == (S_[16:30] + TB[:10], 16, [b_old + 17, n1 + 17], True), str(got[1:]))
+    got = record([NEW] + S_[:14], S_[14:21], rows=KD)
+    check("a step of the drafter's own count has no rows behind its drafts: the place with the most tokens",
+          got == (S_[14:21], L.MAX_DEPTH, [there + 14, n1 + 15], True), str(got[1:]))
+    # among equal repeats, the one nearest to the place the request follows: the document twice, the request on
+    # the first
+    twice = doc[:400] + [7] + doc[:400] + [8, 9] + doc[100:132]
+    st.all_token_ids.gpu[0].fill_(-7)
+    put(st, 0, twice)
+    wide.add_request(0)
+    out = wide.overlay(torch.tensor([doc[132:139]], dtype=torch.int64, device=dev), idx, one, temp, ROWS, KD)
+    latest = wide.state[0, 6:8].tolist() == [401 + 132, len(twice)]
+    wide.state[0, 6] = 132  # the request was on the first of the two
+    put(st, 0, twice + doc[132:140])
+    out = wide.overlay(torch.tensor([doc[140:147]], dtype=torch.int64, device=dev), idx, one, temp, ROWS, KD)
+    check("of two repeats of 32 tokens a new request takes the later one, and one that follows a place the one "
+          "that place goes on with",
+          latest and (out[0].tolist(), wide.state[0, 6:8].tolist()) == (doc[140:164], [140, len(twice) + 8]),
+          str(wide.state[0, 6:8].tolist()))
+
+    # 7. what a call costs
     for length in (4096, 32768, 327680):
         st = states(2, length)
         lookup = L.Lookup(st, 2, length, KMAX, 16, False, dev)

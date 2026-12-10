@@ -406,6 +406,55 @@ class SpecLookupTest(unittest.TestCase):
         t.update(doc + doc[100:140] + doc[140:150] + [5] + doc[151:160])
         self.assertEqual((t.src, t.run, t.resyncs, t.gap), (160, 9, 1, 26.0))
 
+    def test_two_places(self):
+        """Right behind an edit the text's last tokens also stand where the same edit was made before."""
+        rng = random.Random(1)
+        doc = rng.sample(range(1000, 60000), 400)
+        head, tail_a, tail_b = doc[:20], doc[100:160], doc[200:260]
+        body, other = doc[20:50], doc[50:80]
+        old, new = 5, 6
+        for second, held in ((body, 3), (other, 14)):
+            # two records with `old` in them, and the answer: the first with `new` for `old`, then the second
+            # as far as its `old`
+            prompt = doc[300:400] + head + [old] + body + tail_a + [7] + head + [old] + second + tail_b + [8, 9]
+            b_old = 100 + 112 + 20
+            copy_new = len(prompt) + 20      # the answer's `new`
+            t = _Text(MATCH, 2 * ROWS)
+            text = prompt + head + [new] + body + tail_a + [7]
+            t.update(text)
+            self.assertEqual(t.src, b_old - 20)                   # on the second record
+            text += head
+            t.update(text)
+            self.assertEqual((t.src, t.run), (b_old, MATCH + 20))
+            text += [new]                                         # the edit; the answer has made it before
+            t.update(text)
+            lost_at = len(text) - 1
+            self.assertEqual((t.src, t.lost_at, t.lost_src, t.resyncs), (-1, lost_at, b_old, 0))
+            text += body[:held]                                   # which is where these tokens stand too
+            t.update(text)
+            self.assertEqual((t.src, t.lost_at, t.resyncs), (-1, lost_at, 0))
+            text.append(body[held])
+            t.update(text)
+            if second is body:   # the fourth token of the record: back on the place it was following
+                self.assertEqual((t.src, t.run, t.resyncs), (b_old + 5, 4, 1))
+            else:                # the answer goes on like its first record: that place, sixteen tokens on
+                self.assertEqual((t.src, t.run, t.resyncs), (copy_new + 16, MATCH, 1))
+        # a place near the one the text was following counts at once (a threshold below LOCAL: the search
+        # near the place needs LOCAL tokens)
+        for between, held in ((20, False), (60, True)):
+            source = doc[:20] + [old] + doc[100:100 + between] + [9] + doc[18:20] + [new] + doc[200:210] + [8, 9]
+            there = 20 + 1 + between + 1 + 2 + 1     # behind that `new`: 24 or 64 tokens from doc[20]'s place
+            t = _Text(3, 2 * ROWS)
+            text = source + doc[:20]
+            t.update(text)
+            self.assertEqual(t.src, 20)
+            text += [new]
+            t.update(text)
+            self.assertEqual((t.src, t.resyncs), (-1, 0) if held else (there, 1))
+            text += doc[200:202]                                  # three tokens since the break
+            t.update(text)
+            self.assertEqual((t.src, t.resyncs), (there + 2, 1))
+
     def test_count(self):
         doc = random.Random(1).sample(range(1000, 60000), 900)
         prompt = len(doc) + 3
@@ -454,14 +503,16 @@ class SpecLookupTest(unittest.TestCase):
         doc = random.Random(4).sample(range(1000, 60000), 2000)
         prompt = len(doc) + 3
 
-        def steps(tail, prompt=prompt, sent=(KD, KD)):
-            """the count for a request whose text the scheduler saw grow step by step to the prompt and `tail`"""
+        def steps(tail, prompt=prompt, sent=(KD, KD), kept=KD):
+            """the count for a request whose text the scheduler saw grow step by step to the prompt and `tail`,
+            and whose steps kept `kept` of the drafter's count (all of it, as a copy does)"""
             ctl = SpecAdaptK(KD, RD, levels=LEVELS, match=MATCH)
             r = asked(doc + [7, 8, 9], prompt)
             count = ctl.choose(ROWS, ["a"], {"a": r})
             for piece in tail:
                 r._all_token_ids.extend(piece)
                 ctl.requests["a"].sent = sent
+                ctl.observe("a", KD, kept)
                 count = ctl.choose(ROWS, ["a"], {"a": r})
             return count, ctl.requests["a"].text
 
@@ -491,6 +542,12 @@ class SpecLookupTest(unittest.TestCase):
         self.assertEqual(steps(once + [[6] * (PATIENCE - 1)])[0], LOW)
         self.assertLessEqual(steps(once + [[6] * PATIENCE])[0], KD)
         self.assertLessEqual(steps([doc[0:16], doc[16:100] + [5]])[0], KD)   # not one that never came back
+        # nor one whose steps keep half of the drafter's count: the rows behind it are not reached. Lines that
+        # resemble each other give such breaks and such places, and are no copy
+        self.assertLessEqual(steps(once, kept=KD // 2)[0], KD)
+        self.assertLessEqual(steps(once[:3], kept=KD // 2)[0], KD)            # also back on its source
+        self.assertEqual(steps(once[:3])[0], ROWS)
+        self.assertEqual(steps([doc[0:16], doc[16:100]], kept=KD // 2)[0], ROWS)   # a first source is taken as before
         # a repeat that is no copy: its 16 tokens stood earlier, the text went elsewhere, and four tokens repeat
         # near that place, as they do in any text with a pattern. The drafter's count, until the request has
         # followed that source for HELD tokens: then it is a copy that went on after an edit
