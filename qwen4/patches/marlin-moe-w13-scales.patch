@@ -1,0 +1,57 @@
+The WNA16 MoE oracle's Marlin path (GPTQ, AWQ, compressed-tensors, ModelOpt INT8_PB_WO) permuted w13's group
+scales with K taken as intermediate_size_per_partition, while w13's K is the hidden size. marlin_permute_scales
+takes the per-group permutation only while group_size < size_k, so once the partition was no larger than the group
+(TP=4 at group 128 on Qwen4: 512 / 4 = 128) w13 got the single-group permutation and the experts' output was wrong.
+K now comes from each projection's own scales (groups times group size), in the GPTQ and the AWQ layout alike.
+
+Kind: fix
+What: Marlin MoE w13 scale permutation sized by the hidden size, not the intermediate partition
+Upstream: vllm #73042 (open; same fix, plus INC's tile padding), issue vllm #73041
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the wheel carries vllm #73042
+
+--- exported from a54d314 (marlin-moe-w13-scales); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/oracle/int_wna16.py b/model_executor/layers/fused_moe/oracle/int_wna16.py
+index b7dbb04..7ec896d 100644
+--- a/model_executor/layers/fused_moe/oracle/int_wna16.py
++++ b/model_executor/layers/fused_moe/oracle/int_wna16.py
+@@ -792,13 +792,15 @@
+     )
+ 
+     # --- Permute scales ---
++    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
++    # HyperQwen (marlin-moe-w13-scales): w13's K is the hidden size. intermediate_size_per_partition picked the
++    # single-group permutation once it was no larger than the group (TP=4, group 128 on Qwen4: 512 / 4 = 128).
+     marlin_w13_scales = marlin_moe_permute_scales(
+         s=marlin_w13_scales,
+-        size_k=layer.intermediate_size_per_partition,
++        size_k=marlin_w13_scales.shape[1] * group_size_or_pack_factor,
+         size_n=marlin_w13_scales.shape[2],
+         group_size=group_size,
+     )
+-    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
+     marlin_w2_scales = marlin_moe_permute_scales(
+         s=marlin_w2_scales,
+         size_k=marlin_w2_scales.shape[1] * group_size_or_pack_factor,
+@@ -902,16 +904,18 @@
+         num_bits=weight_bits,
+     )
+ 
++    # HyperQwen (marlin-moe-w13-scales): each projection's K from its scales, as in _process_weights_marlin
++    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
+     marlin_w13_scales = marlin_moe_permute_scales(
+         s=w13_scales,
+-        size_k=layer.intermediate_size_per_partition,
++        size_k=w13_scales.shape[1] * group_size_or_pack_factor,
+         size_n=w13_scales.shape[2],
+         group_size=group_size,
+     )
+ 
+     marlin_w2_scales = marlin_moe_permute_scales(
+         s=w2_scales,
+-        size_k=layer.intermediate_size_per_partition,
++        size_k=w2_scales.shape[1] * group_size_or_pack_factor,
+         size_n=w2_scales.shape[2],
+         group_size=group_size,
+     )
