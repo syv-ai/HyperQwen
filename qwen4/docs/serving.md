@@ -99,6 +99,17 @@ What the recipe sets, and why:
   instead of 1,713 with 6 preemptions in two minutes instead of 87, and wait 2.9 s for their first token instead
   of 2.2 ([Results](results.md#streams-and-context)); with one-line prompts, staggered or not, and with 190-token
   prompts nothing moves. 6% gives no more. `-- --watermark 0` behind the line turns it off.
+- `MODE=conc` passes `--prefill-schedule-interval 4`: while requests decode, the prompts that arrive are read in
+  every fourth step, several in one step. A step that reads a prompt next to 96 decode rows takes about 51 ms
+  where a decode step takes 31, and with requests arriving all the time every step was such a step. 96 streams
+  whose requests arrive as the answers end run at 2,800 tok/s instead of 2,668 (answers of 256 to 768 tokens)
+  and at 2,170 instead of 1,874 with answers of 32 to 96 tokens, and their first token comes no later
+  ([Results](results.md#streams-and-context)). A prompt that arrives at an idle server is read at once, and a
+  prompt that is being read in chunks goes on in every step (`prefill-interval-chunks`: under vLLM's own rule
+  its chunks wait too, and 12k-token prompts got their first token after 2.7 s instead of 2.3). An interval of
+  2 gives 2,785 and 2,084 tok/s, 8 no more than 4 with the first token 0.13 s later. The 96-stream figure
+  above, whose requests start together, does not move, and neither do requests that wait for KV pages.
+  `-- --prefill-schedule-interval 1` behind the line turns it off.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of

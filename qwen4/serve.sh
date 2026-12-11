@@ -298,6 +298,14 @@ args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-s
 # queue instead (docs/results.md). Nothing changes while the requests fit, and 6% gives no more. Not with the host
 # tier, whose requests are admitted by its own pool.
 [ "$MODE" = conc ] && [ "$HOST_KV" = 0 ] && args+=(--watermark 0.03)
+# MODE=conc: while requests decode, new prompts are read in every fourth step. A step that reads a prompt next to
+# the 96 decode rows is a prefill step, about 51 ms where the decode graph takes 31, and with requests arriving
+# all the time every step was one. 96 streams whose requests arrive as the answers end run 5% faster, 16% with
+# answers of 32 to 96 tokens, and their first token comes no later (docs/results.md). A prompt that arrives at
+# an idle server is read at once, and one that is being read in chunks goes on in every step
+# (prefill-interval-chunks: vLLM's own rule makes long prompts wait). Not with the host tier, which reads one
+# request.
+[ "$MODE" = conc ] && [ "$HOST_KV" = 0 ] && args+=(--prefill-schedule-interval 4)
 if [ "$HOST_KV" -gt 0 ]; then
   tier="{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}"
   if [ "$HOST_CHATS" -gt 0 ]; then
