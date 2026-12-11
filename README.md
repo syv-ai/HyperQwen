@@ -55,8 +55,11 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
   "chat_template_kwargs": {"enable_thinking": false}}'
 ```
 
-**[The setup guide](qwen4/README.md)** has the rest: longer requests for coding agents, the options, running it
-without Docker, and what to do when it does not start.
+For a coding agent or a chat app (Hermes, Cline, Open WebUI) start it with `MODE=agent` instead: they send their
+tools and the whole conversation with every request, and that mode gives them 98,304 tokens of context.
+
+**[The setup guide](qwen4/README.md)** has the rest: the options, running it without Docker, and what to do when
+it does not start.
 
 ## Modes
 

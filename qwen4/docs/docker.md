@@ -19,7 +19,8 @@ docker compose logs -f
 ```
 
 `MODE=mtp` in front of the `up` line serves one user with the fastest single answer, `MODE=dflash` the fastest in
-code, edits and worked math (it fetches the drafter too). A card runs one mode at a time: `up` with another `MODE`
+code, edits and worked math (it fetches the drafter too), and `MODE=agent` one coding agent or chat app with
+98,304 tokens of context. A card runs one mode at a time: `up` with another `MODE`
 replaces the container. The first `up` gets the image, fetches the checkpoint into `models/` at the top of the
 checkout and compiles the kernels into a volume; a later start does none of the three.
 
