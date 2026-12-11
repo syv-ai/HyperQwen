@@ -59,6 +59,7 @@ RUN set -e; SP=$(venv/bin/python -c 'import vllm, os; print(os.path.dirname(vllm
     bash patches/apply.sh "$SP"; \
     bash kvarn/install.sh; \
     bash verify.sh --install; \
+    venv/bin/python bench/test_json_response_backend.py; \
     venv/bin/python bench/test_draft_vocab_stats.py; \
     venv/bin/python bench/test_gdn_checkpoint_safety.py; \
     venv/bin/python bench/test_gdn_multi_checkpoint.py; \

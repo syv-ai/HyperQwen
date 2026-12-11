@@ -5,7 +5,7 @@
 #   prepare   only the fetch
 #   anything else is run as a command (bash, python qwen4/bench/qa_eval.py, ...)
 #
-# MODE (conc when unset, mtp or dflash) and serve.sh's other knobs come from the environment, and what follows
+# MODE (conc when unset, mtp, dflash or agent) and serve.sh's other knobs come from the environment, and what follows
 # "serve" goes to `vllm serve`. The server listens on every address of the container: publish the port only where
 # it may be reached (-p 127.0.0.1:8000:8000), and set VLLM_API_KEY when that is more than this machine.
 #
@@ -105,7 +105,7 @@ cmd=${1:-serve}; shift || true
 case "$cmd" in
   serve|prepare)
     export MODE=${MODE:-conc}
-    case "$MODE" in conc|mtp|dflash) ;; *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;; esac
+    case "$MODE" in conc|mtp|dflash|agent) ;; *) echo "MODE must be conc, mtp, dflash or agent" >&2; exit 2 ;; esac
     if [ -z "${MODEL:-}" ]; then
       MODEL=$MODELS/${HF_REPO##*/}
       fetch "$HF_REPO" "$HF_REVISION" "$MODEL"

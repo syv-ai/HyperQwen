@@ -4,6 +4,7 @@
 #   MODE=conc   bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
 #   MODE=mtp    bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
 #   MODE=dflash bash qwen4/serve.sh   # single stream, code and structured text: DFlash2, 1 to 7
+#   MODE=agent  bash qwen4/serve.sh   # one coding agent or chat app: MODE=mtp, 98k tokens, prefix caching
 #
 # MODEL is a converted checkpoint's directory, and DRAFT (MODE=dflash) the DFlash2 drafter's. Without them it is
 # models/Qwen4-35B-A3B-HyperQwen and models/Qwen4-35B-A3B-Dflash2 at the top of the checkout, where the README's
@@ -43,6 +44,16 @@ case "$HOST_KV" in
   ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
 esac
 HOST_KV=$((10#$HOST_KV))
+# MODE=agent: one coding agent or chat app (Hermes, Cline, Open WebUI). Such a client sends its tools and the whole
+# conversation with every request and asks for tens of thousands of tokens of context, where the modes ship with
+# 4,096 for speed. It is MODE=mtp with requests of up to 98,304 tokens, one at a time, and prefix caching, so that
+# a turn reads only what is new (docs/serving.md has the 3090's numbers). MML, SEQS and KVM in front are taken as
+# they are; with HOST_KV the context is the host tier's.
+if [ "$MODE" = agent ]; then
+  MODE=mtp
+  [ "$HOST_KV" -gt 0 ] || { MML=${MML:-98304}; SEQS=${SEQS:-1}; KVM=${KVM:-2200000000}; }
+  set -- --enable-prefix-caching "$@"
+fi
 # host-chats: with prefix caching alone a chat's state stays on the card until the next long prompt is read, and
 # a chat that comes back behind another one is read again (7 s for 40,000 tokens, 31 s for 150,000). With
 # HOST_CHATS=<n> next to HOST_KV, the selection index of every token in the pool and two GDN states a chat stay
@@ -314,7 +325,7 @@ case "$MODE" in
     adapt 0.065 7 7 20 1
     mml=4096
     spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$rows,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
-  *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
+  *) echo "MODE must be conc, mtp, dflash or agent" >&2; exit 2 ;;
 esac
 if [ "$HOST_KV" -gt 0 ]; then
   # MODE=dflash drafts 7 tokens, and with 3 its drafter is the slower of the two (see mtp above for the limit).

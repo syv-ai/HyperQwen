@@ -265,6 +265,18 @@ qwen_kv_offload_args() {
   fi
 }
 
+# The GDN recurrent state dtype for the single-user launchers. bf16, because vLLM's fused CUDA GDN spec-decode
+# kernel takes only fp32/bf16 state and float16 sends every DFlash2/MTP step to the Triton fallback (docs/gotchas.md 10).
+# A --dtype float16 launch (Turing) keeps float16: that kernel needs a bf16 model anyway, and sm75 has no bf16.
+# An explicit --mamba-ssm-cache-dtype in EXTRA_ARGS still wins, because EXTRA_ARGS comes later in the argv.
+qwen_ssm_dtype() {
+  SSM_DTYPE=bfloat16
+  case " ${EXTRA_ARGS:-} " in
+    *" --dtype float16 "*|*" --dtype=float16 "*|*" --dtype fp16 "*|*" --dtype=fp16 "*|*" --dtype half "*|*" --dtype=half "*)
+      SSM_DTYPE=float16 ;;
+  esac
+}
+
 # vLLM 0.34 turns on the extensible KV cache by default on CUDA; these launchers turn it off, keeping 0.33's sizing,
 # unless EXTRA_ARGS names it (docs/vllm-0.34.md, "The extensible KV cache": what it costs and when turning it on pays).
 qwen_extensible_kv_args() {

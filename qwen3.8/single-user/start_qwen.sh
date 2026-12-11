@@ -118,6 +118,7 @@ resolve_effective_config single
 qwen_check_bool_knobs
 # KV_OFFLOAD_GB=N: the CPU KV tier as a flag, ahead of everything below that reads EXTRA_ARGS.
 qwen_kv_offload_args
+qwen_ssm_dtype
 qwen_prefix_cache
 qwen_kv_offload_shm_check
 
@@ -646,7 +647,7 @@ if [ "$SPEC" = "dflash2" ]; then
   RESIDENT_OK=1
   RESIDENT_ARGS=" $ATTN_ARGS ${EXTRA_ARGS:-} "
   RESIDENT_KV=$(printf %s "$RESIDENT_ARGS" | sed -En 's/.* --kv-cache-dtype[= ]([^ ]+) .*/\1/p')
-  RESIDENT_SSM=$(printf %s " --mamba-ssm-cache-dtype float16$RESIDENT_ARGS" | sed -En 's/.* --mamba-ssm-cache-dtype[= ]([^ ]+) .*/\1/p')
+  RESIDENT_SSM=$(printf %s " --mamba-ssm-cache-dtype $SSM_DTYPE$RESIDENT_ARGS" | sed -En 's/.* --mamba-ssm-cache-dtype[= ]([^ ]+) .*/\1/p')
   case "$RESIDENT_KV" in
     bfloat16|auto|"")    RESIDENT_TGT=4096; RESIDENT_DFT=4096 ;;
     int8_per_token_head) RESIDENT_TGT=2080; RESIDENT_DFT=2112 ;;
@@ -1073,7 +1074,7 @@ qwen_exec venv/bin/vllm serve "$MODEL" \
   --api-server-count $API_SERVERS \
   "${VISION_ARGS[@]}" \
   $ATTN_ARGS \
-  --mamba-ssm-cache-dtype float16 \
+  --mamba-ssm-cache-dtype $SSM_DTYPE \
   "${ASYNC_ARGS[@]}" \
   --max-num-batched-tokens 2048 \
   "${SPEC_ARGS[@]}" \

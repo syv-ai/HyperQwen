@@ -149,8 +149,14 @@ Things that each cost us hours, in rough order of pain. Worth skimming before yo
 10. **Don't chase the DeltaNet kernels.** `bench/tune_gdn.py` microbenchmarks
     the decode kernel across block/warp configs: it already runs at ~85% of the
     3090's memory bandwidth and every variant lands within 3%. The state dtype is the
-    lever, not the kernel: `--mamba-ssm-cache-dtype float16`, which both start
-    scripts pass. (This used to cite a numbered entry that no longer exists.)
+    lever, not the kernel: a 2-byte state instead of the model's fp32. Batch mode passes
+    `--mamba-ssm-cache-dtype float16`. The single-user launchers pass `bfloat16`
+    (`qwen_ssm_dtype`, launcher_common.sh), because vLLM's fused CUDA GDN spec-decode
+    kernel takes only bf16 or fp32 state and float16 falls back to the Triton path:
+    bf16 was 1.2-1.8% faster per DFlash2 step on a 3090 at 1k-64k context, 0.7-1.2% on
+    a 4090 and 3-4% on a 5090, with no quality change on the 4090 (#487). A `--dtype
+    float16` launch (Turing) keeps float16. (This used to cite a numbered entry that no
+    longer exists.)
 11. **The draft vocabulary is the single-user ceiling.** A draft head can only
     propose tokens in its id list; a miss is a certain rejection that also ends
     the chain. Count the list over the model's *own* outputs (`drafter/gen_data.py`,
