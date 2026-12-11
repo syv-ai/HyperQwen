@@ -84,14 +84,29 @@ the many rows only when every request in it is copying.
 ## What it takes
 
 - **KV cache.** A request's recurrent state keeps a record of every draft row of its last step, and every page
-  of the KV cache has that state's size: 9.5 MB with 63 rows instead of 3.1. A request holds a fixed number of
-  such pages whatever its length, so the same `KVM` holds fewer tokens. The default 700 MB hold 12,101 tokens in
+  of the KV cache is sized for that state: 10.7 MB with 63 rows in `MODE=mtp` (9.7 in `MODE=dflash`) instead of
+  3.1. A request holds a fixed number of such pages whatever its length, so the same `KVM` holds fewer tokens.
+  The default 700 MB hold 12,101 tokens in
   `MODE=mtp` and 10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`), which is still the two requests of
   4,096 tokens the modes ship with; at `MML=8192` it is 19,721 and 17,625 (37,281 and 29,239). `KCOPY=24` gives
   most of it back (30,996 and 24,401 at `MML=8192`), `LOOKUP=0` all of it; a larger `KVM` buys it instead. The
   settings for long requests hold 90,415 tokens in `MODE=mtp` (`MML=32768 SEQS=4 KVM=1600000000`) and 83,558 in
   `MODE=dflash` (`MML=32768 KVM=1500000000`), and one request of 163,840 tokens still fits in `MODE=mtp`
   (`MML=163840 SEQS=1 KVM=2200000000`: 167,936 tokens, 175,400 with `KCOPY=24`).
+- **More sequences.** A running request holds 17 of those pages whatever its length (18 in `MODE=dflash`): 182
+  MB with 63 rows where it is 53 with the MTP head's eight. So the launcher takes the 63 rows only while `KVM` is 325 MB
+  or more for each of the `SEQS` sequences, which the modes' own 700 MB for two are, and the settings for long
+  requests above.
+  With more sequences than that a step keeps the drafter's count, as with `KCOPY=K`, and the launcher prints the
+  `KVM` that has the room; `KCOPY=63` or `KCOPY=24` in front takes the rows whatever the cache. Measured with
+  `MODE=mtp K=4 SEQS=8 KVM=1400000000 MML=16384` and 8 requests at a time (`bench/ctx_bench.py`, 120 s, issue
+  #542):
+
+  | | `KCOPY=63` | `KCOPY=24` | the launcher's own (4 rows) |
+  |---|---|---|---|
+  | requests of 16,384 tokens the cache holds | 3.6 | 4.9 | 5.5 |
+  | 3,044-token prompts | 430 tok/s, 5 to 6 running, first token 3.1 s | 467, 8 running, 0.8 s | 466, 8 running, 0.8 s |
+  | 6,043-token prompts | 274 tok/s, 4 to 5 running, first token 7.0 s | 298, 8 running, 1.4 s (cache 95% full) | 303, 8 running, 1.5 s (74%) |
 - **Card memory.** 0.33 to 0.36 GiB more than without it (the CUDA graphs of the two row counts and the buffers
   of a 64-row step).
 - **Start.** 4 to 7 s longer (the same graphs).
@@ -110,7 +125,7 @@ In front of the serve line, as `MODE`:
 | | |
 |---|---|
 | `LOOKUP=16` | the tokens a request has to repeat before its text is drafted; `0` turns it off |
-| `KCOPY=63` | the most draft rows of a step for a request that repeats its text, up to 63. `KCOPY=24` keeps most of the KV cache and about two thirds of the speed |
+| `KCOPY=63` | the most draft rows of a step for a request that repeats its text, up to 63. Unset, it is 63 while `KVM` has room for `SEQS` requests' states at that size (above), else `K`. `KCOPY=24` keeps most of the KV cache and about two thirds of the speed |
 
 With `ADAPT=0` (the same number of drafts in every step) and with `HOST_KV` a step keeps the drafter's count;
 `MODE=dflash` then still takes the text into the drafter's seven slots, `MODE=mtp` does without. Under the

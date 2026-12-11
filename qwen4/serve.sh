@@ -13,7 +13,8 @@
 # Knobs: PORT (8000), K (the most draft tokens of a step: 8 in mtp, 7 in dflash), ADAPT (what one more draft token
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
-# 0: off), KCOPY (63: the most draft tokens of such a step; K or less: never more than K), KVM (KV cache bytes),
+# 0: off), KCOPY (the most draft tokens of such a step: 63 while the KV cache has room for SEQS requests' states
+# at that size, else K; K or less: never more than K), KVM (KV cache bytes),
 # SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
 # directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
@@ -195,7 +196,23 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
     ''|0*|*[!0-9]*) echo "K=$K: K is the most draft tokens of a step, a whole number from 1 up" >&2; exit 2 ;;
   esac
   export HQ_SPEC_ADAPT=$ADAPT
-  LOOKUP=${LOOKUP:-16} KCOPY=${KCOPY:-63}
+  LOOKUP=${LOOKUP:-16}
+  # KCOPY's own value: 63 while the KV cache has room for that. A running request holds 17 pages whatever its
+  # length (one for each of the 16 GDN pairs and one more), and a page is 10.7 MB with 63 rows where it is 3.1
+  # with eight: 182 MB of the cache per request instead of 53, before a token of its context. So the 63 rows
+  # are taken while KVM is 325 MB per sequence or more (that state and 12k tokens of context), which the modes'
+  # own 700 MB for two sequences are. Below that the states crowd the contexts out: 8 requests on 1.4 GB ran 4
+  # or 5 at a time and were preempted, at half the tokens per second (issue #542). There a step keeps the
+  # drafter's count, as with KCOPY=K.
+  lean=
+  if [ -z "${KCOPY:-}" ]; then
+    KCOPY=63
+    case "${SEQS:-$seqs}:${KVM:-$kvm}" in
+      *[!0-9:]*|:*|*:) ;;   # not numbers: vllm serve says so
+      *) lean=$(( 324694016 * 10#${SEQS:-$seqs} ))
+         if [ "$lean" -le $(( 10#${KVM:-$kvm} )) ]; then lean=; else KCOPY=$K; fi ;;
+    esac
+  fi
   case "$LOOKUP$KCOPY" in
     ''|*[!0-9]*) echo "LOOKUP=$LOOKUP KCOPY=$KCOPY: whole numbers (LOOKUP=0: no drafts from the request's text)" >&2; exit 2 ;;
   esac
@@ -203,7 +220,14 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
   # $5: whether the mode's drafter leaves its own slots to the text (dflash). Without that, and without more rows
   # than K (ADAPT=0, a KCOPY of K or less, HOST_KV), the text has no slot to go to.
   rows=$K   # the most draft tokens of a step, the drafter's or the text's
-  [ "$LOOKUP" = 0 ] || [ "$ADAPT" = 0 ] || [ "$HOST_KV" -gt 0 ] || [ "$KCOPY" -le "$K" ] || rows=$KCOPY
+  if [ "$LOOKUP" != 0 ] && [ "$ADAPT" != 0 ] && [ "$HOST_KV" = 0 ]; then
+    [ "$KCOPY" -le "$K" ] || rows=$KCOPY
+    [ -z "$lean" ] || [ "$K" -ge 63 ] ||
+      echo "[qwen4] SEQS=${SEQS:-$seqs} on a KV cache of $(( 10#${KVM:-$kvm} / 1000000 )) MB: a step keeps to the" \
+           "drafter's $K draft tokens. The 63 rows for an answer that repeats its prompt take about 180 MB of the" \
+           "cache for every running request, whatever its length: KVM=$lean or more has the room, and KCOPY=63 or" \
+           "KCOPY=24 in front takes them as it is (docs/spec-lookup.md)." >&2
+  fi
   if [ "$LOOKUP" -gt 0 ] && { [ "$rows" -gt "$K" ] || [ "${5:-0}" = 1 ]; }; then
     # 64 rows of a request, its last token and 63 drafts, are the most the sparse attention's index kernel takes
     [ "$rows" -le 63 ] || { echo "KCOPY=$KCOPY: a step verifies at most 63 draft tokens" >&2; exit 2; }
@@ -231,6 +255,7 @@ case "$MODE" in
   mtp)
     export HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}
     export HQ_GDN_REPLAY=1
+    seqs=2 kvm=700000000   # before adapt, which gives the draft rows by them
     if [ "$HOST_KV" -gt 0 ]; then
       # host-kv: on sm_86 the kernel that resolves which of a step's rows are on the card has shared memory for
       # the rows of 4 tokens (of 3 with 7 or 8 drafts), and a step of more tokens takes a launch for each such
@@ -242,7 +267,7 @@ case "$MODE" in
     else
       adapt 0.15 8 2 22   # 20 attention layers and the MTP layer's 2
     fi
-    mml=4096 seqs=2 kvm=700000000
+    mml=4096
     spec="{\"method\":\"mtp\",\"num_speculative_tokens\":$rows}" ;;
   dflash)
     # DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2): one pass of a 5-layer drafter proposes 7 tokens from five of the
@@ -259,8 +284,9 @@ case "$MODE" in
         echo "  hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir $DRAFT" >&2; exit 2; }
     fi
     draft=${DRAFT//\\/\\\\}; draft=${draft//\"/\\\"}   # as a JSON string
+    seqs=2 kvm=700000000
     adapt 0.065 7 7 20 1
-    mml=4096 seqs=2 kvm=700000000
+    mml=4096
     spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$rows,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
   *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
 esac

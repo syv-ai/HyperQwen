@@ -187,10 +187,15 @@ What the recipe sets, and why:
   [Copies and edits](spec-lookup.md)). `LOOKUP` is how many tokens have to repeat before the text is drafted (16;
   `0` turns it off) and `KCOPY` the most draft rows of a step for a request that repeats its text (63, which is
   also the most a step verifies; `K` or less keeps every step at the drafter's count). The cost is KV cache: a
-  page grows with `KCOPY` (9.5 MB at 63 rows, 5.0 at 24, 3.1 with `LOOKUP=0`), and a request holds a fixed number
-  of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in `MODE=mtp` and
+  page grows with `KCOPY` (10.7 MB at 63 rows in `MODE=mtp`, 5.0 at 24, 3.1 with `LOOKUP=0`), and a request holds
+  a fixed number of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in
+  `MODE=mtp` and
   10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`); at `MML=8192` 19,721 and 17,625 (37,281 and 29,239
   with `LOOKUP=0`, 30,996 and 24,401 with `KCOPY=24`, which has about two thirds of the speed on a long copy).
+  With less than 325 MB of `KVM` per sequence (a running request holds 182 MB of it at 63 rows, whatever its
+  length) the launcher leaves the rows out and says so: with `SEQS=8 KVM=1400000000` the 63 rows let 5 of 8
+  requests run and made the others wait 3 to 7 s for their first token
+  ([Copies and edits](spec-lookup.md#what-it-takes)).
   With `ADAPT=0` and with `HOST_KV` a step keeps the drafter's count: `MODE=dflash` then still takes the text
   into the drafter's seven slots, `MODE=mtp` does without.
 - DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,
