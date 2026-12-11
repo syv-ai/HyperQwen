@@ -1,0 +1,398 @@
+HQ_GDN_PREFILL_SERIAL=<tokens> (unset or 0: off). A step with at most that many prompt tokens and no draft
+checkpoints runs the GDN layers' prefill as one Triton kernel that walks the recurrence token by token
+(hq_gdn_serial.py), in place of FLA's chunked chain (prepare, chunk kernels, scatter: about 1.2 ms a layer at
+any size). The kernel reads the state from its block and writes it back; the int8 state goes through
+gather8/scatter8 in fp32.
+
+Measured on an RTX 3090 (job psr1, 2026-12-11), MODE=mtp SEQS=8 with 512:
+- one request at a time, 48-token answers: 167.4 -> 187.1 tok/s, first token 85 -> 54 ms
+- 8 short answers at a time: 560 -> 656 tok/s
+- 840-token prompts: unchanged
+2048 is too high (8 x 840 tokens: 561 -> 490). MODE=conc loses with it (96 short answers: 2,367 -> 2,167), so it
+stays off there. Output against fp64: 1.66e-3 relative (the chain: ~3.3e-3).
+
+Not shipped: NLL, QA, repeat-check references and dflash are still to run.
+
+--- exported from 5401b47fc (gdn-prefill-serial); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/mamba/gdn/hq_gdn_serial.py b/model_executor/layers/mamba/gdn/hq_gdn_serial.py
+new file mode 100644
+index 000000000..675c9b5f2
+--- /dev/null
++++ b/model_executor/layers/mamba/gdn/hq_gdn_serial.py
+@@ -0,0 +1,288 @@
++"""GDN prefill of a short prompt in one kernel launch (gdn-prefill-serial).
++
++The Triton/FLA prefill of a step is a chain of kernels a layer: a gather of the initial states, the cumulative
++decay, K K^T, a triangular solve in up to three kernels, w and u, the state scan, the output, and a scatter of the
++final states. That is right for a long prompt, whose chunks of 64 tokens run side by side. For a prompt of a few
++dozen tokens nearly all of the layer's time is the launches: on an RTX 3090 the chain takes 1.2 ms a layer
++whatever the prompt, 35 ms over the 30 layers, in a step whose decode rows take 3.
++
++This kernel runs the recurrence token by token, as the decode kernels do, on what the post-conv prep made (q and
++k l2-normalized, the decay in log space, beta): one launch, the state read from its block and written back to it.
++Its time grows with the prompt (about 1 microsecond a token and layer), so a step takes it only up to
++HQ_GDN_PREFILL_SERIAL prompt tokens (0, the default: never).
++
++The numbers are the chain's up to rounding: the chain keeps the solved triangle in bf16, this keeps the state in
++fp32 from the first token to the last, and one prompt read in two steps leaves the same state as in one.
++"""
++import os
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++BV_DEFAULT = 32
++
++
++def _limit() -> int:
++    v = os.environ.get("HQ_GDN_PREFILL_SERIAL", "").strip()
++    if not v:
++        return 0
++    if not v.isdigit():
++        raise ValueError(f"HQ_GDN_PREFILL_SERIAL={v!r}: the most prompt tokens of a step for the serial kernel, 0: off")
++    return int(v)
++
++
++LIMIT = _limit()
++
++
++def takes(num_tokens: int, backend: str, has_checkpoint: bool, state_ndim: int) -> bool:
++    """Whether a step's prompt rows go through the serial kernel: a Triton/FLA step of at most LIMIT prompt
++    tokens that stores no prefix-cache checkpoint (those are states inside the chunk, which the chain exports)."""
++    return 0 < num_tokens <= LIMIT and backend == "triton" and not has_checkpoint and state_ndim == 4
++
++
++# One build for every step: the index and mask tensors are slices that start anywhere, and a stride of 1 is not a
++# constant here (Triton makes a variant of a kernel for each alignment of a pointer and for each integer that is 1).
++@triton.jit(
++    do_not_specialize=["stride_idx", "stride_has", "stride_h", "sq_t", "sq_h", "sk_t", "sk_h", "sv_t", "sv_h",
++                       "sg_t", "sb_t"],
++    do_not_specialize_on_alignment=["q", "k", "v", "g", "beta", "o", "h", "cu_seqlens", "state_idx_ptr",
++                                    "has_state_ptr"],
++)
++def _hq_gdn_prefill_serial_kernel(
++    q, k, v, g, beta, o, h, cu_seqlens, state_idx_ptr, has_state_ptr, scale,
++    stride_idx, stride_has, stride_h,
++    sq_t, sq_h, sk_t, sk_h, sv_t, sv_h, sg_t, sb_t,
++    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
++    BK: tl.constexpr, BV: tl.constexpr, POOL: tl.constexpr,
++):
++    i_v, i_nh = tl.program_id(0), tl.program_id(1)
++    i_n, i_hv = i_nh // HV, i_nh % HV
++    i_h = i_hv // (HV // H)
++    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
++    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
++    T_n = eos - bos
++    if T_n <= 0:
++        return
++
++    o_k = tl.arange(0, BK)
++    o_v = i_v * BV + tl.arange(0, BV)
++    mask_k = o_k < K
++    mask_v = o_v < V
++    mask_h = mask_v[:, None] & mask_k[None, :]
++
++    if POOL:
++        # h is [N, HV, V, K]: the sequences' states in order, zero where a request starts
++        slot = i_n.to(tl.int64)
++        mask_load = mask_h
++        mask_store = mask_h
++    else:
++        # h is the cache: a request without a state to go on from starts at zero, and the null block (padded
++        # and dummy requests) is neither read nor written
++        slot = tl.load(state_idx_ptr + i_n * stride_idx).to(tl.int64)
++        live = slot > 0
++        slot = tl.maximum(slot, 0)
++        has_state = tl.load(has_state_ptr + i_n * stride_has).to(tl.int1)
++        mask_load = mask_h & has_state & live
++        mask_store = mask_h & live
++    p_h = h + slot * stride_h + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
++    b_h = tl.load(p_h, mask=mask_load, other=0).to(tl.float32)
++
++    p_q = q + bos * sq_t + i_h * sq_h + o_k
++    p_k = k + bos * sk_t + i_h * sk_h + o_k
++    p_v = v + bos * sv_t + i_hv * sv_h + o_v
++    p_g = g + bos * sg_t + i_hv
++    p_b = beta + bos * sb_t + i_hv
++    p_o = o + (bos * HV + i_hv) * V + o_v
++    for _ in range(0, T_n):
++        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32) * scale
++        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
++        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
++        b_g = tl.load(p_g).to(tl.float32)
++        b_beta = tl.load(p_b).to(tl.float32)
++        b_h *= tl.exp(b_g)
++        b_v -= tl.sum(b_h * b_k[None, :], 1)
++        b_v *= b_beta
++        b_h += b_v[:, None] * b_k[None, :]
++        b_o = tl.sum(b_h * b_q[None, :], 1)
++        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
++        p_q += sq_t
++        p_k += sk_t
++        p_v += sv_t
++        p_g += sg_t
++        p_b += sb_t
++        p_o += HV * V
++    # the state after the chunk's last token is the one the request goes on from
++    tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=mask_store)
++
++
++def hq_gdn_prefill_serial(q, k, v, g, beta, state, cu_seqlens, state_indices=None, has_initial_state=None,
++                          scale: float | None = None, out=None, bv: int = BV_DEFAULT, num_warps: int = 4):
++    """The delta rule over a step's prompt rows, one sequence after the other inside one launch.
++
++    q, k: [1, T, H, K], l2-normalized; v: [1, T, HV, V]; g (the decay, in log space) and beta: [1, T, HV];
++    cu_seqlens: [N + 1], the sequences' first rows. `state` is the cache [blocks, HV, V, K] with
++    `state_indices` [N] (the sequences' blocks) and `has_initial_state` [N], or without those two a pool
++    [N, HV, V, K] of the sequences' states in order. Returns o [1, T, HV, V] in q's dtype, or `out` (the rows
++    [T, HV, V] of a larger buffer) as that view; every sequence's final state is where its initial one was."""
++    _, T, H, K = k.shape
++    HV, V = v.shape[2], v.shape[3]
++    N = cu_seqlens.numel() - 1
++    pool = state_indices is None
++    assert pool == (has_initial_state is None)
++    assert state.shape[1:] == (HV, V, K) and state[0].is_contiguous()
++    assert pool is False or state.shape[0] == N
++    assert HV % H == 0 and g.shape[-1] == HV and beta.shape[-1] == HV
++    if scale is None:
++        scale = K ** -0.5
++
++    def dense(t):   # the kernel walks the last dimension itself
++        return t if t.stride(-1) == 1 else t.contiguous()
++    q, k, v, g, beta = (dense(t) for t in (q, k, v, g, beta))
++    if out is None:
++        out = torch.empty(T, HV, V, dtype=q.dtype, device=q.device)
++    assert out.shape == (T, HV, V) and out.is_contiguous()
++    o = out.view(1, T, HV, V)
++    if N == 0 or T == 0:
++        return o
++    if pool:
++        state_indices = has_initial_state = cu_seqlens   # not read
++    _hq_gdn_prefill_serial_kernel[(triton.cdiv(V, bv), N * HV)](
++        q, k, v, g, beta, out, state, cu_seqlens, state_indices, has_initial_state, scale,
++        state_indices.stride(0), has_initial_state.stride(0), state.stride(0),
++        q.stride(1), q.stride(2), k.stride(1), k.stride(2), v.stride(1), v.stride(2), g.stride(1), beta.stride(1),
++        H=H, HV=HV, K=K, V=V, BK=1 << (K - 1).bit_length(), BV=bv, POOL=pool,
++        num_warps=num_warps, num_stages=3)
++    return o
++
++
++def _reference(q, k, v, g, beta, state, cu, idx, has, scale):
++    """The same recurrence in plain torch, fp64, one token at a time: (o, the final states by sequence)."""
++    _, T, H, K = k.shape
++    HV, V = v.shape[2], v.shape[3]
++    rep = HV // H
++    o = torch.zeros(1, T, HV, V, dtype=torch.float64, device=q.device)
++    finals = []
++    for n in range(cu.numel() - 1):
++        h = state[int(idx[n])].double() if bool(has[n]) else torch.zeros(HV, V, K, dtype=torch.float64, device=q.device)
++        for t in range(int(cu[n]), int(cu[n + 1])):
++            qt = q[0, t].double().repeat_interleave(rep, 0) * scale        # [HV, K]
++            kt = k[0, t].double().repeat_interleave(rep, 0)
++            h = h * torch.exp(g[0, t].double())[:, None, None]
++            u = (v[0, t].double() - torch.einsum("hvk,hk->hv", h, kt)) * beta[0, t].double()[:, None]
++            h = h + u[:, :, None] * kt[:, None, :]
++            o[0, t] = torch.einsum("hvk,hk->hv", h, qt)
++        finals.append(h)
++    return o, finals
++
++
++if __name__ == "__main__":
++    # GPU self-test: against the recurrence in fp64, against the Triton/FLA chain, and the two state forms.
++    import sys
++
++    from vllm.model_executor.layers.mamba.ops.gather_initial_states import gather_initial_states
++    from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
++    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices, prepare_chunk_offsets
++    from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
++
++    torch.manual_seed(0)
++    dev = "cuda"
++    H, HV, K, V = 16, 32, 128, 128
++    NB = 12
++    bad = 0
++
++    def rel(a, b):
++        return ((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-30)).item()
++
++    def inputs(lens, dtype=torch.bfloat16):
++        T = sum(lens)
++        q = torch.nn.functional.normalize(torch.randn(1, T, H, K, device=dev), dim=-1).to(dtype)
++        k = torch.nn.functional.normalize(torch.randn(1, T, H, K, device=dev), dim=-1).to(dtype)
++        v = torch.randn(1, T, HV, V, device=dev).to(dtype)
++        g = -torch.nn.functional.softplus(torch.randn(1, T, HV, device=dev)) * 0.2
++        beta = torch.sigmoid(torch.randn(1, T, HV, device=dev))
++        cu = torch.tensor([0] + torch.tensor(lens).cumsum(0).tolist(), device=dev, dtype=torch.int32)
++        return q, k, v, g, beta, cu
++
++    for sdt in (torch.bfloat16, torch.float32):
++        for lens, has in (((48,), (False,)), ((48,), (True,)), ((1,), (True,)), ((5, 100, 17), (True, False, True)),
++                          ((300,), (True,)), ((64, 64), (False, True)), ((700, 3), (True, True))):
++            q, k, v, g, beta, cu = inputs(lens)
++            n = len(lens)
++            cache = (torch.randn(NB, HV, V, K, device=dev) * 0.3).to(sdt)
++            before = cache.clone()
++            idx = (torch.randperm(NB - 1, device=dev)[:n] + 1).int()
++            hasm = torch.tensor(has, device=dev)
++            ref_o, ref_h = _reference(q, k, v, g, beta, before, cu, idx, hasm, K ** -0.5)
++            o = hq_gdn_prefill_serial(q, k, v, g, beta, cache, cu, idx, hasm)
++            torch.cuda.synchronize()
++            eo = rel(o, ref_o)
++            eh = max(rel(cache[int(idx[i])], ref_h[i]) for i in range(n))
++            others = torch.ones(NB, dtype=torch.bool, device=dev)
++            others[idx.long()] = False
++            same = bool((cache[others] == before[others]).all())
++            # the pool form: the gathered states, in order
++            pool = gather_initial_states(before, idx, hasm, dtype=sdt)
++            o2 = hq_gdn_prefill_serial(q, k, v, g, beta, pool, cu)
++            torch.cuda.synchronize()
++            same_form = bool((o2 == o).all()) and all(bool((pool[i] == cache[int(idx[i])]).all()) for i in range(n))
++            # the rows of a larger buffer as the output
++            T = sum(lens)
++            buf = torch.zeros(T + 5, HV, V, device=dev, dtype=torch.bfloat16)
++            hq_gdn_prefill_serial(q, k, v, g, beta, before.clone(), cu, idx, hasm, out=buf[2:2 + T])
++            torch.cuda.synchronize()
++            same_form = (same_form and bool((buf[2:2 + T] == o[0]).all())
++                         and not bool(buf[:2].any() or buf[2 + T:].any()))
++            # the chain
++            init = gather_initial_states(before, idx, hasm)
++            oc, hc = chunk_gated_delta_rule(
++                q=q, k=k, v=v, g=g, beta=beta, initial_state=init, output_final_state=True, cu_seqlens=cu,
++                chunk_indices=prepare_chunk_indices(cu, FLA_CHUNK_SIZE),
++                chunk_offsets=prepare_chunk_offsets(cu, FLA_CHUNK_SIZE), use_qk_l2norm_in_kernel=False)
++            torch.cuda.synchronize()
++            ec = rel(oc, ref_o)
++            ech = max(rel(hc[i], ref_h[i]) for i in range(n))
++            # bf16 outputs are a rounding of the fp64 ones: 2^-9 of an element at most, about 2e-3 of the norm
++            lim_o, lim_h = 4e-3, (4e-3 if sdt == torch.bfloat16 else 1e-5)
++            ok = eo < lim_o and eh < lim_h and same and same_form
++            bad += not ok
++            print(f"state {str(sdt).split('.')[-1]:8s} lens {str(lens):14s} has {str(has):20s}: serial against fp64: "
++                  f"output {eo:.2e}, state {eh:.2e}; the chain against fp64: output {ec:.2e}, state {ech:.2e}; "
++                  f"other blocks untouched {same}; pool and out= forms the same {same_form}: {'ok' if ok else 'FAIL'}")
++
++    # the null block and an empty sequence
++    q, k, v, g, beta, cu = inputs((20, 0, 30))
++    cache = (torch.randn(NB, HV, V, K, device=dev) * 0.3).bfloat16()
++    before = cache.clone()
++    idx = torch.tensor([0, 5, 7], device=dev, dtype=torch.int32)
++    hasm = torch.tensor([True, True, True], device=dev)
++    o = hq_gdn_prefill_serial(q, k, v, g, beta, cache, cu, idx, hasm)
++    torch.cuda.synchronize()
++    ref_o, ref_h = _reference(q, k, v, g, beta, before, cu, idx, torch.tensor([False, True, True]), K ** -0.5)
++    untouched = bool((cache[0] == before[0]).all()) and bool((cache[5] == before[5]).all())
++    ok = untouched and rel(o, ref_o) < 4e-3 and rel(cache[7], ref_h[2]) < 4e-3 and bool(torch.isfinite(o.float()).all())
++    bad += not ok
++    print(f"null block and an empty sequence: blocks 0 and 5 untouched {untouched}, output {rel(o, ref_o):.2e}: "
++          f"{'ok' if ok else 'FAIL'}")
++
++    # one prompt in one step, and in two
++    q, k, v, g, beta, cu = inputs((96,))
++    c1 = torch.zeros(NB, HV, V, K, device=dev, dtype=torch.bfloat16)
++    c2 = c1.clone()
++    idx = torch.tensor([3], device=dev, dtype=torch.int32)
++    o1 = hq_gdn_prefill_serial(q, k, v, g, beta, c1, cu, idx, torch.tensor([False], device=dev))
++    cua = torch.tensor([0, 40], device=dev, dtype=torch.int32)
++    cub = torch.tensor([0, 56], device=dev, dtype=torch.int32)
++    oa = hq_gdn_prefill_serial(q[:, :40], k[:, :40], v[:, :40], g[:, :40], beta[:, :40], c2, cua, idx,
++                               torch.tensor([False], device=dev))
++    ob = hq_gdn_prefill_serial(q[:, 40:], k[:, 40:], v[:, 40:], g[:, 40:], beta[:, 40:], c2, cub, idx,
++                               torch.tensor([True], device=dev))
++    torch.cuda.synchronize()
++    e = rel(torch.cat([oa, ob], 1), o1)
++    es = rel(c2[3], c1[3])
++    ok = e < 4e-3 and es < 4e-3
++    bad += not ok
++    print(f"96 tokens in one step against 40 + 56 (the state between them is bf16): output {e:.2e}, final state "
++          f"{es:.2e}: {'ok' if ok else 'FAIL'}")
++    print("hq_gdn_serial self-test:", "ok" if not bad else f"{bad} FAILED")
++    sys.exit(1 if bad else 0)
+diff --git a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 18c9f5962..7052db87c 100644
+--- a/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -832,6 +832,8 @@
+ _HQ_GDN_REPLAY = _hq_os.environ.get("HQ_GDN_REPLAY", "0") == "1"
+ # HyperQwen: int8 recurrent state with per-(row, 64) fp32 scales in an extra state tensor (gdn-state-int8)
+ _HQ_STATE8 = _hq_os.environ.get("HQ_GDN_STATE_INT8", "0") == "1"
++# HyperQwen (gdn-prefill-serial): HQ_GDN_PREFILL_SERIAL=<tokens>, a step's short prompts in one launch a layer
++from vllm.model_executor.layers.mamba.gdn import hq_gdn_serial as _hq_serial  # noqa: E402
+ 
+ 
+ @PluggableLayer.register("qwen_gated_delta_net_attention")
+@@ -1937,6 +1939,25 @@
+                 cu_seqlens=cu_seqlens,
+             )
+ 
++        if _hq_serial.LIMIT > 0 and self.gdn_prefill_backend == "triton":
++            # HyperQwen (gdn-prefill-serial): build the serial kernel now, not in the first short prompt
++            try:
++                if _HQ_STATE8:
++                    serial_state = torch.zeros(1, *state.shape[1:], device=device, dtype=torch.float32)
++                    _hq_serial.hq_gdn_prefill_serial(q, k, v, g, beta, serial_state, cu_seqlens)
++                else:
++                    serial_state = torch.zeros(2, *state.shape[1:], device=device, dtype=state_dtype)
++                    _hq_serial.hq_gdn_prefill_serial(
++                        q, k, v, g, beta, serial_state, cu_seqlens,
++                        torch.ones(1, device=device, dtype=torch.int32),
++                        torch.zeros(1, device=device, dtype=torch.bool),
++                    )
++                del serial_state
++            except Exception:
++                logger.warning(
++                    "GDN serial prefill kernel warmup failed for layer %s", self.prefix, exc_info=True
++                )
++
+         try:
+             self.chunk_gated_delta_rule(
+                 q=q,
+@@ -2708,6 +2729,36 @@
+                     attn_metadata.prefill_query_start_loc,
+                 )
+                 last_recurrent_state = pool
++            elif _hq_serial.takes(
++                query_non_spec.shape[1], self.gdn_prefill_backend, False, ssm_state.dim()
++            ):
++                # HyperQwen (gdn-prefill-serial): the delta rule of a short prompt token by token in one launch,
++                # in place of the gather, the chain's kernels and the scatter. The int8 state goes through its
++                # own gather and scatter, as around the chain, and is fp32 between them (the chain's final
++                # state is). Without draft rows the prompt rows follow the decode rows in core_attn_out, and
++                # the kernel writes them there.
++                prefill_out = None
++                if spec_sequence_masks is None:
++                    prefill_out = core_attn_out[num_decode_tokens:num_actual_tokens]
++                if _HQ_STATE8:
++                    from .hq_gdn_state8 import gather8
++
++                    last_recurrent_state = gather8(
++                        ssm_state, self_kv_cache[-1], prefill_state_indices, prefill_has_initial_state,
++                        dtype=torch.float32,
++                    )
++                    core_attn_out_non_spec = _hq_serial.hq_gdn_prefill_serial(
++                        query_non_spec, key_non_spec, value_non_spec, g_non_spec, beta_non_spec,
++                        last_recurrent_state, attn_metadata.prefill_query_start_loc, out=prefill_out,
++                    )
++                else:
++                    core_attn_out_non_spec = _hq_serial.hq_gdn_prefill_serial(
++                        query_non_spec, key_non_spec, value_non_spec, g_non_spec, beta_non_spec,
++                        ssm_state, attn_metadata.prefill_query_start_loc,
++                        prefill_state_indices, prefill_has_initial_state, out=prefill_out,
++                    )
++                    last_recurrent_state = None  # written where it was read
++                prefill_in_place = prefill_out is not None
+             else:
+                 if _HQ_STATE8:
+                     from .hq_gdn_state8 import gather8
+@@ -2749,7 +2800,9 @@
+                 )
+                 prefill_in_place = prefill_out is not None
+             # Init cache
+-            if _HQ_STATE8:
++            if last_recurrent_state is None:
++                pass  # HyperQwen (gdn-prefill-serial): the kernel stored the states
++            elif _HQ_STATE8:
+                 from .hq_gdn_state8 import scatter8
+ 
+                 scatter8(ssm_state, self_kv_cache[-1], last_recurrent_state, prefill_state_indices)
