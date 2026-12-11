@@ -120,7 +120,7 @@ for bad in KCOPY=64 KCOPY=x LOOKUP=-1 LOOKUP=1.5; do
 done
 
 # KCOPY's own value follows the KV cache (issue #542): a running request holds 17 pages whatever its length,
-# 162 MB with 63 rows, and the rows are taken while SEQS times that is at most half of KVM. Below that a
+# 182 MB with 63 rows, and the rows are taken while KVM is 324,694,016 bytes per sequence or more. Below that a
 # step keeps the drafter's count and the launcher says which KVM has the room. A KCOPY that is given is taken.
 NOTE="[qwen4] SEQS="
 run MODE=mtp SEQS=1;             rows "MODE=mtp SEQS=1" 63 16:8:24 784

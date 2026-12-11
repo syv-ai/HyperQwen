@@ -198,17 +198,18 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
   export HQ_SPEC_ADAPT=$ADAPT
   LOOKUP=${LOOKUP:-16}
   # KCOPY's own value: 63 while the KV cache has room for that. A running request holds 17 pages whatever its
-  # length (one for each of the 16 GDN pairs and one more), and a page is 9.5 MB with 63 rows where it is 3.1
-  # with eight: 162 MB of the cache per request instead of 53. The modes' own 700 MB for two sequences are twice
-  # that, and from there down the states crowd the contexts out: 8 requests on 1.4 GB ran 4 or 5 at a time and
-  # were preempted, at half the tokens per second (issue #542). There a step keeps the drafter's count, as with
-  # KCOPY=K.
+  # length (one for each of the 16 GDN pairs and one more), and a page is 10.7 MB with 63 rows where it is 3.1
+  # with eight: 182 MB of the cache per request instead of 53, before a token of its context. So the 63 rows
+  # are taken while KVM is 325 MB per sequence or more (that state and 12k tokens of context), which the modes'
+  # own 700 MB for two sequences are. Below that the states crowd the contexts out: 8 requests on 1.4 GB ran 4
+  # or 5 at a time and were preempted, at half the tokens per second (issue #542). There a step keeps the
+  # drafter's count, as with KCOPY=K.
   lean=
   if [ -z "${KCOPY:-}" ]; then
     KCOPY=63
     case "${SEQS:-$seqs}:${KVM:-$kvm}" in
       *[!0-9:]*|:*|*:) ;;   # not numbers: vllm serve says so
-      *) lean=$(( 2 * 17 * 10#${SEQS:-$seqs} * (2195456 + 116736 * 63) ))
+      *) lean=$(( 324694016 * 10#${SEQS:-$seqs} ))
          if [ "$lean" -le $(( 10#${KVM:-$kvm} )) ]; then lean=; else KCOPY=$K; fi ;;
     esac
   fi
@@ -223,9 +224,9 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
     [ "$KCOPY" -le "$K" ] || rows=$KCOPY
     [ -z "$lean" ] || [ "$K" -ge 63 ] ||
       echo "[qwen4] SEQS=${SEQS:-$seqs} on a KV cache of $(( 10#${KVM:-$kvm} / 1000000 )) MB: a step keeps to the" \
-           "drafter's $K draft tokens. The 63 rows for an answer that repeats its prompt put 162 MB of state per" \
-           "running request into the cache: KVM=$lean or more has the room, and KCOPY=63 or KCOPY=24 in front" \
-           "takes them as it is (docs/spec-lookup.md)." >&2
+           "drafter's $K draft tokens. The 63 rows for an answer that repeats its prompt take about 180 MB of the" \
+           "cache for every running request, whatever its length: KVM=$lean or more has the room, and KCOPY=63 or" \
+           "KCOPY=24 in front takes them as it is (docs/spec-lookup.md)." >&2
   fi
   if [ "$LOOKUP" -gt 0 ] && { [ "$rows" -gt "$K" ] || [ "${5:-0}" = 1 ]; }; then
     # 64 rows of a request, its last token and 63 drafts, are the most the sparse attention's index kernel takes
