@@ -64,6 +64,7 @@ services:
       - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8
       - HQ_LM_SCREEN
+      - NO_CJK
       - HQ_W4
       - HQ_SPEC_ADAPT
       - HQ_DFLASH_W8

@@ -25,6 +25,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
 | images as input | a checkpoint converted with `--vision keep` ([Checkpoint](checkpoint.md); the published one has no vision tower) and `VISION=1` in front of the `MODE=mtp` or `MODE=dflash` line. The tower is bf16, 1.2 GiB more of the card (`MODE=conc`'s KV cache leaves it no room unless `KVM` is lowered). Each image is scaled to at most `VISION_MAX_PIXELS` (2,097,152, about 2,000 tokens; an A4 page at 150 dpi is 2,182,400), which bounds the encoder peak vLLM reserves at boot; a request takes up to vLLM's 999 images (`VISION_IMAGES` caps them; it saves no memory: the same 23,066 MiB on the 3090 Ti with or without a cap of 22, except with `HOST_KV`, whose 4096-token chunks have the encoder profiled at two images unless `VISION_IMAGES=1`). With `VISION_MAX_PIXELS=2182400 K=4 HQ_LM_SCREEN=1 SEQS=8 MML=122880 KVM=1700000000` and int4 experts it read 22 A4 pages (46k tokens) in 11 s and 40 (84k tokens) in 20 s, peak 23,206 of 24,564 MiB. The MTP head drafts on image prompts too |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
+| no Chinese, Japanese or Korean character in any answer | `NO_CJK=1` in front, for a server that never answers in those languages: the model's [stray Chinese words](#stray-chinese-words-and-danish-answered-in-norwegian) are gone, and so is its ability to write those scripts |
 
 Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
 under [The recipe](#the-recipe).
@@ -65,6 +66,32 @@ to 401).
 - With the DFlash2 drafter, for code and edits: `MODE=dflash MML=65536 SEQS=1 KVM=1900000000` in front and
   `--enable-prefix-caching` behind the line. A conversation of 16 turns up to 59,973 tokens there: 4.3 s for the
   first turn, then 0.60 to 0.90 s.
+
+## Stray Chinese words, and Danish answered in Norwegian
+
+Qwen4-35B-A3B now and then writes one Chinese word inside an answer in another language ("Maren had kept the灯
+for thirty-one years"). It is the released model, not this build:
+[QwenLM/Qwen4#15](https://github.com/QwenLM/Qwen4/issues/15) counts it in 4 to 10% of German answers on every
+quantisation and runtime. On the 3090 it shows where a request samples freely. With temperature 1 and no `top_k`
+or `top_p`, 8 of 16 German and 10 of 16 Danish short stories held East Asian characters, and 1 of 16 English
+ones; at temperature 0.7, `top_p` 0.8 and `top_k` 20 none of those 48 did, and 0 to 2 of 24 in earlier runs.
+
+`NO_CJK=1` in front of the line removes it, for a server that never answers in Chinese, Japanese or Korean. The
+66,539 tokens of those scripts get no probability at all (`head-block` in [the stack](stack.md)). None of 288
+sampled stories held such a character (`MODE=mtp`, `MODE=dflash`, `MODE=conc` and `MODE=mtp HOST_KV=6`, both
+samplings above), the arithmetic QA stays at 65/65, the speed is the same (200 prompts at 257 tok/s both ways in
+`MODE=mtp`, 232 against 228 in `MODE=dflash`, 96 streams at 2,796 to 2,799 tok/s against 2,791) and 0.13 GB less
+of the card is in use. A prompt in those scripts is still read. The model cannot write them: asked to translate
+into Chinese, it answers in English. It needs the checkpoint's `tiktoken.model` and one GPU.
+
+A community adapter for the LM head
+([LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA))
+takes the stray words out of German and Danish without that limit. Merged into this checkpoint's int8 head it
+ended two of 48 Danish stories in a loop and made the English case more frequent, so it is not part of it.
+
+A second effect looks alike and is not: a terse Danish prompt that is also valid Norwegian ("Skriv en kort
+historie på cirka 150 ord om en fyrpasser.") was answered in Norwegian or Swedish 6 times in 40. A system prompt
+in Danish ("Du er en hjælpsom assistent. Svar altid på dansk.") settles it: 56 of 56 answers Danish.
 
 ## The recipe
 
