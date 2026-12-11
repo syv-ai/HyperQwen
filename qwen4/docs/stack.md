@@ -9,6 +9,11 @@ so this directory carries its own base, patch series, converter, launcher, image
 touches `qwen3.8/patches/`.
 
 1. vLLM nightly wheel `0.35.0rc1.dev241+g3a3294feb` (vLLM main `3a3294feb`, torch 2.14.0+cu130), transformers 5.25.1.
+   Also `meteorjson` 3.13.0 with `meteorjson-orjson` 0.1.0: the wheel brings `orjson` 3.13.0, whose `dumps()` has
+   two heap overflows and no fixed release ([CERT/CC VU#691395](https://kb.cert.org/vuls/id/691395)). `meteorjson`
+   is the reporters' fork with the fixes (Trail of Bits, maintained until 2027-05-31), and the second package
+   makes every `import orjson` in the venv give it. In this vLLM the chat and completion endpoints do not use
+   that encoder; the pooling endpoints and the `--enable-scale-out` ones do.
 2. `base/pr71659-vllm.diff`: the `vllm/` part of vLLM PR #71659 (Qwen4 support), `git diff 3a3294feb..90d317c06`.
    It is vendored, so a force-push to the PR cannot change what this applies.
 3. `patches/series`: this track's topics, in apply order. Each file starts with its provenance headers (`Kind:`,
