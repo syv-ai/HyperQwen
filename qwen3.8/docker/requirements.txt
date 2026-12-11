@@ -3,6 +3,9 @@
 # vllm==0.34.0 resolves the compatible torch/cu130, Triton, and FlashInfer set;
 # the rest is pinned to the reference venv resolution.
 vllm==0.34.0
+# Redirect vLLM's orjson imports to the security-maintained compatible fork.
+meteorjson==3.13.0
+meteorjson-orjson==0.1.0
 transformers==5.19.0
 tokenizers==0.23.3
 compressed-tensors==0.17.0
