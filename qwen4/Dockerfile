@@ -43,6 +43,7 @@ RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.d
     venv/bin/python qwen4/bench/test_unique_items.py; \
     venv/bin/python qwen4/bench/test_per_group_offload.py; \
     venv/bin/python qwen4/bench/test_head_block.py; \
+    venv/bin/python qwen4/bench/test_marlin_moe_scales.py; \
     nvcc --help | grep -q -e --compress-mode; \
     if PATH=/app/venv/bin:$PATH MODE=mtp K=abc MODEL=/none bash qwen4/serve.sh 2>/dev/null; then exit 1; fi; \
     bash qwen4/bench/test_docker_entrypoint.sh
