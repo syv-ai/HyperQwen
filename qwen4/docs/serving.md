@@ -94,6 +94,24 @@ What the recipe sets, and why:
   one-line prompts 2,857 to 2,879 instead of 2,808 to 2,812, the first token after 0.70 s instead of 1.09
   ([Results](results.md) has the table by prompt length). A prompt that arrives alone starts to answer after 74
   to 181 ms for 51 to 935 tokens. With a larger `KVM` (one long request) and with `HOST_KV` nothing changes.
+- `MODE=conc` passes `--watermark 0.03`: vLLM keeps 3% of the KV cache's pages free when it admits a waiting
+  request, so that the running ones can grow without one of them being preempted (its pages freed, its context
+  read again). It acts only when the cache is nearly full. 96 streams with 444-token prompts run at 1,764 tok/s
+  instead of 1,713 with 6 preemptions in two minutes instead of 87, and wait 2.9 s for their first token instead
+  of 2.2 ([Results](results.md#streams-and-context)); with one-line prompts, staggered or not, and with 190-token
+  prompts nothing moves. 6% gives no more. `-- --watermark 0` behind the line turns it off.
+- `MODE=conc` passes `--prefill-schedule-interval 4`: while requests decode, the prompts that arrive are read in
+  every fourth step, several in one step. A step that reads a prompt next to 96 decode rows takes about 51 ms
+  where a decode step takes 31, and with requests arriving all the time every step was such a step. 96 streams
+  whose requests arrive as the answers end run at 2,800 tok/s instead of 2,668 (answers of 256 to 768 tokens)
+  and at 2,170 instead of 1,874 with answers of 32 to 96 tokens, and their first token comes no later
+  ([Results](results.md#streams-and-context)). A prompt that arrives at an idle server is read at once, and so
+  is a prompt that is longer than a step (1,024 tokens less the decode rows): it starts in the next step and is
+  read in every step, as without the interval (`prefill-interval-chunks`: under vLLM's own rule it waits for
+  its first chunk and for every one after it, and 12k-token prompts got their first token after 2.7 s instead
+  of 2.3). An interval of 2 gives 2,785 and 2,084 tok/s, 8 no more than 4 with the first token 0.13 s later.
+  The 96-stream figure above, whose requests start together, does not move, and neither do requests that wait
+  for KV pages. `-- --prefill-schedule-interval 1` behind the line turns it off.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
@@ -182,10 +200,15 @@ What the recipe sets, and why:
   [Copies and edits](spec-lookup.md)). `LOOKUP` is how many tokens have to repeat before the text is drafted (16;
   `0` turns it off) and `KCOPY` the most draft rows of a step for a request that repeats its text (63, which is
   also the most a step verifies; `K` or less keeps every step at the drafter's count). The cost is KV cache: a
-  page grows with `KCOPY` (9.5 MB at 63 rows, 5.0 at 24, 3.1 with `LOOKUP=0`), and a request holds a fixed number
-  of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in `MODE=mtp` and
+  page grows with `KCOPY` (10.7 MB at 63 rows in `MODE=mtp`, 5.0 at 24, 3.1 with `LOOKUP=0`), and a request holds
+  a fixed number of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in
+  `MODE=mtp` and
   10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`); at `MML=8192` 19,721 and 17,625 (37,281 and 29,239
   with `LOOKUP=0`, 30,996 and 24,401 with `KCOPY=24`, which has about two thirds of the speed on a long copy).
+  With less than 325 MB of `KVM` per sequence (a running request holds 182 MB of it at 63 rows, whatever its
+  length) the launcher leaves the rows out and says so: with `SEQS=8 KVM=1400000000` the 63 rows let 5 of 8
+  requests run and made the others wait 3 to 7 s for their first token
+  ([Copies and edits](spec-lookup.md#what-it-takes)).
   With `ADAPT=0` and with `HOST_KV` a step keeps the drafter's count: `MODE=dflash` then still takes the text
   into the drafter's seven slots, `MODE=mtp` does without.
 - DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,

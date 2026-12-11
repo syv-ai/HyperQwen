@@ -131,6 +131,45 @@ for bad in KCOPY=64 KCOPY=x LOOKUP=-1 LOOKUP=1.5; do
   hasnot "  and starts no server" "$OUT" "argv:"
 done
 
+# KCOPY's own value follows the KV cache (issue #542): a running request holds 17 pages whatever its length,
+# 182 MB with 63 rows, and the rows are taken while KVM is 324,694,016 bytes per sequence or more. Below that a
+# step keeps the drafter's count and the launcher says which KVM has the room. A KCOPY that is given is taken.
+NOTE="[qwen4] SEQS="
+run MODE=mtp SEQS=1;             rows "MODE=mtp SEQS=1" 63 16:8:24 784
+run MODE=mtp;                    hasnot "the modes' own two sequences on 700 MB: no note" "$OUT" "$NOTE"
+run MODE=mtp SEQS=3;             rows "MODE=mtp SEQS=3 on the mode's 700 MB: the drafter's eight" 8 none 256
+has "  and the launcher says so" "$OUT" "$NOTE""3 on a KV cache of 700 MB: a step keeps to the drafter's 8 draft tokens"
+has "  with the KVM that has the room" "$OUT" "KVM=974082048 or more"
+run MODE=mtp SEQS=3 KVM=974082048;   rows "that KVM: 63 rows" 63 16:8:24 784
+hasnot "  and no note" "$OUT" "$NOTE"
+run MODE=mtp SEQS=3 KVM=974082047;   rows "one byte less: the drafter's eight" 8 none 256
+run MODE=mtp K=4 SEQS=8 KVM=1400000000
+rows "8 sequences on 1.4 GB (issue #542): the drafter's four" 4 none 208
+has "  the note names them" "$OUT" "$NOTE""8 on a KV cache of 1400 MB: a step keeps to the drafter's 4 draft tokens"
+has "  and the KVM for 63 rows" "$OUT" "KVM=2597552128 or more"
+run MODE=mtp K=4 SEQS=8 KVM=1400000000 KCOPY=63
+rows "a KCOPY that is given is taken" 63 16:4:24 784
+hasnot "  without a note" "$OUT" "$NOTE"
+run MODE=mtp K=4 SEQS=8 KVM=1400000000 KCOPY=24;   rows "KCOPY=24 likewise" 24 16:4:24 416
+run MODE=mtp SEQS=8 KVM=1400000000 KCOPY=;         rows "an empty KCOPY is the launcher's own" 8 none 256
+run MODE=mtp KVM=350000000;      rows "half the mode's KV cache for its two sequences" 8 none 256
+run MODE=mtp MML=32768 SEQS=4 KVM=1600000000
+rows "the setting for long requests keeps its 63 rows" 63 16:8:24 784
+hasnot "  without a note" "$OUT" "$NOTE"
+run MODE=mtp SEQS=08 KVM=0700000000
+rows "numbers with a leading zero" 8 none 256
+run MODE=mtp SEQS=8 LOOKUP=0;    rows "LOOKUP=0 with 8 sequences" 8 none 256
+hasnot "  has nothing to say" "$OUT" "$NOTE"
+run MODE=mtp SEQS=8 ADAPT=0;     rows "ADAPT=0 with 8 sequences" 2 none 192
+hasnot "  has nothing to say" "$OUT" "$NOTE"
+run MODE=mtp HOST_KV=4;          hasnot "the host tier keeps its drafts without a note" "$OUT" "$NOTE"
+run MODE=dflash SEQS=8;          rows "MODE=dflash SEQS=8: the text in the drafter's seven slots" 7 16:7:24 272
+has "  and the note" "$OUT" "$NOTE""8 on a KV cache of 700 MB: a step keeps to the drafter's 7 draft tokens"
+run MODE=dflash MML=32768 KVM=1500000000;   rows "MODE=dflash for long requests keeps its 63 rows" 63 16:7:24 864
+run SEQS=96;                     hasnot "MODE=conc has no draft rows and no note" "$OUT" "$NOTE"
+run MODE=mtp SEQS=x;             hasnot "a SEQS that is no number is left to vllm serve" "$OUT" "$NOTE"
+has "  which gets it" "$OUT" "--max-num-seqs x"
+
 # LOW_RAM: the n-gram table in host memory, or read from the disk. The runs above pass LOW_RAM=0, so that they do
 # not depend on the machine; here the host's free memory is a file and its cgroup a directory.
 DISK=--engram-config.disk_offload=true

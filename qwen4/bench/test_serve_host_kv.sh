@@ -46,8 +46,8 @@ has "  the packed layout" "$OUT" "layout=BLHNC replay=unset screen=1 argv: serve
 has "  prompts in chunks of 1024 tokens" "$OUT" "--max-num-batched-tokens 1024 "
 has "  the throughput defaults" "$OUT" "--max-model-len 2048 --max-num-seqs 96 --kv-cache-memory 2600000000"
 hasnot "  no connector" "$OUT" "--kv-transfer-config"
-has "  prefill graphs up to the 1,024-token step, in a coarse grid" "$OUT" \
-  '--kv-cache-memory 2600000000 --compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,48,64,96,128,160,192,256,320,384,448,512,640,768,896,1024]}'
+has "  3% of the KV cache's pages kept free at admission, new prompts in every fourth step, and prefill graphs up to the 1,024-token step in a coarse grid" "$OUT" \
+  '--kv-cache-memory 2600000000 --watermark 0.03 --prefill-schedule-interval 4 --compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,48,64,96,128,160,192,256,320,384,448,512,640,768,896,1024]}'
 PLAIN=$OUT
 run HOST_KV=0 --
 check "HOST_KV=0 is the same line" "$PLAIN" "$OUT"
@@ -173,6 +173,32 @@ has "MODE=conc with HOST_KV: the graphs up to 256" "$OUT" "$SMALL"
 one "  that list alone"
 run MODE=conc -- --max-num-seqs 32
 has "an argument for vllm serve comes behind conc's graphs" "$OUT" "896,1024]} --max-num-seqs 32"
+# MODE=conc keeps 3% of the KV cache's pages free when it admits a request, so that the running requests can grow
+# without one of them being preempted. The single-user modes and the host tier are as they were.
+run MODE=conc --
+has "MODE=conc: 3% of the pages stay free at admission" "$OUT" "--kv-cache-memory 2600000000 --watermark 0.03 "
+run MODE=conc MML=16384 SEQS=13 --
+has "  with the settings for long prompts too" "$OUT" " --watermark 0.03 "
+run MODE=conc -- --watermark 0
+has "  and vllm serve takes another value behind it" "$OUT" "896,1024]} --watermark 0"
+run MODE=mtp --
+hasnot "MODE=mtp: no watermark" "$OUT" "--watermark"
+run MODE=dflash --
+hasnot "MODE=dflash: no watermark" "$OUT" "--watermark"
+run MODE=conc HOST_KV=11 --
+hasnot "MODE=conc with HOST_KV: no watermark" "$OUT" "--watermark"
+# MODE=conc reads the prompts that arrive while requests decode in every fourth step (the scheduler's rule for a
+# prompt in chunks is prefill-interval-chunks). The single-user modes and the host tier read them as they come.
+run MODE=conc --
+has "MODE=conc: new prompts in every fourth step" "$OUT" " --watermark 0.03 --prefill-schedule-interval 4 "
+run MODE=conc MML=16384 SEQS=13 --
+has "  with the settings for long prompts too" "$OUT" " --prefill-schedule-interval 4 "
+run MODE=conc -- --prefill-schedule-interval 1
+has "  and vllm serve takes another value behind it" "$OUT" "896,1024]} --prefill-schedule-interval 1"
+for m in "MODE=mtp" "MODE=dflash" "MODE=conc HOST_KV=11" "MODE=mtp HOST_KV=6"; do
+  run $m --
+  hasnot "$m: no prefill interval" "$OUT" "--prefill-schedule-interval"
+done
 run MODE=mtp HOST_KV=6 --
 has "MODE=mtp with HOST_KV: the graphs up to 256 (its chunk is 4096, its card nearly full)" "$OUT" "$SMALL"
 one "  that list alone"
