@@ -48,8 +48,9 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 Any OpenAI client works: base URL `http://127.0.0.1:8000/v1`, model `qwen4`, any text as the API key. Tool
 calling is on.
 
-> **Coding agents and long chats** need more than the 4,096 tokens a request can have as shipped, prompt and
-> answer together. `MODE=mtp MML=32768 SEQS=4 KVM=1600000000 docker compose up -d` allows 32,768.
+> **Coding agents and chat apps** (Hermes, Cline, Open WebUI) send their tools and the whole conversation with
+> every request, far more than the 4,096 tokens a request can have as shipped. Start it for them with
+> `MODE=agent docker compose up -d`: 98,304 tokens of context, and a turn reads only what is new.
 
 `docker compose down` stops it. To update: `git pull && docker compose pull`, then the `up` line again.
 
@@ -62,6 +63,7 @@ A card runs one mode at a time. To change it, run the `up` line again with anoth
 | `mtp` | one user | 226 tok/s on prose, 385 to 400 on math and code, 757 on HumanEval problems, 1,180 to 2,020 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
 | `dflash` | one user's code, edits and worked math | 205 tok/s on prose, 415 to 435 on math and code, 881 on HumanEval problems, 1,060 to 2,130 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
 | `conc`, the default | many short requests at once | about 2,860 tok/s over 96 requests | 96 requests at a time of up to 2,048 tokens; all 96 fit when they have about 560 tokens each, [fewer when they are longer](docs/results.md#streams-and-context) |
+| `agent` | one coding agent or chat app | `mtp` with a long context: in a conversation that grows to 96,000 tokens every turn starts to answer after 0.6 to 0.9 s; 211 tok/s on prose, 375 to 400 on math and code | 1 request at a time, 98,304 tokens |
 
 A request's tokens are its prompt and its answer together; [Options](#options) raises the limits. `dflash`
 downloads a 0.8 GB drafter as well. [All results, and field reports from other cards](docs/results.md)
@@ -74,8 +76,10 @@ off the lines you want.
 
 | to | use |
 |---|---|
-| allow requests of up to 32,768 tokens | `MML=32768 SEQS=4`, and in `MODE=mtp` also `KVM=1600000000`; in `MODE=dflash` it is `MML=32768 KVM=1500000000` |
+| serve an agent or a chat app | `MODE=agent`; [what it sets, and the same with the DFlash2 drafter](docs/serving.md#agents-and-chat-apps) |
+| allow four requests of up to 32,768 tokens at a time | `MML=32768 SEQS=4`, and in `MODE=mtp` also `KVM=1600000000`; in `MODE=dflash` it is `MML=32768 KVM=1500000000` |
 | read one very long document: 320k tokens, or the model's 1M | [Long contexts](docs/long-contexts.md) |
+| read images | the vision tower once, then `VISION=1`: [Images](docs/serving.md#images) |
 | ask again about a long document or system prompt without reading it again | `SERVE_ARGS=--enable-prefix-caching`, in `MODE=mtp` and `MODE=dflash` |
 | reach it from another machine | `VLLM_API_KEY=<key> BIND=0.0.0.0` |
 | use another port | `PORT=8001` |

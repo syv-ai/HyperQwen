@@ -53,4 +53,5 @@ xgrammar-unique-items.patch
 hisparse-per-group-offload.patch
 hisparse-per-group-offload-fixes.patch
 prefill-interval-chunks.patch
+head-block.patch
 qsa-nvfp4-sm86.patch

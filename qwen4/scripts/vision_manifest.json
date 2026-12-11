@@ -1,0 +1,2789 @@
+{
+ "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+ "revision": "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+ "file": "model-00006-of-00011.safetensors",
+ "first": 1578371276,
+ "last": 2471513771,
+ "sha256": "47f867f2a556848a53dac895e3cb0ca065992c02367a0f52393f63b064d652de",
+ "tensors": {
+  "model.visual.blocks.0.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 0,
+   "end": 2304
+  },
+  "model.visual.blocks.0.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 2304,
+   "end": 2656512
+  },
+  "model.visual.blocks.0.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 2656512,
+   "end": 2663424
+  },
+  "model.visual.blocks.0.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 2663424,
+   "end": 10626048
+  },
+  "model.visual.blocks.0.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 10626048,
+   "end": 10634656
+  },
+  "model.visual.blocks.0.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 10634656,
+   "end": 20551072
+  },
+  "model.visual.blocks.0.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 20551072,
+   "end": 20553376
+  },
+  "model.visual.blocks.0.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 20553376,
+   "end": 30469792
+  },
+  "model.visual.blocks.0.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 30469792,
+   "end": 30472096
+  },
+  "model.visual.blocks.0.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 30472096,
+   "end": 30474400
+  },
+  "model.visual.blocks.0.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 30474400,
+   "end": 30476704
+  },
+  "model.visual.blocks.0.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 30476704,
+   "end": 30479008
+  },
+  "model.visual.blocks.1.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 30479008,
+   "end": 30481312
+  },
+  "model.visual.blocks.1.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 30481312,
+   "end": 33135520
+  },
+  "model.visual.blocks.1.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 33135520,
+   "end": 33142432
+  },
+  "model.visual.blocks.1.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 33142432,
+   "end": 41105056
+  },
+  "model.visual.blocks.1.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 41105056,
+   "end": 41113664
+  },
+  "model.visual.blocks.1.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 41113664,
+   "end": 51030080
+  },
+  "model.visual.blocks.1.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 51030080,
+   "end": 51032384
+  },
+  "model.visual.blocks.1.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 51032384,
+   "end": 60948800
+  },
+  "model.visual.blocks.1.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 60948800,
+   "end": 60951104
+  },
+  "model.visual.blocks.1.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 60951104,
+   "end": 60953408
+  },
+  "model.visual.blocks.1.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 60953408,
+   "end": 60955712
+  },
+  "model.visual.blocks.1.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 60955712,
+   "end": 60958016
+  },
+  "model.visual.blocks.10.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 60958016,
+   "end": 60960320
+  },
+  "model.visual.blocks.10.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 60960320,
+   "end": 63614528
+  },
+  "model.visual.blocks.10.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 63614528,
+   "end": 63621440
+  },
+  "model.visual.blocks.10.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 63621440,
+   "end": 71584064
+  },
+  "model.visual.blocks.10.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 71584064,
+   "end": 71592672
+  },
+  "model.visual.blocks.10.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 71592672,
+   "end": 81509088
+  },
+  "model.visual.blocks.10.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 81509088,
+   "end": 81511392
+  },
+  "model.visual.blocks.10.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 81511392,
+   "end": 91427808
+  },
+  "model.visual.blocks.10.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 91427808,
+   "end": 91430112
+  },
+  "model.visual.blocks.10.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 91430112,
+   "end": 91432416
+  },
+  "model.visual.blocks.10.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 91432416,
+   "end": 91434720
+  },
+  "model.visual.blocks.10.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 91434720,
+   "end": 91437024
+  },
+  "model.visual.blocks.11.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 91437024,
+   "end": 91439328
+  },
+  "model.visual.blocks.11.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 91439328,
+   "end": 94093536
+  },
+  "model.visual.blocks.11.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 94093536,
+   "end": 94100448
+  },
+  "model.visual.blocks.11.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 94100448,
+   "end": 102063072
+  },
+  "model.visual.blocks.11.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 102063072,
+   "end": 102071680
+  },
+  "model.visual.blocks.11.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 102071680,
+   "end": 111988096
+  },
+  "model.visual.blocks.11.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 111988096,
+   "end": 111990400
+  },
+  "model.visual.blocks.11.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 111990400,
+   "end": 121906816
+  },
+  "model.visual.blocks.11.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 121906816,
+   "end": 121909120
+  },
+  "model.visual.blocks.11.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 121909120,
+   "end": 121911424
+  },
+  "model.visual.blocks.11.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 121911424,
+   "end": 121913728
+  },
+  "model.visual.blocks.11.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 121913728,
+   "end": 121916032
+  },
+  "model.visual.blocks.12.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 121916032,
+   "end": 121918336
+  },
+  "model.visual.blocks.12.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 121918336,
+   "end": 124572544
+  },
+  "model.visual.blocks.12.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 124572544,
+   "end": 124579456
+  },
+  "model.visual.blocks.12.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 124579456,
+   "end": 132542080
+  },
+  "model.visual.blocks.12.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 132542080,
+   "end": 132550688
+  },
+  "model.visual.blocks.12.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 132550688,
+   "end": 142467104
+  },
+  "model.visual.blocks.12.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 142467104,
+   "end": 142469408
+  },
+  "model.visual.blocks.12.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 142469408,
+   "end": 152385824
+  },
+  "model.visual.blocks.12.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 152385824,
+   "end": 152388128
+  },
+  "model.visual.blocks.12.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 152388128,
+   "end": 152390432
+  },
+  "model.visual.blocks.12.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 152390432,
+   "end": 152392736
+  },
+  "model.visual.blocks.12.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 152392736,
+   "end": 152395040
+  },
+  "model.visual.blocks.13.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 152395040,
+   "end": 152397344
+  },
+  "model.visual.blocks.13.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 152397344,
+   "end": 155051552
+  },
+  "model.visual.blocks.13.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 155051552,
+   "end": 155058464
+  },
+  "model.visual.blocks.13.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 155058464,
+   "end": 163021088
+  },
+  "model.visual.blocks.13.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 163021088,
+   "end": 163029696
+  },
+  "model.visual.blocks.13.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 163029696,
+   "end": 172946112
+  },
+  "model.visual.blocks.13.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 172946112,
+   "end": 172948416
+  },
+  "model.visual.blocks.13.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 172948416,
+   "end": 182864832
+  },
+  "model.visual.blocks.13.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 182864832,
+   "end": 182867136
+  },
+  "model.visual.blocks.13.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 182867136,
+   "end": 182869440
+  },
+  "model.visual.blocks.13.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 182869440,
+   "end": 182871744
+  },
+  "model.visual.blocks.13.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 182871744,
+   "end": 182874048
+  },
+  "model.visual.blocks.14.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 182874048,
+   "end": 182876352
+  },
+  "model.visual.blocks.14.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 182876352,
+   "end": 185530560
+  },
+  "model.visual.blocks.14.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 185530560,
+   "end": 185537472
+  },
+  "model.visual.blocks.14.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 185537472,
+   "end": 193500096
+  },
+  "model.visual.blocks.14.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 193500096,
+   "end": 193508704
+  },
+  "model.visual.blocks.14.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 193508704,
+   "end": 203425120
+  },
+  "model.visual.blocks.14.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 203425120,
+   "end": 203427424
+  },
+  "model.visual.blocks.14.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 203427424,
+   "end": 213343840
+  },
+  "model.visual.blocks.14.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 213343840,
+   "end": 213346144
+  },
+  "model.visual.blocks.14.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 213346144,
+   "end": 213348448
+  },
+  "model.visual.blocks.14.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 213348448,
+   "end": 213350752
+  },
+  "model.visual.blocks.14.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 213350752,
+   "end": 213353056
+  },
+  "model.visual.blocks.15.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 213353056,
+   "end": 213355360
+  },
+  "model.visual.blocks.15.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 213355360,
+   "end": 216009568
+  },
+  "model.visual.blocks.15.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 216009568,
+   "end": 216016480
+  },
+  "model.visual.blocks.15.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 216016480,
+   "end": 223979104
+  },
+  "model.visual.blocks.15.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 223979104,
+   "end": 223987712
+  },
+  "model.visual.blocks.15.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 223987712,
+   "end": 233904128
+  },
+  "model.visual.blocks.15.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 233904128,
+   "end": 233906432
+  },
+  "model.visual.blocks.15.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 233906432,
+   "end": 243822848
+  },
+  "model.visual.blocks.15.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 243822848,
+   "end": 243825152
+  },
+  "model.visual.blocks.15.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 243825152,
+   "end": 243827456
+  },
+  "model.visual.blocks.15.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 243827456,
+   "end": 243829760
+  },
+  "model.visual.blocks.15.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 243829760,
+   "end": 243832064
+  },
+  "model.visual.blocks.16.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 243832064,
+   "end": 243834368
+  },
+  "model.visual.blocks.16.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 243834368,
+   "end": 246488576
+  },
+  "model.visual.blocks.16.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 246488576,
+   "end": 246495488
+  },
+  "model.visual.blocks.16.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 246495488,
+   "end": 254458112
+  },
+  "model.visual.blocks.16.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 254458112,
+   "end": 254466720
+  },
+  "model.visual.blocks.16.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 254466720,
+   "end": 264383136
+  },
+  "model.visual.blocks.16.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 264383136,
+   "end": 264385440
+  },
+  "model.visual.blocks.16.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 264385440,
+   "end": 274301856
+  },
+  "model.visual.blocks.16.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 274301856,
+   "end": 274304160
+  },
+  "model.visual.blocks.16.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 274304160,
+   "end": 274306464
+  },
+  "model.visual.blocks.16.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 274306464,
+   "end": 274308768
+  },
+  "model.visual.blocks.16.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 274308768,
+   "end": 274311072
+  },
+  "model.visual.blocks.17.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 274311072,
+   "end": 274313376
+  },
+  "model.visual.blocks.17.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 274313376,
+   "end": 276967584
+  },
+  "model.visual.blocks.17.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 276967584,
+   "end": 276974496
+  },
+  "model.visual.blocks.17.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 276974496,
+   "end": 284937120
+  },
+  "model.visual.blocks.17.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 284937120,
+   "end": 284945728
+  },
+  "model.visual.blocks.17.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 284945728,
+   "end": 294862144
+  },
+  "model.visual.blocks.17.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 294862144,
+   "end": 294864448
+  },
+  "model.visual.blocks.17.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 294864448,
+   "end": 304780864
+  },
+  "model.visual.blocks.17.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 304780864,
+   "end": 304783168
+  },
+  "model.visual.blocks.17.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 304783168,
+   "end": 304785472
+  },
+  "model.visual.blocks.17.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 304785472,
+   "end": 304787776
+  },
+  "model.visual.blocks.17.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 304787776,
+   "end": 304790080
+  },
+  "model.visual.blocks.18.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 304790080,
+   "end": 304792384
+  },
+  "model.visual.blocks.18.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 304792384,
+   "end": 307446592
+  },
+  "model.visual.blocks.18.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 307446592,
+   "end": 307453504
+  },
+  "model.visual.blocks.18.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 307453504,
+   "end": 315416128
+  },
+  "model.visual.blocks.18.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 315416128,
+   "end": 315424736
+  },
+  "model.visual.blocks.18.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 315424736,
+   "end": 325341152
+  },
+  "model.visual.blocks.18.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 325341152,
+   "end": 325343456
+  },
+  "model.visual.blocks.18.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 325343456,
+   "end": 335259872
+  },
+  "model.visual.blocks.18.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 335259872,
+   "end": 335262176
+  },
+  "model.visual.blocks.18.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 335262176,
+   "end": 335264480
+  },
+  "model.visual.blocks.18.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 335264480,
+   "end": 335266784
+  },
+  "model.visual.blocks.18.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 335266784,
+   "end": 335269088
+  },
+  "model.visual.blocks.19.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 335269088,
+   "end": 335271392
+  },
+  "model.visual.blocks.19.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 335271392,
+   "end": 337925600
+  },
+  "model.visual.blocks.19.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 337925600,
+   "end": 337932512
+  },
+  "model.visual.blocks.19.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 337932512,
+   "end": 345895136
+  },
+  "model.visual.blocks.19.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 345895136,
+   "end": 345903744
+  },
+  "model.visual.blocks.19.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 345903744,
+   "end": 355820160
+  },
+  "model.visual.blocks.19.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 355820160,
+   "end": 355822464
+  },
+  "model.visual.blocks.19.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 355822464,
+   "end": 365738880
+  },
+  "model.visual.blocks.19.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 365738880,
+   "end": 365741184
+  },
+  "model.visual.blocks.19.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 365741184,
+   "end": 365743488
+  },
+  "model.visual.blocks.19.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 365743488,
+   "end": 365745792
+  },
+  "model.visual.blocks.19.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 365745792,
+   "end": 365748096
+  },
+  "model.visual.blocks.2.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 365748096,
+   "end": 365750400
+  },
+  "model.visual.blocks.2.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 365750400,
+   "end": 368404608
+  },
+  "model.visual.blocks.2.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 368404608,
+   "end": 368411520
+  },
+  "model.visual.blocks.2.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 368411520,
+   "end": 376374144
+  },
+  "model.visual.blocks.2.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 376374144,
+   "end": 376382752
+  },
+  "model.visual.blocks.2.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 376382752,
+   "end": 386299168
+  },
+  "model.visual.blocks.2.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 386299168,
+   "end": 386301472
+  },
+  "model.visual.blocks.2.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 386301472,
+   "end": 396217888
+  },
+  "model.visual.blocks.2.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 396217888,
+   "end": 396220192
+  },
+  "model.visual.blocks.2.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 396220192,
+   "end": 396222496
+  },
+  "model.visual.blocks.2.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 396222496,
+   "end": 396224800
+  },
+  "model.visual.blocks.2.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 396224800,
+   "end": 396227104
+  },
+  "model.visual.blocks.20.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 396227104,
+   "end": 396229408
+  },
+  "model.visual.blocks.20.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 396229408,
+   "end": 398883616
+  },
+  "model.visual.blocks.20.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 398883616,
+   "end": 398890528
+  },
+  "model.visual.blocks.20.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 398890528,
+   "end": 406853152
+  },
+  "model.visual.blocks.20.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 406853152,
+   "end": 406861760
+  },
+  "model.visual.blocks.20.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 406861760,
+   "end": 416778176
+  },
+  "model.visual.blocks.20.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 416778176,
+   "end": 416780480
+  },
+  "model.visual.blocks.20.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 416780480,
+   "end": 426696896
+  },
+  "model.visual.blocks.20.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 426696896,
+   "end": 426699200
+  },
+  "model.visual.blocks.20.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 426699200,
+   "end": 426701504
+  },
+  "model.visual.blocks.20.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 426701504,
+   "end": 426703808
+  },
+  "model.visual.blocks.20.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 426703808,
+   "end": 426706112
+  },
+  "model.visual.blocks.21.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 426706112,
+   "end": 426708416
+  },
+  "model.visual.blocks.21.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 426708416,
+   "end": 429362624
+  },
+  "model.visual.blocks.21.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 429362624,
+   "end": 429369536
+  },
+  "model.visual.blocks.21.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 429369536,
+   "end": 437332160
+  },
+  "model.visual.blocks.21.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 437332160,
+   "end": 437340768
+  },
+  "model.visual.blocks.21.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 437340768,
+   "end": 447257184
+  },
+  "model.visual.blocks.21.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 447257184,
+   "end": 447259488
+  },
+  "model.visual.blocks.21.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 447259488,
+   "end": 457175904
+  },
+  "model.visual.blocks.21.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 457175904,
+   "end": 457178208
+  },
+  "model.visual.blocks.21.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 457178208,
+   "end": 457180512
+  },
+  "model.visual.blocks.21.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 457180512,
+   "end": 457182816
+  },
+  "model.visual.blocks.21.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 457182816,
+   "end": 457185120
+  },
+  "model.visual.blocks.22.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 457185120,
+   "end": 457187424
+  },
+  "model.visual.blocks.22.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 457187424,
+   "end": 459841632
+  },
+  "model.visual.blocks.22.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 459841632,
+   "end": 459848544
+  },
+  "model.visual.blocks.22.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 459848544,
+   "end": 467811168
+  },
+  "model.visual.blocks.22.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 467811168,
+   "end": 467819776
+  },
+  "model.visual.blocks.22.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 467819776,
+   "end": 477736192
+  },
+  "model.visual.blocks.22.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 477736192,
+   "end": 477738496
+  },
+  "model.visual.blocks.22.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 477738496,
+   "end": 487654912
+  },
+  "model.visual.blocks.22.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 487654912,
+   "end": 487657216
+  },
+  "model.visual.blocks.22.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 487657216,
+   "end": 487659520
+  },
+  "model.visual.blocks.22.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 487659520,
+   "end": 487661824
+  },
+  "model.visual.blocks.22.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 487661824,
+   "end": 487664128
+  },
+  "model.visual.blocks.23.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 487664128,
+   "end": 487666432
+  },
+  "model.visual.blocks.23.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 487666432,
+   "end": 490320640
+  },
+  "model.visual.blocks.23.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 490320640,
+   "end": 490327552
+  },
+  "model.visual.blocks.23.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 490327552,
+   "end": 498290176
+  },
+  "model.visual.blocks.23.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 498290176,
+   "end": 498298784
+  },
+  "model.visual.blocks.23.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 498298784,
+   "end": 508215200
+  },
+  "model.visual.blocks.23.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 508215200,
+   "end": 508217504
+  },
+  "model.visual.blocks.23.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 508217504,
+   "end": 518133920
+  },
+  "model.visual.blocks.23.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 518133920,
+   "end": 518136224
+  },
+  "model.visual.blocks.23.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 518136224,
+   "end": 518138528
+  },
+  "model.visual.blocks.23.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 518138528,
+   "end": 518140832
+  },
+  "model.visual.blocks.23.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 518140832,
+   "end": 518143136
+  },
+  "model.visual.blocks.24.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 518143136,
+   "end": 518145440
+  },
+  "model.visual.blocks.24.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 518145440,
+   "end": 520799648
+  },
+  "model.visual.blocks.24.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 520799648,
+   "end": 520806560
+  },
+  "model.visual.blocks.24.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 520806560,
+   "end": 528769184
+  },
+  "model.visual.blocks.24.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 528769184,
+   "end": 528777792
+  },
+  "model.visual.blocks.24.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 528777792,
+   "end": 538694208
+  },
+  "model.visual.blocks.24.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 538694208,
+   "end": 538696512
+  },
+  "model.visual.blocks.24.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 538696512,
+   "end": 548612928
+  },
+  "model.visual.blocks.24.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 548612928,
+   "end": 548615232
+  },
+  "model.visual.blocks.24.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 548615232,
+   "end": 548617536
+  },
+  "model.visual.blocks.24.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 548617536,
+   "end": 548619840
+  },
+  "model.visual.blocks.24.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 548619840,
+   "end": 548622144
+  },
+  "model.visual.blocks.25.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 548622144,
+   "end": 548624448
+  },
+  "model.visual.blocks.25.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 548624448,
+   "end": 551278656
+  },
+  "model.visual.blocks.25.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 551278656,
+   "end": 551285568
+  },
+  "model.visual.blocks.25.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 551285568,
+   "end": 559248192
+  },
+  "model.visual.blocks.25.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 559248192,
+   "end": 559256800
+  },
+  "model.visual.blocks.25.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 559256800,
+   "end": 569173216
+  },
+  "model.visual.blocks.25.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 569173216,
+   "end": 569175520
+  },
+  "model.visual.blocks.25.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 569175520,
+   "end": 579091936
+  },
+  "model.visual.blocks.25.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 579091936,
+   "end": 579094240
+  },
+  "model.visual.blocks.25.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 579094240,
+   "end": 579096544
+  },
+  "model.visual.blocks.25.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 579096544,
+   "end": 579098848
+  },
+  "model.visual.blocks.25.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 579098848,
+   "end": 579101152
+  },
+  "model.visual.blocks.26.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 579101152,
+   "end": 579103456
+  },
+  "model.visual.blocks.26.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 579103456,
+   "end": 581757664
+  },
+  "model.visual.blocks.26.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 581757664,
+   "end": 581764576
+  },
+  "model.visual.blocks.26.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 581764576,
+   "end": 589727200
+  },
+  "model.visual.blocks.26.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 589727200,
+   "end": 589735808
+  },
+  "model.visual.blocks.26.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 589735808,
+   "end": 599652224
+  },
+  "model.visual.blocks.26.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 599652224,
+   "end": 599654528
+  },
+  "model.visual.blocks.26.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 599654528,
+   "end": 609570944
+  },
+  "model.visual.blocks.26.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 609570944,
+   "end": 609573248
+  },
+  "model.visual.blocks.26.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 609573248,
+   "end": 609575552
+  },
+  "model.visual.blocks.26.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 609575552,
+   "end": 609577856
+  },
+  "model.visual.blocks.26.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 609577856,
+   "end": 609580160
+  },
+  "model.visual.blocks.3.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 609580160,
+   "end": 609582464
+  },
+  "model.visual.blocks.3.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 609582464,
+   "end": 612236672
+  },
+  "model.visual.blocks.3.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 612236672,
+   "end": 612243584
+  },
+  "model.visual.blocks.3.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 612243584,
+   "end": 620206208
+  },
+  "model.visual.blocks.3.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 620206208,
+   "end": 620214816
+  },
+  "model.visual.blocks.3.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 620214816,
+   "end": 630131232
+  },
+  "model.visual.blocks.3.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 630131232,
+   "end": 630133536
+  },
+  "model.visual.blocks.3.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 630133536,
+   "end": 640049952
+  },
+  "model.visual.blocks.3.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 640049952,
+   "end": 640052256
+  },
+  "model.visual.blocks.3.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 640052256,
+   "end": 640054560
+  },
+  "model.visual.blocks.3.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 640054560,
+   "end": 640056864
+  },
+  "model.visual.blocks.3.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 640056864,
+   "end": 640059168
+  },
+  "model.visual.blocks.4.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 640059168,
+   "end": 640061472
+  },
+  "model.visual.blocks.4.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 640061472,
+   "end": 642715680
+  },
+  "model.visual.blocks.4.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 642715680,
+   "end": 642722592
+  },
+  "model.visual.blocks.4.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 642722592,
+   "end": 650685216
+  },
+  "model.visual.blocks.4.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 650685216,
+   "end": 650693824
+  },
+  "model.visual.blocks.4.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 650693824,
+   "end": 660610240
+  },
+  "model.visual.blocks.4.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 660610240,
+   "end": 660612544
+  },
+  "model.visual.blocks.4.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 660612544,
+   "end": 670528960
+  },
+  "model.visual.blocks.4.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 670528960,
+   "end": 670531264
+  },
+  "model.visual.blocks.4.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 670531264,
+   "end": 670533568
+  },
+  "model.visual.blocks.4.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 670533568,
+   "end": 670535872
+  },
+  "model.visual.blocks.4.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 670535872,
+   "end": 670538176
+  },
+  "model.visual.blocks.5.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 670538176,
+   "end": 670540480
+  },
+  "model.visual.blocks.5.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 670540480,
+   "end": 673194688
+  },
+  "model.visual.blocks.5.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 673194688,
+   "end": 673201600
+  },
+  "model.visual.blocks.5.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 673201600,
+   "end": 681164224
+  },
+  "model.visual.blocks.5.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 681164224,
+   "end": 681172832
+  },
+  "model.visual.blocks.5.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 681172832,
+   "end": 691089248
+  },
+  "model.visual.blocks.5.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 691089248,
+   "end": 691091552
+  },
+  "model.visual.blocks.5.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 691091552,
+   "end": 701007968
+  },
+  "model.visual.blocks.5.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 701007968,
+   "end": 701010272
+  },
+  "model.visual.blocks.5.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 701010272,
+   "end": 701012576
+  },
+  "model.visual.blocks.5.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 701012576,
+   "end": 701014880
+  },
+  "model.visual.blocks.5.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 701014880,
+   "end": 701017184
+  },
+  "model.visual.blocks.6.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 701017184,
+   "end": 701019488
+  },
+  "model.visual.blocks.6.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 701019488,
+   "end": 703673696
+  },
+  "model.visual.blocks.6.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 703673696,
+   "end": 703680608
+  },
+  "model.visual.blocks.6.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 703680608,
+   "end": 711643232
+  },
+  "model.visual.blocks.6.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 711643232,
+   "end": 711651840
+  },
+  "model.visual.blocks.6.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 711651840,
+   "end": 721568256
+  },
+  "model.visual.blocks.6.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 721568256,
+   "end": 721570560
+  },
+  "model.visual.blocks.6.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 721570560,
+   "end": 731486976
+  },
+  "model.visual.blocks.6.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 731486976,
+   "end": 731489280
+  },
+  "model.visual.blocks.6.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 731489280,
+   "end": 731491584
+  },
+  "model.visual.blocks.6.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 731491584,
+   "end": 731493888
+  },
+  "model.visual.blocks.6.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 731493888,
+   "end": 731496192
+  },
+  "model.visual.blocks.7.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 731496192,
+   "end": 731498496
+  },
+  "model.visual.blocks.7.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 731498496,
+   "end": 734152704
+  },
+  "model.visual.blocks.7.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 734152704,
+   "end": 734159616
+  },
+  "model.visual.blocks.7.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 734159616,
+   "end": 742122240
+  },
+  "model.visual.blocks.7.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 742122240,
+   "end": 742130848
+  },
+  "model.visual.blocks.7.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 742130848,
+   "end": 752047264
+  },
+  "model.visual.blocks.7.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 752047264,
+   "end": 752049568
+  },
+  "model.visual.blocks.7.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 752049568,
+   "end": 761965984
+  },
+  "model.visual.blocks.7.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 761965984,
+   "end": 761968288
+  },
+  "model.visual.blocks.7.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 761968288,
+   "end": 761970592
+  },
+  "model.visual.blocks.7.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 761970592,
+   "end": 761972896
+  },
+  "model.visual.blocks.7.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 761972896,
+   "end": 761975200
+  },
+  "model.visual.blocks.8.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 761975200,
+   "end": 761977504
+  },
+  "model.visual.blocks.8.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 761977504,
+   "end": 764631712
+  },
+  "model.visual.blocks.8.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 764631712,
+   "end": 764638624
+  },
+  "model.visual.blocks.8.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 764638624,
+   "end": 772601248
+  },
+  "model.visual.blocks.8.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 772601248,
+   "end": 772609856
+  },
+  "model.visual.blocks.8.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 772609856,
+   "end": 782526272
+  },
+  "model.visual.blocks.8.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 782526272,
+   "end": 782528576
+  },
+  "model.visual.blocks.8.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 782528576,
+   "end": 792444992
+  },
+  "model.visual.blocks.8.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 792444992,
+   "end": 792447296
+  },
+  "model.visual.blocks.8.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 792447296,
+   "end": 792449600
+  },
+  "model.visual.blocks.8.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 792449600,
+   "end": 792451904
+  },
+  "model.visual.blocks.8.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 792451904,
+   "end": 792454208
+  },
+  "model.visual.blocks.9.attn.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 792454208,
+   "end": 792456512
+  },
+  "model.visual.blocks.9.attn.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    1152
+   ],
+   "start": 792456512,
+   "end": 795110720
+  },
+  "model.visual.blocks.9.attn.qkv.bias": {
+   "dtype": "BF16",
+   "shape": [
+    3456
+   ],
+   "start": 795110720,
+   "end": 795117632
+  },
+  "model.visual.blocks.9.attn.qkv.weight": {
+   "dtype": "BF16",
+   "shape": [
+    3456,
+    1152
+   ],
+   "start": 795117632,
+   "end": 803080256
+  },
+  "model.visual.blocks.9.mlp.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4304
+   ],
+   "start": 803080256,
+   "end": 803088864
+  },
+  "model.visual.blocks.9.mlp.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4304,
+    1152
+   ],
+   "start": 803088864,
+   "end": 813005280
+  },
+  "model.visual.blocks.9.mlp.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 813005280,
+   "end": 813007584
+  },
+  "model.visual.blocks.9.mlp.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    4304
+   ],
+   "start": 813007584,
+   "end": 822924000
+  },
+  "model.visual.blocks.9.norm1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 822924000,
+   "end": 822926304
+  },
+  "model.visual.blocks.9.norm1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 822926304,
+   "end": 822928608
+  },
+  "model.visual.blocks.9.norm2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 822928608,
+   "end": 822930912
+  },
+  "model.visual.blocks.9.norm2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 822930912,
+   "end": 822933216
+  },
+  "model.visual.merger.linear_fc1.bias": {
+   "dtype": "BF16",
+   "shape": [
+    4608
+   ],
+   "start": 822933216,
+   "end": 822942432
+  },
+  "model.visual.merger.linear_fc1.weight": {
+   "dtype": "BF16",
+   "shape": [
+    4608,
+    4608
+   ],
+   "start": 822942432,
+   "end": 865409760
+  },
+  "model.visual.merger.linear_fc2.bias": {
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "start": 865409760,
+   "end": 865413856
+  },
+  "model.visual.merger.linear_fc2.weight": {
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    4608
+   ],
+   "start": 865413856,
+   "end": 884288224
+  },
+  "model.visual.merger.norm.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 884288224,
+   "end": 884290528
+  },
+  "model.visual.merger.norm.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 884290528,
+   "end": 884292832
+  },
+  "model.visual.patch_embed.proj.bias": {
+   "dtype": "BF16",
+   "shape": [
+    1152
+   ],
+   "start": 884292832,
+   "end": 884295136
+  },
+  "model.visual.patch_embed.proj.weight": {
+   "dtype": "BF16",
+   "shape": [
+    1152,
+    3,
+    2,
+    16,
+    16
+   ],
+   "start": 884295136,
+   "end": 887834080
+  },
+  "model.visual.pos_embed.weight": {
+   "dtype": "BF16",
+   "shape": [
+    2304,
+    1152
+   ],
+   "start": 887834080,
+   "end": 893142496
+  }
+ }
+}

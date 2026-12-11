@@ -16,6 +16,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | the most tokens per second over many requests | `MODE=conc`: up to 96 requests at a time (80 with a checkpoint that has no int4 sidecar), each with up to 2048 tokens of context. The requests share the KV cache: 96 at a time have about 560 tokens each, prompt and answer together, 48 have 3k and 16 have 13k ([Streams and context](results.md#streams-and-context)). When the running requests need more, vLLM preempts some and resumes them later |
 | the fastest single answer | `MODE=mtp`: speculative decoding with the model's own MTP head, 1 to 8 draft tokens per step by how the request's drafts fare; 2 requests at a time, 4096 tokens each |
 | the fastest single answer in code, edits and worked math | `MODE=dflash` with `DRAFT=<drafter directory>`: speculative decoding with the DFlash2 drafter, 1 to 7 draft tokens per step. Faster than `MODE=mtp` where most drafts are kept (HumanEval problems at 881 tok/s against 757), slower on prose (205 against 226) |
+| one coding agent or chat app (Hermes, Cline, Open WebUI) | `MODE=agent`: `MODE=mtp` with requests of up to 98,304 tokens, one at a time, and prefix caching, so that a turn of a long conversation reads only what is new ([Agents and chat apps](#agents-and-chat-apps)) |
 | long prompts | `MML=32768 SEQS=4` in front of the `conc` or the `mtp` line, and `KVM=1600000000` too in `MODE=mtp`; `MML=32768 KVM=1500000000` in `MODE=dflash` (on the 3090 a 26k-token prompt starts to answer after 5 s and then runs at 186 tok/s in `MODE=conc`, 260 in `MODE=mtp` and 250 in `MODE=dflash`; four 13k-token prompts at once fit in `conc` and `mtp`, two in `dflash`). One request with up to 320k tokens of context: `MODE=conc MML=327680 SEQS=1 KVM=3600000000` (first token after 66 s, then 170 tok/s), and up to the model's 1M tokens with `HQ_MOE_MANAGED=1` (slowly: see [Long contexts](long-contexts.md)) Past 320k tokens: `HOST_KV=11` in front of the `conc` line keeps the context's K/V in 11 GiB of host memory, for one request of up to 1M tokens (a 1M-token prompt starts to answer after 295 s) |
 | more context in the same memory | `KV=nvfp4` in front: the QSA layers' K/V in NVFP4 instead of fp8, 1.6 times the tokens in the same `KVM` (209,129 instead of 128,687 at `MODE=mtp K=4 SEQS=8 KVM=1700000000` with vision on the 3090 Ti) at the same speed, a little slower to the first token of a long prompt. Next-token NLL over 100k-token texts against a bf16 cache: +0.0022, fp8 +0.0007. Not with `HOST_KV` |
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (with the settings for long prompts above it holds 56,772 tokens in `MODE=mtp` instead of 90,415, and 54,494 instead of 83,558 in `MODE=dflash`; 79,389 and 73,361 with `KCOPY=24`), and `MODE=conc` refuses it: see [Serving](#serving) |
@@ -23,18 +24,120 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | another port | `PORT=8001` in front |
 | a host with less than 42 GB of free memory | nothing: `serve.sh` sees it, says so, and reads the model's n-gram table from the checkpoint's files instead of keeping it in memory. The server then takes 5 GiB of host memory instead of 37 and gives the same answers, about 10% slower with one stream and 15-20% with 96 ([`LOW_RAM`](#the-recipe); `LOW_RAM=0` in front keeps the table in memory, `LOW_RAM=1` takes the disk on any host) |
 | `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
+| images as input | `VISION=1` and a checkpoint with the vision tower, which `qwen4/scripts/add_vision.py` adds to the published one (a 0.9 GB download): [Images](#images) |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
+| no Chinese, Japanese or Korean character in any answer | `NO_CJK=1` in front, for a server that never answers in those languages: the model's [stray Chinese words](#stray-chinese-words-and-danish-answered-in-norwegian) are gone, and so is its ability to write those scripts |
 
 Everything after the script name goes to `vllm serve`, and the knobs are listed at the top of `serve.sh` and
 under [The recipe](#the-recipe).
 
 **The int4 sidecar.** The checkpoint carries `w4_gptq.safetensors`, which puts the two GDN projections of every layer in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](results.md) has the numbers with and without it). `serve.sh` uses the sidecar when it is in the checkpoint directory. A checkpoint you convert yourself has none until you make one from a calibration run over text of your own: the three commands are under [Checkpoint](checkpoint.md).
 
+## Agents and chat apps
+
+A coding agent (Hermes, Cline) or a chat app (Open WebUI) sends its instructions, its tool definitions and the
+whole conversation with every request: thousands of tokens before the user has typed a word, and more with every
+turn. The other modes ship with 4,096 tokens a request (`conc`: 2,048), which is where they are fastest, so such
+a client fails on its first message: the server answers HTTP 400, and Hermes shows that as "this conversation has
+grown too long".
+
+    MODE=agent MODEL=<checkpoint> bash qwen4/serve.sh     # with compose: MODE=agent docker compose up -d
+
+is `MODE=mtp` with `MML=98304 SEQS=1 KVM=2200000000` and `--enable-prefix-caching`: requests of up to 98,304
+tokens, one at a time, and what the server has read of a conversation it does not read again. A client that asks
+the server finds the context length at `/v1/models` (`max_model_len`); where the client wants it typed in, it is
+98304. On the 3090, with a conversation as an agent sends it (a 12,000-token system prompt, 30 tool definitions
+and 30 turns that each add 2,600 tokens, as a tool's output would):
+
+| | first turn, 20,774 tokens | the 29 turns after it, up to 96,315 tokens |
+|---|---|---|
+| `MODE=agent` | first token after 4.3 s | after 0.61 to 0.89 s, 0.81 at the median |
+| the same context without prefix caching | 4.1 s | 4.5 s at 23,428 tokens, 7.7 s at 39,901: every turn reads the conversation again, at about 5,000 tokens a second |
+
+The 15 access codes planted in its turns all came back, QA is 65/65, and a new document of 96,929 tokens starts
+to answer after 19.8 s (asked again: 0.18 s), with its three planted codes. The card is at 24.1 GiB. Prefix
+caching costs speed on prose, 211 tok/s against `MODE=mtp`'s 226; math and code are as there (375 to 386 and 394
+to 401).
+
+- A second request while one runs waits for it. `MML`, `SEQS` and `KVM` in front of the line are taken as they
+  are: `MODE=agent MML=32768 SEQS=4 KVM=1600000000` serves four shorter conversations at a time.
+- The KV cache holds 126,744 tokens, one conversation of the full length and the start of a second. For several
+  long chats in turn, [`HOST_CHATS`](long-contexts.md) keeps them ready in host memory.
+- A request past 98,304 tokens is refused with HTTP 400, and the message names both numbers.
+- With `VISION=1` it serves requests of up to 32,768 tokens, and its prefix cache has little room
+  ([Images](#images)).
+- With the DFlash2 drafter, for code and edits: `MODE=dflash MML=65536 SEQS=1 KVM=1900000000` in front and
+  `--enable-prefix-caching` behind the line. A conversation of 16 turns up to 59,973 tokens there: 4.3 s for the
+  first turn, then 0.60 to 0.90 s.
+
+## Stray Chinese words, and Danish answered in Norwegian
+
+Qwen4-35B-A3B now and then writes one Chinese word inside an answer in another language ("Maren had kept the灯
+for thirty-one years"). It is the released model, not this build:
+[QwenLM/Qwen4#15](https://github.com/QwenLM/Qwen4/issues/15) counts it in 4 to 10% of German answers on every
+quantisation and runtime. On the 3090 it shows where a request samples freely. With temperature 1 and no `top_k`
+or `top_p`, 8 of 16 German and 10 of 16 Danish short stories held East Asian characters, and 1 of 16 English
+ones; at temperature 0.7, `top_p` 0.8 and `top_k` 20 none of those 48 did, and 0 to 2 of 24 in earlier runs.
+
+`NO_CJK=1` in front of the line removes it, for a server that never answers in Chinese, Japanese or Korean. The
+66,539 tokens of those scripts get no probability at all (`head-block` in [the stack](stack.md)). None of 288
+sampled stories held such a character (`MODE=mtp`, `MODE=dflash`, `MODE=conc` and `MODE=mtp HOST_KV=6`, both
+samplings above), the arithmetic QA stays at 65/65, the speed is the same (200 prompts at 257 tok/s both ways in
+`MODE=mtp`, 232 against 228 in `MODE=dflash`, 96 streams at 2,796 to 2,799 tok/s against 2,791) and 0.13 GB less
+of the card is in use. A prompt in those scripts is still read. The model cannot write them: asked to translate
+into Chinese, it answers in English. It needs the checkpoint's `tiktoken.model` and one GPU.
+
+A community adapter for the LM head
+([LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA))
+takes the stray words out of German and Danish without that limit. Merged into this checkpoint's int8 head it
+ended two of 48 Danish stories in a loop and made the English case more frequent, so it is not part of it.
+
+A second effect looks alike and is not: a terse Danish prompt that is also valid Norwegian ("Skriv en kort
+historie på cirka 150 ord om en fyrpasser.") was answered in Norwegian or Swedish 6 times in 40. A system prompt
+in Danish ("Du er en hjælpsom assistent. Svar altid på dansk.") settles it: 56 of 56 answers Danish.
+
+## Images
+
+The published checkpoint is text-only: it has the vision tower's configuration and the image processor's files,
+not the tower's weights. `qwen4/scripts/add_vision.py` adds them without converting anything: it downloads the
+bf16 tower (0.9 GB, one byte range of a shard of the NVFP4 release), checks its sha256, and writes
+`<checkpoint>-vision` next to the checkpoint, whose other files are hard links, so it takes 0.9 GB of disk. That
+directory is then `MODEL`, with `VISION=1`:
+
+    python qwen4/scripts/add_vision.py models/Qwen4-35B-A3B-HyperQwen
+    MODE=mtp MODEL=models/Qwen4-35B-A3B-HyperQwen-vision VISION=1 bash qwen4/serve.sh
+
+and with compose:
+
+    docker compose run --rm qwen4 venv/bin/python qwen4/scripts/add_vision.py /models/Qwen4-35B-A3B-HyperQwen
+    MODE=mtp MODEL=/models/Qwen4-35B-A3B-HyperQwen-vision VISION=1 docker compose up -d
+
+`convert_q4.py --vision keep` writes the same directory from the release ([Checkpoint](checkpoint.md)).
+
+The tower takes about 0.9 GiB of the card (on the 3090, 0.86 GiB more at the same KV cache). Where a mode's own KV
+cache leaves no room for it, `serve.sh` takes the room from the cache; `MML`, `SEQS` and `KVM` in front of the line
+are taken as they are. On the 3090:
+
+| `MODE=` with `VISION=1` | what `serve.sh` sets | on the 3090 |
+|---|---|---|
+| `mtp` | nothing: 2 requests of 4,096 tokens, a KV cache of 0.7 GB (12,101 tokens) | an image of 241 to 553 prompt tokens starts to answer after 0.11 to 0.37 s, a 2400x1600 one (2,047 tokens) after 0.75 to 0.94 s; text as without the tower (QA 65/65; 225, 380 and 396 tok/s on prose, math and code); the card at 24,164 MiB at the most |
+| `conc` | 48 requests of up to 4,096 tokens, a KV cache of 1.6 GB (99,593 tokens) | 2,361 tok/s over 48 streams, first token after 0.43 s at the median; images as in `mtp`; the card at 24,106 MiB at the most |
+| `agent` | requests of up to 32,768 tokens, one at a time, a KV cache of 1.0 GB (35,435 tokens), prefix caching | 8 pages (11,586 tokens) start to answer after 4.0 to 4.9 s, 10 pages (14,471) after 5.0 to 5.8 s, 30,134 tokens of text after 6.3 s with its 3 planted codes, images after that as in `mtp`; QA 65/65; 207, 378 and 396 tok/s. The cache has little room for the prefix cache: the same 8 pages asked again were read again (4.0 s; with 1.2 GB they came back after 0.3 s, but a long session then ran the card out of memory); the card at 24,156 MiB at the most |
+| `dflash` | nothing, and a note: it does not fit on a 24 GB card | the drafter runs out of memory while it loads, before the KV cache is sized, so no `KVM` helps; `MODE=mtp`'s MTP head drafts on image prompts too |
+
+Each image is scaled to at most `VISION_MAX_PIXELS` (2,097,152, about 2,000 tokens; an A4 page at 150 dpi is
+2,182,400), which bounds the encoder peak vLLM reserves at boot. A request takes up to vLLM's 999 images;
+`VISION_IMAGES` caps them but saves no memory (the same 23,066 MiB on a 3090 Ti with or without a cap of 22),
+except with `HOST_KV`, whose 4096-token chunks have the encoder profiled at two images unless `VISION_IMAGES=1`. On
+that 3090 Ti (#524), with `VISION_MAX_PIXELS=2182400 K=4 HQ_LM_SCREEN=1 SEQS=8 MML=122880 KVM=1700000000` and int4
+experts, it read 22 A4 pages (46k tokens) in 11 s and 40 (84k tokens) in 20 s, peak 23,206 of 24,564 MiB.
+
 ## The recipe
 
     MODE=conc MODEL=<checkpoint> bash qwen4/serve.sh     # throughput: 96 short requests at a time, KV 2.6 GB
     MODE=mtp  MODEL=<checkpoint> bash qwen4/serve.sh     # single stream: MTP head, 1 to 8 drafts a step
     MODE=dflash MODEL=<checkpoint> DRAFT=<Qwen4-35B-A3B-Dflash2> bash qwen4/serve.sh   # single stream: DFlash2, 1 to 7
+    MODE=agent MODEL=<checkpoint> bash qwen4/serve.sh    # one agent or chat app: MODE=mtp, 98k tokens, prefix caching
 
 `<checkpoint>` is the published directory or a `-v2m` conversion; a `-v2` conversion serves `conc` and `dflash`.
 Without `MODEL` and `DRAFT` the launcher takes `models/Qwen4-35B-A3B-HyperQwen` and `models/Qwen4-35B-A3B-Dflash2`

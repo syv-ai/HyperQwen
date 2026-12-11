@@ -19,7 +19,8 @@ docker compose logs -f
 ```
 
 `MODE=mtp` in front of the `up` line serves one user with the fastest single answer, `MODE=dflash` the fastest in
-code, edits and worked math (it fetches the drafter too). A card runs one mode at a time: `up` with another `MODE`
+code, edits and worked math (it fetches the drafter too), and `MODE=agent` one coding agent or chat app with
+98,304 tokens of context. A card runs one mode at a time: `up` with another `MODE`
 replaces the container. The first `up` gets the image, fetches the checkpoint into `models/` at the top of the
 checkout and compiles the kernels into a volume; a later start does none of the three.
 
@@ -91,3 +92,9 @@ series. After a `git pull` that changes `qwen4/patches/`, make the venv again (r
 `install.sh`), or with Docker `docker compose pull` (`build` where the image is built locally) and `up -d`
 again, with what was in front of it the first time. The checkpoint stays as it is unless the converter changed:
 an image that pins another revision of it fetches what changed at its next start.
+
+A venv made before 2026-12-11 also lacks the patched JSON encoder ([Stack](stack.md)). It gets it with
+
+    uv pip install --python venv-qwen4/bin/python meteorjson==3.13.0 meteorjson-orjson==0.1.0
+
+and the image has it from its next pull.

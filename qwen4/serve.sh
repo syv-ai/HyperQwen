@@ -4,6 +4,7 @@
 #   MODE=conc   bash qwen4/serve.sh   # throughput: 96 seqs x 2k context, no spec
 #   MODE=mtp    bash qwen4/serve.sh   # single stream: MTP head, 1 to 8 draft tokens a step
 #   MODE=dflash bash qwen4/serve.sh   # single stream, code and structured text: DFlash2, 1 to 7
+#   MODE=agent  bash qwen4/serve.sh   # one coding agent or chat app: MODE=mtp, 98k tokens, prefix caching
 #
 # MODEL is a converted checkpoint's directory, and DRAFT (MODE=dflash) the DFlash2 drafter's. Without them it is
 # models/Qwen4-35B-A3B-HyperQwen and models/Qwen4-35B-A3B-Dflash2 at the top of the checkout, where the README's
@@ -15,14 +16,15 @@
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
 # 0: off), KCOPY (the most draft tokens of such a step: 63 while the KV cache has room for SEQS requests' states
 # at that size, else K; K or less: never more than K), KV (fp8; nvfp4), KVM (KV cache bytes),
-# SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's
-# directory), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use kernels right after boot),
+# SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with
+# VISION_MAX_PIXELS and VISION_IMAGES), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use
+# kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
-# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free);
-# extra arguments go to `vllm serve`.
+# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free),
+# NO_CJK (0; 1: the model cannot write Chinese, Japanese or Korean); extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
@@ -42,6 +44,19 @@ case "$HOST_KV" in
   ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
 esac
 HOST_KV=$((10#$HOST_KV))
+# MODE=agent: one coding agent or chat app (Hermes, Cline, Open WebUI). Such a client sends its tools and the whole
+# conversation with every request and asks for tens of thousands of tokens of context, where the modes ship with
+# 4,096 for speed. It is MODE=mtp with requests of up to 98,304 tokens, one at a time, and prefix caching, so that
+# a turn reads only what is new (docs/serving.md has the 3090's numbers). With VISION=1 it is 32,768 tokens: the
+# tower's room comes out of the KV cache. MML, SEQS and KVM in front are taken as they are; with HOST_KV the context
+# is the host tier's.
+if [ "$MODE" = agent ]; then
+  MODE=mtp
+  if [ "$HOST_KV" -gt 0 ]; then :
+  elif [ "${VISION:-0}" = 1 ]; then MML=${MML:-32768}; SEQS=${SEQS:-1}; KVM=${KVM:-1000000000}
+  else MML=${MML:-98304}; SEQS=${SEQS:-1}; KVM=${KVM:-2200000000}; fi
+  set -- --enable-prefix-caching "$@"
+fi
 # host-chats: with prefix caching alone a chat's state stays on the card until the next long prompt is read, and
 # a chat that comes back behind another one is read again (7 s for 40,000 tokens, 31 s for 150,000). With
 # HOST_CHATS=<n> next to HOST_KV, the selection index of every token in the pool and two GDN states a chat stay
@@ -149,6 +164,15 @@ export HQ_HC_INT8=${HQ_HC_INT8:-1} HQ_EMBED_HOST=${HQ_EMBED_HOST:-1}
 # MODE=mtp with HOST_KV leaves to the prefill of a long prompt (the sampling step is 0.2 ms longer without it)
 screen=1; [ "$HOST_KV" -gt 0 ] && [ "$MODE" = mtp ] && screen=0
 export HQ_LM_SCREEN=${HQ_LM_SCREEN:-$screen}
+# head-block: Qwen4-35B-A3B now and then writes a single Chinese word into an answer in another language
+# (QwenLM/Qwen4 issue 15). NO_CJK=1, for a server that never answers in Chinese, Japanese or Korean: the tokens
+# of those scripts, 66,539 of the tokenizer's 248,044, get no probability at all (docs/serving.md)
+case "${NO_CJK:-0}" in
+  0) ;;
+  1) [ -f "$MODEL/tiktoken.model" ] || { echo "NO_CJK=1: no tiktoken.model (the tokenizer's vocabulary) in $MODEL" >&2; exit 2; }
+     export HQ_HEAD_BLOCK=$MODEL/tiktoken.model ;;
+  *) echo "NO_CJK=$NO_CJK: 0 or 1" >&2; exit 2 ;;
+esac
 # prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
 export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 # moe-share, `requests:rho`: in a step with at least 17 requests a (token, expert) pair whose expert no other
@@ -165,11 +189,47 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
 # --moe-backend marlin: what "auto" resolves to on SM86/SM89 and what the recipe was measured on. On SM120 "auto"
 # picks FlashInfer's CUTLASS MoE and starts a long first-boot JIT build.
-common=(--served-model-name qwen4 --language-model-only --trust-remote-code --reasoning-parser qwen4
+common=(--served-model-name qwen4 --trust-remote-code --reasoning-parser qwen4
         --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype "$KV" --mamba-ssm-cache-dtype bfloat16
         --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
 [ "$LOW_RAM" = 1 ] && common+=(--engram-config.disk_offload=true)
+# Images (VISION=1): the bf16 vision tower (scripts/add_vision.py, or convert_q4.py --vision keep), about 0.9 GiB
+# more of the card.
+# Each image is scaled to at most VISION_MAX_PIXELS (2,097,152: about 2,000 tokens, qwen3.8's cap), which bounds the
+# encoder peak vLLM reserves at boot (two images of it with HOST_KV's 4096-token chunks); a request takes up to vLLM's
+# 999 images (VISION_IMAGES caps them).
+# The tower is built whether or not the checkpoint has its weights, and a quantized model's loader does not report
+# weights it never got: a checkpoint without them is refused. --no-language-model-only at the end counts as VISION=1.
+case "${VISION:-0}" in 0|1) ;; *) echo "VISION=$VISION: 1 = images, 0 = text only" >&2; exit 2 ;; esac
+vision=${VISION:-0}
+for a in "$@"; do [ "$a" != --no-language-model-only ] || vision=1; done
+if [ "$vision" = 1 ]; then
+  case "${VISION_IMAGES:-1}" in ''|0*|*[!0-9]*) echo "VISION_IMAGES=$VISION_IMAGES: images a request, from 1 up" >&2; exit 2 ;; esac
+  case "${VISION_MAX_PIXELS:-2097152}" in
+    ''|0*|*[!0-9]*) echo "VISION_MAX_PIXELS=$VISION_MAX_PIXELS: pixels an image, a whole number" >&2; exit 2 ;;
+    *) [ "${VISION_MAX_PIXELS:-2097152}" -ge 65536 ] ||
+         { echo "VISION_MAX_PIXELS=$VISION_MAX_PIXELS: at least 65536, the processor's smallest image" >&2; exit 2; } ;;
+  esac
+  idx=$MODEL/model.safetensors.index.json
+  [ -f "$idx" ] || { echo "VISION=1: no $idx to check the vision tower in" >&2; exit 2; }
+  grep -q '"model\.visual\.' "$idx" ||
+    { echo "VISION=1: $MODEL has no vision tower (qwen4/scripts/add_vision.py adds it, docs/serving.md)" >&2; exit 2; }
+  # The tower's room comes out of the KV cache where the mode's own size leaves none (docs/serving.md has the 3090's
+  # numbers): MODE=conc serves 48 requests of up to 4,096 tokens (an image is up to about 2,000 of them), MODE=agent
+  # 32,768 tokens (above); MODE=mtp keeps its own. MML, SEQS and KVM in front are taken as they are.
+  if [ -z "${KVM:-}" ] && [ "$HOST_KV" -eq 0 ] && [ "$MODE" = conc ]; then
+    MML=${MML:-4096}; SEQS=${SEQS:-48}; KVM=1600000000
+  fi
+  if [ "$MODE" = dflash ]; then
+    echo "VISION=1 MODE=dflash: on a 24 GB card the drafter does not fit next to the tower (out of memory while it" \
+         "loads, whatever KVM is); MODE=mtp drafts on images too" >&2
+  fi
+  common+=(--mm-processor-kwargs "{\"size\":{\"shortest_edge\":65536,\"longest_edge\":${VISION_MAX_PIXELS:-2097152}}}"
+           --limit-mm-per-prompt "{${VISION_IMAGES:+\"image\":$VISION_IMAGES,}\"video\":0}")
+else
+  common+=(--language-model-only)
+fi
 # tool calling: the parser has to match the call format of the checkpoint's chat template
 [ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
 
@@ -298,7 +358,7 @@ case "$MODE" in
     adapt 0.065 7 7 20 1
     mml=4096
     spec="{\"method\":\"dflash\",\"model\":\"$draft\",\"num_speculative_tokens\":$rows,\"draft_sample_method\":\"probabilistic\",\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\"}" ;;
-  *) echo "MODE must be conc, mtp or dflash" >&2; exit 2 ;;
+  *) echo "MODE must be conc, mtp, dflash or agent" >&2; exit 2 ;;
 esac
 if [ "$HOST_KV" -gt 0 ]; then
   # MODE=dflash drafts 7 tokens, and with 3 its drafter is the slower of the two (see mtp above for the limit).

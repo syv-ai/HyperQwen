@@ -109,6 +109,9 @@ check "  serve.sh gets MODE, MODEL, --host and what followed serve" \
   "serve.sh MODE=conc MODEL=$M DRAFT=unset argv: --host 0.0.0.0 --max-num-batched-tokens 4096" "$OUT"
 run --
 check "no argument serves" "serve.sh MODE=conc MODEL=$M DRAFT=unset argv: --host 0.0.0.0" "$OUT"
+run MODE=agent -- serve
+check "MODE=agent: nothing more to fetch (it is MODE=mtp underneath)" "" "$CALLS"
+check "  serve.sh gets it as it is" "serve.sh MODE=agent MODEL=$M DRAFT=unset argv: --host 0.0.0.0" "$OUT"
 
 run MODE=dflash -- serve
 check "MODE=dflash: only the drafter is asked for and fetched" \

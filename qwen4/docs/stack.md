@@ -9,6 +9,11 @@ so this directory carries its own base, patch series, converter, launcher, image
 touches `qwen3.8/patches/`.
 
 1. vLLM nightly wheel `0.35.0rc1.dev241+g3a3294feb` (vLLM main `3a3294feb`, torch 2.14.0+cu130), transformers 5.25.1.
+   Also `meteorjson` 3.13.0 with `meteorjson-orjson` 0.1.0: the wheel brings `orjson` 3.13.0, whose `dumps()` has
+   two heap overflows and no fixed release ([CERT/CC VU#691395](https://kb.cert.org/vuls/id/691395)). `meteorjson`
+   is the reporters' fork with the fixes (Trail of Bits, maintained until 2027-05-31), and the second package
+   makes every `import orjson` in the venv give it. In this vLLM the chat and completion endpoints do not use
+   that encoder; the pooling endpoints and the `--enable-scale-out` ones do.
 2. `base/pr71659-vllm.diff`: the `vllm/` part of vLLM PR #71659 (Qwen4 support), `git diff 3a3294feb..90d317c06`.
    It is vendored, so a force-push to the PR cannot change what this applies.
 3. `patches/series`: this track's topics, in apply order. Each file starts with its provenance headers (`Kind:`,
@@ -41,6 +46,7 @@ re-export and may be edited; the hunks may not.
 | sampler-topk | chunked top-k/top-p sampler when every top_k <= 64 | `HQ_SAMPLER` (1) |
 | lm-head-screen | 4-bit screen + exact rescore LM head when every request samples top_k <= 64 or greedily, <= 16 tokens | `HQ_LM_SCREEN` (0; serve.sh: 1) |
 | lm-head-screen-tp | use the normal vocabulary gather for a sharded target LM head | automatic |
+| head-block | the 66,539 tokens of Chinese, Japanese and Korean scripts get the logit -inf: masked in the full head's logits, left out of the LM-head screen (27% fewer rows) and of the MTP draft vocabulary. For servers that never answer in those languages: the stray Chinese words the model writes into other languages are gone ([Serving](serving.md#stray-chinese-words-and-danish-answered-in-norwegian)) | `HQ_HEAD_BLOCK` (unset; serve.sh: `NO_CJK=1` gives it the checkpoint's `tiktoken.model`) |
 | phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
 | prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
 | hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |

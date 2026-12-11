@@ -53,8 +53,8 @@
 #                       gate (fa2/), and it would reach the server's environment from a shared .env.
 #
 #   qwen_vision_args     sets VISION_ARGS for every launcher: language-model-only by default,
-#                       or one image and a 2048-image-token pixel cap with VISION=1. EXTRA_ARGS
-#                       can override the limits. The tower's weights are offloaded to host RAM
+#                       or a 2048-image-token pixel cap with VISION=1 and up to vLLM's 999
+#                       images a prompt (VISION_IMAGES caps them). EXTRA_ARGS can override both. The tower's weights are offloaded to host RAM
 #                       by default (gotcha 8); VISION_OFFLOAD=0 disables that even when a budget
 #                       was inherited through VLLM_VISION_CPU_OFFLOAD_GB.
 #
@@ -226,8 +226,11 @@ qwen_vision_args() {
   # from the KV pool. The 2,097,152-pixel cap limits it to 2048 image tokens.
   VISION_ARGS=(--language-model-only)
   if [ "${VISION:-0}" = 1 ]; then
-    VISION_ARGS=(--limit-mm-per-prompt '{"image":{"count":1}}'
-                 --mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":2097152}}')
+    VISION_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":2097152}}')
+    case "${VISION_IMAGES:-1}" in
+      ''|0*|*[!0-9]*) echo "VISION_IMAGES=$VISION_IMAGES: images a prompt, from 1 up" >&2; exit 1 ;;
+    esac
+    [ -z "${VISION_IMAGES:-}" ] || VISION_ARGS+=(--limit-mm-per-prompt "{\"image\":{\"count\":$VISION_IMAGES}}")
     if [ "${VISION_OFFLOAD:-1}" = 1 ]; then
       export VLLM_VISION_CPU_OFFLOAD_GB=${VLLM_VISION_CPU_OFFLOAD_GB:-1}
     else
@@ -260,6 +263,18 @@ qwen_kv_offload_args() {
       EXTRA_ARGS="--kv-offloading-size $KV_OFFLOAD_GB ${EXTRA_ARGS:-}"
     fi
   fi
+}
+
+# The GDN recurrent state dtype for the single-user launchers. bf16, because vLLM's fused CUDA GDN spec-decode
+# kernel takes only fp32/bf16 state and float16 sends every DFlash2/MTP step to the Triton fallback (docs/gotchas.md 10).
+# A --dtype float16 launch (Turing) keeps float16: that kernel needs a bf16 model anyway, and sm75 has no bf16.
+# An explicit --mamba-ssm-cache-dtype in EXTRA_ARGS still wins, because EXTRA_ARGS comes later in the argv.
+qwen_ssm_dtype() {
+  SSM_DTYPE=bfloat16
+  case " ${EXTRA_ARGS:-} " in
+    *" --dtype float16 "*|*" --dtype=float16 "*|*" --dtype fp16 "*|*" --dtype=fp16 "*|*" --dtype half "*|*" --dtype=half "*)
+      SSM_DTYPE=float16 ;;
+  esac
 }
 
 # vLLM 0.34 turns on the extensible KV cache by default on CUDA; these launchers turn it off, keeping 0.33's sizing,

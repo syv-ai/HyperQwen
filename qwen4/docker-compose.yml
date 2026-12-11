@@ -3,6 +3,7 @@
 #   docker compose up -d                   # MODE=conc: many requests at once
 #   MODE=mtp docker compose up -d          # one user, the fastest single answer
 #   MODE=dflash docker compose up -d       # one user's code and worked math (fetches the drafter)
+#   MODE=agent docker compose up -d        # one coding agent or chat app: 98k tokens of context
 #   docker compose logs -f
 #   docker compose run --rm qwen4 prepare  # only fetch the checkpoint
 #
@@ -48,6 +49,9 @@ services:
       - PORT
       - MODEL
       - DRAFT
+      - VISION
+      - VISION_IMAGES
+      - VISION_MAX_PIXELS
       - TOOLS
       - TOOL_PARSER
       - WARMUP
@@ -60,6 +64,7 @@ services:
       - HQ_HOST_ALLOC
       - HQ_GDN_STATE_INT8
       - HQ_LM_SCREEN
+      - NO_CJK
       - HQ_W4
       - HQ_SPEC_ADAPT
       - HQ_DFLASH_W8
