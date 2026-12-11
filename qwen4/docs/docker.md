@@ -91,3 +91,9 @@ series. After a `git pull` that changes `qwen4/patches/`, make the venv again (r
 `install.sh`), or with Docker `docker compose pull` (`build` where the image is built locally) and `up -d`
 again, with what was in front of it the first time. The checkpoint stays as it is unless the converter changed:
 an image that pins another revision of it fetches what changed at its next start.
+
+A venv made before 2026-12-11 also lacks the patched JSON encoder ([Stack](stack.md)). It gets it with
+
+    uv pip install --python venv-qwen4/bin/python meteorjson==3.13.0 meteorjson-orjson==0.1.0
+
+and the image has it from its next pull.
