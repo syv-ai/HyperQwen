@@ -83,7 +83,17 @@ What the recipe sets, and why:
   The text is read as well: NLL per token over 687k tokens in windows of 100 to 1,535 tokens, graphs up to 2,048
   against none at all, +0.0001 with a standard error of 0.0006. Single log-probs move, as with the chunk, so a
   greedy answer to a prompt of 257 to 1,024 tokens, or one whose last chunk has that size, can be worded
-  differently than before. `MODE=conc` keeps vLLM's own graphs, up to 192 tokens.
+  differently than before.
+  In `MODE=conc` a step that reads a new prompt holds the streams' decode rows too, so with many streams most
+  steps with a prompt in them are prefill steps of a few hundred tokens. vLLM's own prefill graphs for 96
+  requests are 27 sizes in steps of 8 that end at 192 tokens: a prompt of a hundred tokens or more put its step
+  above them, and that step took 200 ms for every stream in it. At the mode's own KV cache size the launcher
+  passes a coarser grid up to the 1,024-token step instead (21 sizes, 28 MiB less of the card: 24,036 MiB after
+  the start). On the 3090, 96 streams with 190-token prompts run at 2,127 tok/s instead of 1,597 and get their
+  first token after 0.28 s instead of 0.64; 64 streams with 440-token prompts at 1,932 instead of 1,601; with
+  one-line prompts 2,857 to 2,879 instead of 2,808 to 2,812, the first token after 0.70 s instead of 1.09
+  ([Results](results.md) has the table by prompt length). A prompt that arrives alone starts to answer after 74
+  to 181 ms for 51 to 935 tokens. With a larger `KVM` (one long request) and with `HOST_KV` nothing changes.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of
@@ -150,8 +160,10 @@ What the recipe sets, and why:
   pages: [Streams and context](results.md#streams-and-context)), 80 and 2.0 GB with the int8 state alone. 128 sequences do not fit (graph capture OOMs at 2.8 GB of KV).
   With the bf16 state: 64 and 2.8 GB with int4 projections (93k tokens), else 2.2 GB (73k); there 72 streams
   preempt even at 2.9 GB, and without int4 2.4 GB does not start and 1.9 GB preempts at 48 streams (1600 tok/s).
-- Throughput by streams, int8 state, on the full series: 16 1292-1308, 20 1409-1430, 24 1622-1629, 32 1911-1914,
-  48 2306-2315, 64 2654-2655, 96 2811-2831 tok/s. Before moe-share: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
+- Throughput by streams, int8 state, on the full series: 16 1321-1324, 20 1457-1464, 24 1639, 32 1962-1964,
+  48 2320-2322, 64 2652-2660, 96 2857-2879 tok/s. Before `MODE=conc` had its prefill graphs (the start of each
+  request was a step without a graph): 16 1292-1308, 20 1409-1430, 24 1622-1629, 32 1911-1914, 48 2306-2315,
+  64 2654-2655, 96 2811-2831. Before moe-share: 24 1550-1575, 48 2230-2250, 64 2560-2580, 80 2550,
   96 2710-2770. 48 was 2145 before kv-alloc-fastpath and the hot-swept int8 table, 96 was 2506-2600 before
   hc-mid-m, gemm-mid-m and sampler-raw. Before hc-large-m it stopped at ~2270 from 64 streams up: the HC down
   projection took 8 ms of a 38 ms step at 80 sequences.

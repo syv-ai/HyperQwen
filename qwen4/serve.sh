@@ -292,11 +292,12 @@ fi
 # 3,500 tokens starts to answer 15 to 30% sooner for 0.3 GB of the card (docs/serving.md). With a larger KV cache
 # (KVM, as the settings for long prompts give) the card is nearly full: at 163,840 tokens the first request with
 # 2048 runs out of memory. conc's KV cache takes the card too. 4096 with HOST_KV (docs/long-contexts.md).
-nbt=1024
+nbt=1024 own=
 case "${KVM:-$kvm}" in
   *[!0-9]*) ;;
-  *) [ "$MODE" = conc ] || [ "${KVM:-$kvm}" -gt "$kvm" ] || nbt=2048 ;;
+  *) [ "${KVM:-$kvm}" -gt "$kvm" ] || own=1 ;;   # the mode's own KV cache size, or less
 esac
+[ "$MODE" = conc ] || [ -z "$own" ] || nbt=2048
 [ "$HOST_KV" -gt 0 ] && nbt=4096
 args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}"
       --kv-cache-memory "${KVM:-$kvm}")
@@ -323,7 +324,14 @@ fi
 graphs='{"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
 [ "$nbt" = 2048 ] &&
   graphs='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,768,1024]}'
+# MODE=conc: a step that reads a new prompt next to the streams' decode rows is a prefill step of their sum, and
+# vLLM's own prefill graphs end at twice --max-num-seqs tokens (192, in steps of 8: 27 graphs). A prompt of a
+# hundred tokens or more put its step above them, and that step then took 200 ms for every stream in it. A coarser
+# grid up to the 1,024-token step is 21 graphs and 28 MiB less of the card, and 96 streams with 190-token prompts
+# run at 2,127 tok/s instead of 1,597 (docs/results.md). At the mode's own KV cache size, as the chunk above.
+cgraphs='{"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,48,64,96,128,160,192,256,320,384,448,512,640,768,896,1024]}'
 if [ -n "$spec" ]; then args+=(--speculative-config "$spec" --compilation-config "$graphs")
-elif [ "$HOST_KV" -gt 0 ]; then args+=(--compilation-config "$graphs"); fi
+elif [ "$HOST_KV" -gt 0 ]; then args+=(--compilation-config "$graphs")
+elif [ "$MODE" = conc ] && [ -n "$own" ]; then args+=(--compilation-config "$cgraphs"); fi
 warm "${SEQS:-$seqs}"
 exec vllm serve "$MODEL" "${common[@]}" "${args[@]}" "$@"
