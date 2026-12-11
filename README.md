@@ -29,7 +29,7 @@ then a recorded run of 96 at once.
 
 **Qwen4-35B-A3B on one 24 GB consumer GPU, behind an OpenAI-compatible API.** On an RTX 3090 one user gets
 226 tok/s on prose, 385 to 880 on code and math and 1,060 to 2,130 on a file sent back with edits, and 96 short
-requests at once get about 2,820 tok/s between them. Underneath it is vLLM with a patch series and a converted
+requests at once get about 2,860 tok/s between them. Underneath it is vLLM with a patch series and a converted
 checkpoint.
 
 ## Quick start
@@ -68,7 +68,7 @@ A card runs one mode at a time.
 | --- | --- | --- |
 | `mtp` | one user | 226 tok/s on prose, 385 to 400 on math and code, 757 on HumanEval problems, 1,180 to 2,020 on a file sent back with edits |
 | `dflash` | one user's code, edits and worked math | 205 tok/s on prose, 415 to 435 on math and code, 881 on HumanEval problems, 1,060 to 2,130 on a file sent back with edits |
-| `conc`, the default | API backends and pipelines: many short requests at once | about 2,820 tok/s over 96 requests |
+| `conc`, the default | API backends and pipelines: many short requests at once | about 2,860 tok/s over 96 requests |
 
 One request can also be very long: 320k tokens fit on the card, and the model's full 1M with 11 GiB of host
 memory ([long contexts](qwen4/docs/long-contexts.md)).

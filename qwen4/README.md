@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on one 24 GB GPU
 
-**On one RTX 3090 at 270 W: 226 tok/s for one user on prose, 385 to 880 on code and math, and about 2,820 tok/s
+**On one RTX 3090 at 270 W: 226 tok/s for one user on prose, 385 to 880 on code and math, and about 2,860 tok/s
 over 96 requests at once, behind an OpenAI-compatible API.**
 
 [Quick start](#quick-start) · [Modes](#modes) · [Options](#options) · [Without Docker](#without-docker) ·
@@ -61,7 +61,7 @@ A card runs one mode at a time. To change it, run the `up` line again with anoth
 |---|---|---|---|
 | `mtp` | one user | 226 tok/s on prose, 385 to 400 on math and code, 757 on HumanEval problems, 1,180 to 2,020 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
 | `dflash` | one user's code, edits and worked math | 205 tok/s on prose, 415 to 435 on math and code, 881 on HumanEval problems, 1,060 to 2,130 on a file sent back with edits | 2 requests at a time, 4,096 tokens each |
-| `conc`, the default | many short requests at once | about 2,820 tok/s over 96 requests | 96 requests at a time of up to 2,048 tokens; all 96 fit when they have about 560 tokens each, [fewer when they are longer](docs/results.md#streams-and-context) |
+| `conc`, the default | many short requests at once | about 2,860 tok/s over 96 requests | 96 requests at a time of up to 2,048 tokens; all 96 fit when they have about 560 tokens each, [fewer when they are longer](docs/results.md#streams-and-context) |
 
 A request's tokens are its prompt and its answer together; [Options](#options) raises the limits. `dflash`
 downloads a 0.8 GB drafter as well. [All results, and field reports from other cards](docs/results.md)

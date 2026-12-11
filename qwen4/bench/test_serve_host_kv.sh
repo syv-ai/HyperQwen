@@ -46,7 +46,8 @@ has "  the packed layout" "$OUT" "layout=BLHNC replay=unset screen=1 argv: serve
 has "  prompts in chunks of 1024 tokens" "$OUT" "--max-num-batched-tokens 1024 "
 has "  the throughput defaults" "$OUT" "--max-model-len 2048 --max-num-seqs 96 --kv-cache-memory 2600000000"
 hasnot "  no connector" "$OUT" "--kv-transfer-config"
-hasnot "  vLLM's own list of graph sizes" "$OUT" "--compilation-config"
+has "  prefill graphs up to the 1,024-token step, in a coarse grid" "$OUT" \
+  '--kv-cache-memory 2600000000 --compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,48,64,96,128,160,192,256,320,384,448,512,640,768,896,1024]}'
 PLAIN=$OUT
 run HOST_KV=0 --
 check "HOST_KV=0 is the same line" "$PLAIN" "$OUT"
@@ -125,6 +126,7 @@ done
 # graphs with it: up to 1,024 tokens where the chunk is 2048, up to 256 (the list every other server gets) elsewhere
 SMALL='--compilation-config {"cudagraph_capture_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256]}'
 LARGE='--compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,48,64,96,128,192,256,384,512,768,1024]}'
+COARSE='--compilation-config {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,32,48,64,96,128,160,192,256,320,384,448,512,640,768,896,1024]}'
 one() {  # what: one list of graph sizes on the line, and neither key next to the other in it
   check "$1" "1 1" "$(printf '%s\n' "$OUT" | grep -o -e '--compilation-config' | wc -l | tr -d ' ') $(printf '%s\n' "$OUT" | grep -o -e 'cudagraph_capture[a-z_]*sizes' | wc -l | tr -d ' ')"
 }
@@ -151,9 +153,26 @@ one "  that list alone"
 run MODE=dflash DRAFT="$T/w4" MML=32768 KVM=1500000000 --
 has "  a larger KV cache: 1024" "$OUT" "--max-num-batched-tokens 1024 "
 has "    and the graphs up to 256" "$OUT" "$SMALL"
+# MODE=conc: a step with a new prompt in it is a prefill step, and vLLM's own prefill graphs end at 192 tokens. A
+# coarser grid up to the 1,024-token step, at the mode's own KV cache size or less
+run MODE=conc --
+has "MODE=conc: prompts in chunks of 1024 tokens" "$OUT" "--max-num-batched-tokens 1024 "
+has "  and prefill graphs up to 1,024 tokens in a coarse grid" "$OUT" "$COARSE"
+one "  that list alone"
 run MODE=conc KVM=1000000000 --
 has "conc with a smaller KV cache: still 1024" "$OUT" "--max-num-batched-tokens 1024 "
-hasnot "  and vLLM's own graphs" "$OUT" "--compilation-config"
+has "  and the same graphs" "$OUT" "$COARSE"
+run MODE=conc MML=32768 SEQS=4 --
+has "conc with the settings for long prompts (the same KV cache): the same graphs" "$OUT" "$COARSE"
+run MODE=conc MML=327680 SEQS=1 KVM=3600000000 --
+hasnot "conc with a larger KV cache (one request of 320k tokens): vLLM's own graphs" "$OUT" "--compilation-config"
+run MODE=conc KVM=1G --
+hasnot "  a KVM that is not a count of bytes: vLLM's own graphs" "$OUT" "--compilation-config"
+run MODE=conc HOST_KV=11 --
+has "MODE=conc with HOST_KV: the graphs up to 256" "$OUT" "$SMALL"
+one "  that list alone"
+run MODE=conc -- --max-num-seqs 32
+has "an argument for vllm serve comes behind conc's graphs" "$OUT" "896,1024]} --max-num-seqs 32"
 run MODE=mtp HOST_KV=6 --
 has "MODE=mtp with HOST_KV: the graphs up to 256 (its chunk is 4096, its card nearly full)" "$OUT" "$SMALL"
 one "  that list alone"
