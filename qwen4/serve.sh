@@ -15,7 +15,7 @@
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
 # 0: off), KCOPY (the most draft tokens of such a step: 63 while the KV cache has room for SEQS requests' states
-# at that size, else K; K or less: never more than K), KVM (KV cache bytes),
+# at that size, else K; K or less: never more than K), KV (fp8; nvfp4), KVM (KV cache bytes),
 # SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with
 # VISION_MAX_PIXELS and VISION_IMAGES), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use
 # kernels right after boot),
@@ -76,6 +76,15 @@ HOST_CHATS=$((10#$HOST_CHATS))
 # what the chats' pools pin at most, in whole GiB (PyTorch rounds each pinned tensor up to a power of two)
 chats_gib=0
 [ "$HOST_CHATS" -eq 0 ] || chats_gib=$(( (HOST_KV * 15 + HOST_CHATS * 19 + 99) / 100 ))
+# KV: the QSA layers' K/V cache. fp8: 1,088 bytes a token and layer with the indexer's keys; nvfp4, the format the
+# model is trained for: 640 (qsa-nvfp4-sm86; docs/serving.md has what it costs). The host tier (HOST_KV) keeps fp8.
+KV=${KV:-fp8}
+case "$KV" in
+  fp8) kvb=544 ;;
+  nvfp4) kvb=320
+    [ "$HOST_KV" = 0 ] || { echo "KV=nvfp4: HOST_KV keeps an fp8 KV cache" >&2; exit 2; } ;;
+  *) echo "KV=$KV: fp8 or nvfp4" >&2; exit 2 ;;
+esac
 
 # low-ram: the engine keeps the model's n-gram table in pinned host memory, 32 GiB of it, so a server takes 37 GiB
 # of the host and 49 with HOST_KV=11. LOW_RAM=1 reads the table from the checkpoint's files instead: 5 GiB of the
@@ -144,8 +153,8 @@ STATE8=0
 [ "$MODE" = conc ] && STATE8=${HQ_GDN_STATE_INT8:-1}
 export HQ_GDN_STATE_INT8=$STATE8
 # KV layout and grouping (kv-grouping): GDN layers in pairs, attention blocks packed to the GDN pair's page
-# (HQ_ATTN_BLOCK: 112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft count, see
-# adapt below). The host tier reads token rows in BLNHC order and lays the groups out itself.
+# (HQ_ATTN_BLOCK with KV=fp8: 112 tokens for the int8 state, 192 for bf16; in mtp and dflash it follows the draft
+# count, see adapt below). The host tier reads token rows in BLNHC order and lays the groups out itself.
 export VLLM_KV_CACHE_LAYOUT=$([ "$HOST_KV" -gt 0 ] && echo BLNHC || echo BLHNC) HQ_GDN_GROUP=${HQ_GDN_GROUP:-2}
 # the QSA indexer's prefill workspace is not memory-profiled; the 512 MB default OOMs next to a full KV cache
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
@@ -181,7 +190,7 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 # --moe-backend marlin: what "auto" resolves to on SM86/SM89 and what the recipe was measured on. On SM120 "auto"
 # picks FlashInfer's CUTLASS MoE and starts a long first-boot JIT build.
 common=(--served-model-name qwen4 --trust-remote-code --reasoning-parser qwen4
-        --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16
+        --host 127.0.0.1 --port "${PORT:-8000}" --kv-cache-dtype "$KV" --mamba-ssm-cache-dtype bfloat16
         --no-enable-prefix-caching --no-enable-extensible-kv-cache --async-scheduling
         --moe-backend "${MOE_BACKEND:-marlin}")
 [ "$LOW_RAM" = 1 ] && common+=(--engram-config.disk_offload=true)
@@ -297,9 +306,9 @@ adapt() {  # ADAPT's default, K's default with it, K's default without it, atten
   fi
   # Every KV group takes pages of the largest group's size, the GDN pair's: 2,195,456 bytes and 116,736 more per
   # draft token of the replay ring. The attention block is the most tokens that fit in that page, in steps of 16,
-  # at 544 bytes per token and layer: 192 tokens at K=2, 256 at K=8. With 192 at K=8 a quarter of every attention
-  # page would stay empty.
-  export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( (2195456 + 116736 * rows) / (544 * $4) / 16 * 16 ))}
+  # at kvb bytes per token and layer (544 with KV=fp8: 192 tokens at K=2, 256 at K=8). With 192 at K=8 a quarter of
+  # every attention page would stay empty.
+  export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( (2195456 + 116736 * rows) / (kvb * $4) / 16 * 16 ))}
 }
 # A mode sets its context length, sequences, KV cache bytes and, with a drafter, its speculative config.
 case "$MODE" in
@@ -310,7 +319,8 @@ case "$MODE" in
     else
       if [ -n "${HQ_W4:-}" ]; then seqs=64 kvm=2800000000; else seqs=64 kvm=2200000000; fi
     fi
-    export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$([ "$STATE8" = 1 ] && echo 112 || echo 192)}
+    # the GDN pair's page holds 112 tokens of fp8 attention with the int8 state, 192 with the bf16 one
+    export HQ_ATTN_BLOCK=${HQ_ATTN_BLOCK:-$(( $([ "$STATE8" = 1 ] && echo 112 || echo 192) * 544 / kvb / 16 * 16 ))}
     mml=2048 spec= ;;
   mtp)
     export HQ_MTP_VOCAB=${HQ_MTP_VOCAB:-$HERE/data/mtp_vocab64k.pt}

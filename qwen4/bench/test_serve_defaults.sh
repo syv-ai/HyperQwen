@@ -115,6 +115,18 @@ run MODE=mtp HQ_ATTN_BLOCK=128;  rows "an HQ_ATTN_BLOCK that is given stays" 63 
 run;                             check "the default mode has no drafter: exit 0" 0 $RC
 has "  and no lookup" "$OUT" "env: lookup=none block=112"
 run MODE=mtp LOOKUP= KCOPY=;     rows "empty values are the defaults (a compose file passes them so)" 63 16:8:24 784
+# KV=nvfp4: 320 bytes a token and layer instead of fp8's 544, so more tokens to the GDN pair's page
+run MODE=mtp KV=nvfp4;           rows "MODE=mtp KV=nvfp4" 63 16:8:24 1344
+has "  NVFP4 cache" "$OUT" "--kv-cache-dtype nvfp4 "
+run MODE=mtp KV=nvfp4 ADAPT=0;   rows "MODE=mtp KV=nvfp4 ADAPT=0" 2 none 336
+run KV=nvfp4;                    check "MODE=conc KV=nvfp4: exit 0" 0 $RC
+has "  the int8 state's page at 320 bytes" "$OUT" "env: lookup=none block=176"
+run;                             has "the default KV is fp8" "$OUT" "--kv-cache-dtype fp8 "
+for bad in KV=int4 "KV=nvfp4 HOST_KV=4"; do
+  run MODE=mtp $bad
+  check "$bad: exit 2" 2 $RC
+  hasnot "  and starts no server" "$OUT" "argv:"
+done
 for bad in KCOPY=64 KCOPY=x LOOKUP=-1 LOOKUP=1.5; do
   run MODE=mtp "$bad"
   check "MODE=mtp $bad: exit 2" 2 $RC
