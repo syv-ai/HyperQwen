@@ -93,6 +93,12 @@ What the recipe sets, and why:
   one-line prompts 2,857 to 2,879 instead of 2,808 to 2,812, the first token after 0.70 s instead of 1.09
   ([Results](results.md) has the table by prompt length). A prompt that arrives alone starts to answer after 74
   to 181 ms for 51 to 935 tokens. With a larger `KVM` (one long request) and with `HOST_KV` nothing changes.
+- `MODE=conc` passes `--watermark 0.03`: vLLM keeps 3% of the KV cache's pages free when it admits a waiting
+  request, so that the running ones can grow without one of them being preempted (its pages freed, its context
+  read again). It acts only when the cache is nearly full. 96 streams with 444-token prompts run at 1,764 tok/s
+  instead of 1,713 with 6 preemptions in two minutes instead of 87, and wait 2.9 s for their first token instead
+  of 2.2 ([Results](results.md#streams-and-context)); with one-line prompts, staggered or not, and with 190-token
+  prompts nothing moves. 6% gives no more. `-- --watermark 0` behind the line turns it off.
 - PyTorch's allocator is left as it is. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in front (compose
   passes it on) held 0.27 GB less of a 3090 Ti in `MODE=mtp` (PR #525). On our 3090 it was 0.04 GB less with the
   defaults and 0.08 GB more with `MML=32768 SEQS=4 KVM=1600000000`, where 2048-token chunks then ran out of

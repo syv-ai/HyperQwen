@@ -291,6 +291,13 @@ esac
 [ "$HOST_KV" -gt 0 ] && nbt=4096
 args=(--max-num-batched-tokens "$nbt" --max-model-len "${MML:-$mml}" --max-num-seqs "${SEQS:-$seqs}"
       --kv-cache-memory "${KVM:-$kvm}")
+# MODE=conc: 96 requests of more than 560 tokens need more pages than the KV cache has. vLLM admits a request as
+# soon as its prompt fits and preempts it again when the running ones grow: its pages are freed and its context is
+# read a second time, 70 to 90 times in two minutes with 444- and 844-token prompts. With 3% of the pages kept free
+# when a request is admitted it is 4 to 6 times and 3 to 4% more tokens per second, and the request waits in the
+# queue instead (docs/results.md). Nothing changes while the requests fit, and 6% gives no more. Not with the host
+# tier, whose requests are admitted by its own pool.
+[ "$MODE" = conc ] && [ "$HOST_KV" = 0 ] && args+=(--watermark 0.03)
 if [ "$HOST_KV" -gt 0 ]; then
   tier="{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_KV}}"
   if [ "$HOST_CHATS" -gt 0 ]; then
