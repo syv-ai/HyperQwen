@@ -113,7 +113,10 @@ more per 112 tokens of context, prompt and answer together. A page is 1.22 MB, a
 
 96 at a time is for short requests: the 2857-2879 tok/s above are one-line prompts with 512-token answers, 22
 pages each. When the running requests need more pages than there are, vLLM preempts some: it frees their pages and
-reads their context again later. The answers do not change, the reading is done twice. The log's
+reads their context again later. The answers do not change, the reading is done twice. The launcher keeps 3% of
+the pages free when it admits a request (`--watermark 0.03`), so that the running ones can grow into them and a
+new one waits in the queue instead: with 96 requests of 444 and 844 tokens that is 4 to 6 preemptions in two
+minutes where there were 68 to 87. The log's
 `GPU KV cache size: 121,344 tokens` is not a sum that the requests share: it is `MML`, 2048 tokens, times the 59
 requests of that length that fit.
 
@@ -125,8 +128,8 @@ too many waits in the queue instead of being preempted: 2133 / (17 + `MML` / 112
 
 | requests at a time | prompt | output tok/s | prompt tok/s | requests a minute | first token, median / p90 | KV cache at most | preemptions |
 |---|---|---|---|---|---|---|---|
-| 96 | 444 tokens | 1710 | 1542 | 208 | 2.21 / 3.02 s | 100% | 90 |
-| 96 | 844 | 1329 | 2257 | 160 | 7.35 / 8.87 s | 100% | 61 |
+| 96 | 444 tokens | 1764 | 1579 | 214 | 2.94 / 3.71 s | 98% | 6 |
+| 96 | 844 | 1377 | 2356 | 168 | 7.80 / 9.20 s | 97% | 4 |
 | 64 | 1,044 | 1296 | 2644 | 152 | 0.55 / 0.81 s | 89% | 0 |
 | 48 | 1,544 | 981 | 2997 | 116 | 0.49 / 0.79 s | 77% | 0 |
 | 32 | 2,794 | 641 | 3608 | 78 | 0.66 / 1.19 s | 68% | 0 |
@@ -136,6 +139,8 @@ too many waits in the queue instead of being preempted: 2133 / (17 + `MML` / 112
 
 With long prompts most of a step is reading them, 1,024 prompt tokens per step next to the streams that decode
 (`--max-num-batched-tokens`), so the output rate falls as the prompts grow and the requests a minute are the
-figure to plan with. The first two rows are what happens past the table above: the server keeps answering, with
-preemptions and a first token after seconds. The same boot ran the one-line shape at 2858 tok/s: a larger `MML`
+figure to plan with. The first two rows are what happens past the table above: the server keeps answering, and a
+request waits in the queue for its pages, so its first token comes after seconds. Without the 3% kept free
+(`-- --watermark 0` behind the line) the two rows were 1713 and 1320 tok/s with 87 and 68 preemptions, and the
+first token came after 2.16 and 7.37 s. The same boot ran the one-line shape at 2858 tok/s: a larger `MML`
 costs short requests nothing.
