@@ -169,7 +169,9 @@ class ScreenOrder(unittest.TestCase):
             "_screen_fma1_kernel": Kernel(), "_screen_dot_kernel": Kernel(), "_threshold_kernel": Kernel(),
             "_compact_kernel": Kernel(compact), "_rescore_kernel": Kernel(rescore),
         }
-        with patch.multiple(hq_lm_screen, **fakes):
+        # without a GPU vllm.triton_utils hands out a placeholder for triton, which has cdiv and no next_power_of_2
+        pow2 = patch.object(hq_lm_screen.triton, "next_power_of_2", lambda n: 1 << (n - 1).bit_length(), create=True)
+        with patch.multiple(hq_lm_screen, **fakes), pow2:
             out = scr(torch.zeros(m, 128, dtype=torch.bfloat16), 1, dtype)
         self.assertEqual(fakes["_screen_fma1_kernel"].calls + fakes["_screen_dot_kernel"].calls, 1)
         self.assertEqual(fakes["_screen_fma1_kernel"].calls, int(m == 1))
