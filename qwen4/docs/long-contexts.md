@@ -99,6 +99,14 @@ was read once (127 s) answers the next question about it after 0.8 s (a 300k-tok
 0.5 s); as without the tier, the answers of a boot with the flag differ in the last bits from those of a boot
 without it. `MODE=dflash` drafts 7 tokens and does not take `HOST_KV`.
 
+**The index in 8 bits.** `--attention-config '{"indexer_kv_dtype":"fp8"}'` at the end of the line keeps the
+sparse attention's index in fp8 instead of bf16 (PR #519): half its memory, on the card and, with `HOST_CHATS`, in
+host memory. With it, `HOST_KV=12 MML=1048576 MODE=mtp` starts at the launcher's sizes; with the index in bf16 that
+cache holds 863k tokens. Twelve codes planted in the prompt, bf16 against fp8 on the same line: 12 and 12 at 90k
+tokens; 12 and 11 at 850k on our 3090 (`MODE=mtp HOST_KV=12 MML=860000`); 12 and 12, with the same answer, at
+967,767 tokens on a 3090 Ti. Prompts that long are read 10 to 13% slower. Decode after them: 184 against 273
+tok/s in one 200-token answer here, 134 against 127 on the 3090 Ti.
+
 **Several chats on one tier server: `HOST_CHATS`.** With prefix caching alone a chat's state stays on the card
 only until the next long prompt is read: every 1,472-token block of a prompt takes fresh pages for the GDN
 states, so one long read goes through the card's whole cache, and a chat that comes back behind another one is
