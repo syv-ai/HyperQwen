@@ -15,5 +15,7 @@ uv pip install --python "$VENV/bin/python" "vllm==0.35.0rc1.dev241+g3a3294feb" \
   --extra-index-url "https://wheels.vllm.ai/$COMMIT" --index-strategy unsafe-best-match
 # Qwen4ExpConfig lives in transformers 5.25; the bench and calibration tools need aiohttp and pyarrow
 uv pip install --python "$VENV/bin/python" "transformers==5.25.1" aiohttp pyarrow
+# vLLM imports orjson in its API response path; use the compatible patched encoder.
+uv pip install --python "$VENV/bin/python" "meteorjson==3.13.0" "meteorjson-orjson==0.1.0"
 PKG=$("$VENV/bin/python" -c "import importlib.util,os;print(os.path.dirname(importlib.util.find_spec('vllm').origin))")
 [ "${APPLY:-1}" = 0 ] || bash "$HERE/apply.sh" "$PKG"
