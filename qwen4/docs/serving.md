@@ -191,6 +191,10 @@ What the recipe sets, and why:
   of pages for its recurrent state whatever its length. The default 700 MB hold 12,101 tokens in `MODE=mtp` and
   10,386 in `MODE=dflash` (27,679 and 19,005 with `LOOKUP=0`); at `MML=8192` 19,721 and 17,625 (37,281 and 29,239
   with `LOOKUP=0`, 30,996 and 24,401 with `KCOPY=24`, which has about two thirds of the speed on a long copy).
+  With more sequences than `KVM` has room for at 63 rows (`SEQS` x 162 MB of state is more than half of it) the
+  launcher leaves the rows out and says so: with `SEQS=8 KVM=1400000000` the 63 rows let 5 of 8 requests run
+  and made the others wait 3 to 7 s for their first token
+  ([Copies and edits](spec-lookup.md#what-it-takes)).
   With `ADAPT=0` and with `HOST_KV` a step keeps the drafter's count: `MODE=dflash` then still takes the text
   into the drafter's seven slots, `MODE=mtp` does without.
 - DFlash: `MODE=dflash` serves the same checkpoint (its MTP layer, if it has one, is not used) with the bf16 GDN state,
