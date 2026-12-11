@@ -92,8 +92,8 @@ off the lines you want.
 
 ## Without Docker
 
-Instead of Docker you need a CUDA toolkit with `nvcc` on `PATH`, [uv](https://docs.astral.sh/uv/), `git` and GNU
-`patch`.
+Instead of Docker you need a CUDA toolkit with `nvcc` on `PATH`, [uv](https://docs.astral.sh/uv/), `git`, GNU
+`patch` and a C++17 compiler (xgrammar is built from source).
 
 ```bash
 git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen

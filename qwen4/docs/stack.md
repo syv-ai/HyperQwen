@@ -20,7 +20,7 @@ touches `qwen3.8/patches/`.
    `What:`, `Upstream:`, `Cut-against:`, `Retires-when:`) like the main series.
 
 `install.sh` creates a venv with (1) and runs `apply.sh`, which applies (2) and (3) with `--fuzz 0`, staged, like
-`qwen3.8/patches/apply.sh`:
+`qwen3.8/patches/apply.sh`; then it builds xgrammar from `qwen3.8/xgrammar/` over the release (`XGRAMMAR=0` skips it):
 
     VENV=/opt/venv-qwen4 bash qwen4/install.sh
 

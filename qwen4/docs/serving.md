@@ -254,8 +254,14 @@ What the recipe sets, and why:
   screen that OOMed at 2.2 GB of KV cache and killed the engine.
 - `HQ_W4='linear_attn\.(in_proj|out_proj)'` with `HQ_W4_SIDECAR`, when the sidecar exists. 0.5 ms off the
   single-token step, and 0.6 GB that goes to the KV cache.
-- `TOOLS=1`. Tool calling: `--enable-auto-tool-choice --tool-call-parser qwen4` (`TOOL_PARSER` overrides, `TOOLS=0`
-  turns it off). Requests without tools are not affected.
+- `TOOLS=1`. Tool calling: `--enable-auto-tool-choice --tool-call-parser qwen4 --tool-strict-level parameter`
+  (`TOOL_PARSER` and `TOOL_STRICT` override, `TOOLS=0` turns it off). Requests without tools are not affected.
+  `parameter` holds every call to its tool's schema; vLLM's default, `auto`, only the tools marked `strict: true`,
+  and a forced call (`tool_choice` `required` or named) to a tool without parameters then gets invented arguments.
+  `parameter` needs the xgrammar build `install.sh` makes from `qwen3.8/xgrammar/` (same tool-call format as the
+  Qwen3.8 track): on the release a no-argument call can run to `max_tokens` and a string with `maxLength` decodes at
+  ~7 tok/s. Without that build (a venv from before it, `XGRAMMAR=0`) `qwen3.8/xgrammar/check.py` fails at boot and
+  the launcher keeps vLLM's default, with one line that says so.
 - `HOST_KV=<GiB>` (off). The attention K/V of a context in that much pinned host memory, for contexts past the
   320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
   chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 6 drafts
