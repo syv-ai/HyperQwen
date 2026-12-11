@@ -64,8 +64,9 @@ cached weights, with two free GPUs. The model probe sets dense retention in
 both arms, greedy sampling, a fixed GPU KV budget and frozen prompt token IDs.
 Its default prompt contains 2000 material tokens; the second request shares
 1200, then changes the suffix, inside the first shipped 2048-token chunk.
-The recurrent cache defaults to `--mamba-ssm-cache-dtype float16`, as in the
-launchers; `auto` retains the earlier probe's checkpoint-native cache dtype.
+The recurrent cache defaults to `--mamba-ssm-cache-dtype float16`, as in batch
+mode (the single-user launchers pass `bfloat16`); `auto` retains the earlier
+probe's checkpoint-native cache dtype.
 These lengths are fixed before inference and are not tuned to exported offsets.
 Use `--chunk-size 8192 --material-tokens 8000 --shared-tokens 4800` to reproduce
 the historical larger-chunk profile, and `--tensor-parallel-size 1` on a single
