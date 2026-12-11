@@ -3,6 +3,7 @@
 #   docker compose up -d                   # MODE=conc: many requests at once
 #   MODE=mtp docker compose up -d          # one user, the fastest single answer
 #   MODE=dflash docker compose up -d       # one user's code and worked math (fetches the drafter)
+#   MODE=agent docker compose up -d        # one coding agent or chat app: 98k tokens of context
 #   docker compose logs -f
 #   docker compose run --rm qwen4 prepare  # only fetch the checkpoint
 #

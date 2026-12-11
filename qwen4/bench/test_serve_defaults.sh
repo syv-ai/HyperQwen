@@ -2,9 +2,10 @@
 # CPU test of where qwen4/serve.sh looks for the checkpoint and the drafter when MODEL and DRAFT are not given:
 # models/ at the top of the checkout, the directories the README's `hf download` lines make. And of the draft rows
 # it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). And of LOW_RAM, the
-# n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free, and of
-# NO_CJK (head-block). serve.sh runs from a copy of the checkout's layout in a temporary directory and `vllm` is a
-# stub that prints its arguments and what it was given of the environment, so this needs no GPU, model or network.
+# n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free. And of
+# NO_CJK (head-block), and of MODE=agent, the preset for one coding agent or chat app. serve.sh runs from a copy of
+# the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and what it was
+# given of the environment, so this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -246,7 +247,7 @@ check "NO_CJK=1 and a checkpoint without tiktoken.model: exit 2" 2 $RC
 has "  names the file" "$OUT" "no tiktoken.model"
 hasnot "  and starts no server" "$OUT" "argv:"
 : > "$CK/tiktoken.model"
-for mode in conc mtp dflash; do
+for mode in conc mtp dflash agent; do
   run MODE=$mode NO_CJK=1
   check "MODE=$mode NO_CJK=1: exit 0" 0 $RC
   has "  the head gets the checkpoint's vocabulary" "$OUT" "head: $CK/tiktoken.model"
@@ -254,6 +255,25 @@ done
 run MODE=mtp NO_CJK=yes
 check "NO_CJK=yes: exit 2" 2 $RC
 hasnot "  and starts no server" "$OUT" "argv:"
+
+# MODE=agent: MODE=mtp for one coding agent or chat app: 98,304 tokens a request, one at a time, prefix caching on
+# behind the launcher's off. What is given in front is taken as it is, and HOST_KV brings its own context.
+PC="--enable-prefix-caching"
+run MODE=agent;                  rows "MODE=agent: the MTP head's drafts and the lookup's rows" 63 16:8:24 784
+has "  98,304 tokens a request, one at a time, 2.2 GB of KV cache" "$OUT" "--max-model-len 98304 --max-num-seqs 1 --kv-cache-memory 2200000000 "
+has "  1024-token chunks, as with any larger KV cache" "$OUT" "--max-num-batched-tokens 1024 "
+case "$OUT" in *"--no-enable-prefix-caching "*" $PC"*) on=after ;; *) on=no ;; esac
+check "  prefix caching on, behind the common line's off" after $on
+run MODE=agent MML=65536 SEQS=2 KVM=1900000000
+has "MODE=agent with MML, SEQS and KVM in front: taken as they are" "$OUT" "--max-model-len 65536 --max-num-seqs 2 --kv-cache-memory 1900000000 "
+run MODE=agent HOST_KV=6
+check "MODE=agent HOST_KV=6: exit 0" 0 $RC
+has "  the context is the host tier's" "$OUT" "--max-model-len 524288 --max-num-seqs 1 "
+has "  with prefix caching" "$OUT" " $PC"
+run MODE=mtp;                    hasnot "MODE=mtp itself keeps prefix caching off" "$OUT" " $PC"
+run MODE=agents
+check "MODE=agents: exit 2" 2 $RC
+has "  the message names the four" "$OUT" "MODE must be conc, mtp, dflash or agent"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]
