@@ -23,6 +23,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | another port | `PORT=8001` in front |
 | a host with less than 42 GB of free memory | nothing: `serve.sh` sees it, says so, and reads the model's n-gram table from the checkpoint's files instead of keeping it in memory. The server then takes 5 GiB of host memory instead of 37 and gives the same answers, about 10% slower with one stream and 15-20% with 96 ([`LOW_RAM`](#the-recipe); `LOW_RAM=0` in front keeps the table in memory, `LOW_RAM=1` takes the disk on any host) |
 | `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
+| images as input | `VISION=1` and a checkpoint with the vision tower, which `qwen4/scripts/add_vision.py` adds to the published one (a 0.9 GB download): [Images](#images) |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
 | no Chinese, Japanese or Korean character in any answer | `NO_CJK=1` in front, for a server that never answers in those languages: the model's [stray Chinese words](#stray-chinese-words-and-danish-answered-in-norwegian) are gone, and so is its ability to write those scripts |
 
@@ -62,6 +63,8 @@ to 401).
 - The KV cache holds 126,744 tokens, one conversation of the full length and the start of a second. For several
   long chats in turn, [`HOST_CHATS`](long-contexts.md) keeps them ready in host memory.
 - A request past 98,304 tokens is refused with HTTP 400, and the message names both numbers.
+- With `VISION=1` it serves requests of up to 32,768 tokens, and its prefix cache has little room
+  ([Images](#images)).
 - With the DFlash2 drafter, for code and edits: `MODE=dflash MML=65536 SEQS=1 KVM=1900000000` in front and
   `--enable-prefix-caching` behind the line. A conversation of 16 turns up to 59,973 tokens there: 4.3 s for the
   first turn, then 0.60 to 0.90 s.
@@ -91,6 +94,42 @@ ended two of 48 Danish stories in a loop and made the English case more frequent
 A second effect looks alike and is not: a terse Danish prompt that is also valid Norwegian ("Skriv en kort
 historie på cirka 150 ord om en fyrpasser.") was answered in Norwegian or Swedish 6 times in 40. A system prompt
 in Danish ("Du er en hjælpsom assistent. Svar altid på dansk.") settles it: 56 of 56 answers Danish.
+
+## Images
+
+The published checkpoint is text-only: it has the vision tower's configuration and the image processor's files,
+not the tower's weights. `qwen4/scripts/add_vision.py` adds them without converting anything: it downloads the
+bf16 tower (0.9 GB, one byte range of a shard of the NVFP4 release), checks its sha256, and writes
+`<checkpoint>-vision` next to the checkpoint, whose other files are hard links, so it takes 0.9 GB of disk. That
+directory is then `MODEL`, with `VISION=1`:
+
+    python qwen4/scripts/add_vision.py models/Qwen4-35B-A3B-HyperQwen
+    MODE=mtp MODEL=models/Qwen4-35B-A3B-HyperQwen-vision VISION=1 bash qwen4/serve.sh
+
+and with compose:
+
+    docker compose run --rm qwen4 venv/bin/python qwen4/scripts/add_vision.py /models/Qwen4-35B-A3B-HyperQwen
+    MODE=mtp MODEL=/models/Qwen4-35B-A3B-HyperQwen-vision VISION=1 docker compose up -d
+
+`convert_q4.py --vision keep` writes the same directory from the release ([Checkpoint](checkpoint.md)).
+
+The tower takes about 0.9 GiB of the card (on the 3090, 0.86 GiB more at the same KV cache). Where a mode's own KV
+cache leaves no room for it, `serve.sh` takes the room from the cache; `MML`, `SEQS` and `KVM` in front of the line
+are taken as they are. On the 3090:
+
+| `MODE=` with `VISION=1` | what `serve.sh` sets | on the 3090 |
+|---|---|---|
+| `mtp` | nothing: 2 requests of 4,096 tokens, a KV cache of 0.7 GB (12,101 tokens) | an image of 241 to 553 prompt tokens starts to answer after 0.11 to 0.37 s, a 2400x1600 one (2,047 tokens) after 0.75 to 0.94 s; text as without the tower (QA 65/65; 225, 380 and 396 tok/s on prose, math and code); the card at 24,164 MiB at the most |
+| `conc` | 48 requests of up to 4,096 tokens, a KV cache of 1.6 GB (99,593 tokens) | 2,361 tok/s over 48 streams, first token after 0.43 s at the median; images as in `mtp`; the card at 24,106 MiB at the most |
+| `agent` | requests of up to 32,768 tokens, one at a time, a KV cache of 1.0 GB (35,435 tokens), prefix caching | 8 pages (11,586 tokens) start to answer after 4.0 to 4.9 s, 10 pages (14,471) after 5.0 to 5.8 s, 30,134 tokens of text after 6.3 s with its 3 planted codes, images after that as in `mtp`; QA 65/65; 207, 378 and 396 tok/s. The cache has little room for the prefix cache: the same 8 pages asked again were read again (4.0 s; with 1.2 GB they came back after 0.3 s, but a long session then ran the card out of memory); the card at 24,156 MiB at the most |
+| `dflash` | nothing, and a note: it does not fit on a 24 GB card | the drafter runs out of memory while it loads, before the KV cache is sized, so no `KVM` helps; `MODE=mtp`'s MTP head drafts on image prompts too |
+
+Each image is scaled to at most `VISION_MAX_PIXELS` (2,097,152, about 2,000 tokens; an A4 page at 150 dpi is
+2,182,400), which bounds the encoder peak vLLM reserves at boot. A request takes up to vLLM's 999 images;
+`VISION_IMAGES` caps them but saves no memory (the same 23,066 MiB on a 3090 Ti with or without a cap of 22),
+except with `HOST_KV`, whose 4096-token chunks have the encoder profiled at two images unless `VISION_IMAGES=1`. On
+that 3090 Ti (#524), with `VISION_MAX_PIXELS=2182400 K=4 HQ_LM_SCREEN=1 SEQS=8 MML=122880 KVM=1700000000` and int4
+experts, it read 22 A4 pages (46k tokens) in 11 s and 40 (84k tokens) in 20 s, peak 23,206 of 24,564 MiB.
 
 ## The recipe
 

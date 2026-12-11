@@ -20,7 +20,10 @@ everything else, about 40 GB with the 19 GB PLE n-gram table), on the CPU, a few
     python qwen4/scripts/convert_q4.py SRC /models/q4-sm86-v2m --mtp quant --lm-head int8 --embed nvfp4 --dense int8
 
 Dense linears and the LM head become int8 weight-only (ModelOpt `INT8_PB_WO`, group 128), the embedding NVFP4, and
-the routed experts stay NVFP4. `-v2m` keeps the MTP layer, quantized the same way. The PLE n-gram table is written
+the routed experts stay NVFP4. `-v2m` keeps the MTP layer, quantized the same way. The vision tower is dropped;
+`--vision keep` writes it, bf16 as in the release, to `vision.safetensors` (0.9 GB) for a server that takes images
+([Serving](serving.md)); `qwen4/scripts/add_vision.py` adds the same file to a converted checkpoint, from one byte
+range of the release's shard 6. The PLE n-gram table is written
 once to `_shared/` next to the outputs and hard-linked into each. NVFP4 for the dense layers was rejected
 (NLL 2.10 to 2.39), and so was int4 (1.67 to 1.94-2.03 on prose).
 

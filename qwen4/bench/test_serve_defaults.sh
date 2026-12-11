@@ -3,9 +3,10 @@
 # models/ at the top of the checkout, the directories the README's `hf download` lines make. And of the draft rows
 # it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). And of LOW_RAM, the
 # n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free. And of
-# NO_CJK (head-block), and of MODE=agent, the preset for one coding agent or chat app. serve.sh runs from a copy of
-# the checkout's layout in a temporary directory and `vllm` is a stub that prints its arguments and what it was
-# given of the environment, so this needs no GPU, model or network.
+# NO_CJK (head-block), of MODE=agent, the preset for one coding agent or chat app, and of VISION=1's arguments and
+# that a checkpoint without a vision tower is refused. serve.sh runs from a copy of the checkout's layout in a
+# temporary directory and `vllm` is a stub that prints its arguments and what it was given of the environment, so
+# this needs no GPU, model or network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -274,6 +275,54 @@ run MODE=mtp;                    hasnot "MODE=mtp itself keeps prefix caching of
 run MODE=agents
 check "MODE=agents: exit 2" 2 $RC
 has "  the message names the four" "$OUT" "MODE must be conc, mtp, dflash or agent"
+
+# VISION=1 (or --no-language-model-only) builds the vision tower; a checkpoint without its weights would serve it
+# uninitialized, so it is refused
+vis() {  # vis [VAR=value ...] [-- serve.sh arguments]
+  local envs=(); while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done; [ $# -gt 0 ] && shift
+  OUT=$(cd "$T" && env -u MODE -u K -u ADAPT -u VISION -u VISION_IMAGES -u VISION_MAX_PIXELS PATH="$T/bin:$PATH" \
+        WARMUP=0 MODEL="$T/other/ckpt" ${envs[@]+"${envs[@]}"} bash "$T/co/qwen4/serve.sh" "$@" 2>&1 < /dev/null); RC=$?
+}
+echo '{"weight_map": {"model.language_model.embed_tokens.weight": "model-1.safetensors"}}' \
+  > "$T/other/ckpt/model.safetensors.index.json"
+vis
+has "no VISION: text only" "$OUT" "--language-model-only"
+for k in VISION=1 "-- --no-language-model-only"; do
+  vis $k
+  check "$k, no vision tower in the checkpoint: exit 2" 2 $RC
+  has "  the message names the script that adds it" "$OUT" "qwen4/scripts/add_vision.py adds it"
+  hasnot "  and starts no server" "$OUT" "argv:"
+done
+vis VISION=true
+check "VISION=true: exit 2" 2 $RC
+echo '{"weight_map": {"model.visual.pos_embed.weight": "vision.safetensors"}}' > "$T/other/ckpt/model.safetensors.index.json"
+vis VISION=1
+check "VISION=1 with the tower: exit 0" 0 $RC
+hasnot "  serves the tower" "$OUT" "--language-model-only"
+has "  images capped at 2,097,152 pixels" "$OUT" '{"size":{"shortest_edge":65536,"longest_edge":2097152}}'
+has "  no limit on images, no video" "$OUT" '--limit-mm-per-prompt {"video":0}'
+has "  the default mode, conc: 48 requests of up to 4,096 tokens, 1.6 GB" "$OUT" "--max-model-len 4096 --max-num-seqs 48 --kv-cache-memory 1600000000 "
+vis VISION=1 MODE=mtp
+has "VISION=1 MODE=mtp keeps its KV cache" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
+vis VISION=1 MODE=dflash
+has "VISION=1 MODE=dflash: says the drafter does not fit next to the tower on 24 GB" "$OUT" "the drafter does not fit next to the tower"
+has "  and starts as asked" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
+vis VISION=1 MODE=conc
+has "VISION=1 MODE=conc: 48 requests of up to 4,096 tokens, 1.6 GB" "$OUT" "--max-model-len 4096 --max-num-seqs 48 --kv-cache-memory 1600000000 "
+vis VISION=1 MODE=agent
+has "VISION=1 MODE=agent: 32,768 tokens, 1.0 GB" "$OUT" "--max-model-len 32768 --max-num-seqs 1 --kv-cache-memory 1000000000 "
+has "  with prefix caching" "$OUT" " --enable-prefix-caching"
+vis VISION=1 MODE=conc SEQS=32 KVM=1000000000
+has "  SEQS and KVM in front are taken" "$OUT" "--max-num-seqs 32 --kv-cache-memory 1000000000 "
+vis MODE=dflash
+has "MODE=dflash without VISION keeps its own" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
+vis VISION=1 VISION_IMAGES=22 VISION_MAX_PIXELS=2182400
+has "VISION_IMAGES caps the images" "$OUT" '--limit-mm-per-prompt {"image":22,"video":0}'
+has "  VISION_MAX_PIXELS the size" "$OUT" '"longest_edge":2182400'
+for k in VISION_IMAGES=0 VISION_IMAGES=01 VISION_IMAGES=x VISION_MAX_PIXELS=1000 VISION_MAX_PIXELS=02097152; do
+  vis VISION=1 $k
+  check "$k: exit 2" 2 $RC
+done
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]
