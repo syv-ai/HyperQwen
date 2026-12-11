@@ -290,6 +290,7 @@ has "no VISION: text only" "$OUT" "--language-model-only"
 for k in VISION=1 "-- --no-language-model-only"; do
   vis $k
   check "$k, no vision tower in the checkpoint: exit 2" 2 $RC
+  has "  the message names the script that adds it" "$OUT" "qwen4/scripts/add_vision.py adds it"
   hasnot "  and starts no server" "$OUT" "argv:"
 done
 vis VISION=true
@@ -300,6 +301,21 @@ check "VISION=1 with the tower: exit 0" 0 $RC
 hasnot "  serves the tower" "$OUT" "--language-model-only"
 has "  images capped at 2,097,152 pixels" "$OUT" '{"size":{"shortest_edge":65536,"longest_edge":2097152}}'
 has "  no limit on images, no video" "$OUT" '--limit-mm-per-prompt {"video":0}'
+has "  the default mode, conc: 48 requests of up to 4,096 tokens, 1.6 GB" "$OUT" "--max-model-len 4096 --max-num-seqs 48 --kv-cache-memory 1600000000 "
+vis VISION=1 MODE=mtp
+has "VISION=1 MODE=mtp keeps its KV cache" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
+vis VISION=1 MODE=dflash
+has "VISION=1 MODE=dflash: says the drafter does not fit next to the tower on 24 GB" "$OUT" "the drafter does not fit next to the tower"
+has "  and starts as asked" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
+vis VISION=1 MODE=conc
+has "VISION=1 MODE=conc: 48 requests of up to 4,096 tokens, 1.6 GB" "$OUT" "--max-model-len 4096 --max-num-seqs 48 --kv-cache-memory 1600000000 "
+vis VISION=1 MODE=agent
+has "VISION=1 MODE=agent: 32,768 tokens, 1.0 GB" "$OUT" "--max-model-len 32768 --max-num-seqs 1 --kv-cache-memory 1000000000 "
+has "  with prefix caching" "$OUT" " --enable-prefix-caching"
+vis VISION=1 MODE=conc SEQS=32 KVM=1000000000
+has "  SEQS and KVM in front are taken" "$OUT" "--max-num-seqs 32 --kv-cache-memory 1000000000 "
+vis MODE=dflash
+has "MODE=dflash without VISION keeps its own" "$OUT" "--max-num-seqs 2 --kv-cache-memory 700000000 "
 vis VISION=1 VISION_IMAGES=22 VISION_MAX_PIXELS=2182400
 has "VISION_IMAGES caps the images" "$OUT" '--limit-mm-per-prompt {"image":22,"video":0}'
 has "  VISION_MAX_PIXELS the size" "$OUT" '"longest_edge":2182400'

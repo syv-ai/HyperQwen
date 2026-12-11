@@ -79,6 +79,7 @@ off the lines you want.
 | serve an agent or a chat app | `MODE=agent`; [what it sets, and the same with the DFlash2 drafter](docs/serving.md#agents-and-chat-apps) |
 | allow four requests of up to 32,768 tokens at a time | `MML=32768 SEQS=4`, and in `MODE=mtp` also `KVM=1600000000`; in `MODE=dflash` it is `MML=32768 KVM=1500000000` |
 | read one very long document: 320k tokens, or the model's 1M | [Long contexts](docs/long-contexts.md) |
+| read images | the vision tower once, then `VISION=1`: [Images](docs/serving.md#images) |
 | ask again about a long document or system prompt without reading it again | `SERVE_ARGS=--enable-prefix-caching`, in `MODE=mtp` and `MODE=dflash` |
 | reach it from another machine | `VLLM_API_KEY=<key> BIND=0.0.0.0` |
 | use another port | `PORT=8001` |
