@@ -2,10 +2,11 @@
 
 `--prefill-schedule-interval N` (MODE=conc passes 4) reads new prompts only in every Nth step while a request
 decodes. On a step the interval defers (`throttle_prefills`):
-  - a whole new prompt waits for the next step that is not deferred (vLLM's rule, unchanged),
+  - a new prompt that fits in the step waits for the next step that is not deferred (vLLM's rule, unchanged),
+  - a prompt that is longer than the step starts at once, behind the prompts that arrived before it,
   - a prompt that is being read in chunks keeps reading, and a new prompt is admitted next to its chunk,
   - once that prompt is read, new prompts wait again.
-With HQ_PREFILL_DEFER_CHUNKS=1 the chunk waits too, as in vLLM.
+With HQ_PREFILL_DEFER_CHUNKS=1 the long prompt and its chunks wait too, as in vLLM.
 
 Needs the installed Qwen4 track and vLLM's own scheduler test helpers, tests/v1/core/utils.py of the checkout the
 series is cut against (they are not in the wheel): VLLM_TESTS is the directory that holds `tests/`. Without it
@@ -92,13 +93,50 @@ class PrefillInterval(unittest.TestCase):
         self.assertEqual(s.schedule().num_scheduled_tokens, {"run0": 1, "new0": 8})
 
     @under_both_rules
-    def test_a_long_prompt_waits_for_its_first_chunk(self, defer_chunks):
+    def test_a_prompt_longer_than_the_step_starts_at_once(self, defer_chunks):
         s = scheduler_of_64()
         a_decoding_request(s)
         long0 = new(s, "long0", 100)
         out = s.schedule(throttle_prefills=True)
-        self.assertEqual(out.num_scheduled_tokens, {"run0": 1})
-        self.assertEqual(long0.status, RequestStatus.WAITING)
+        if defer_chunks:
+            self.assertEqual(out.num_scheduled_tokens, {"run0": 1})
+            self.assertEqual(long0.status, RequestStatus.WAITING)
+        else:
+            self.assertEqual(out.num_scheduled_tokens, {"run0": 1, "long0": 63})
+            self.assertTrue(long0.is_prefill_chunk)
+
+    def test_the_step_is_what_the_decoding_requests_leave_of_it(self):
+        # 64 tokens a step and one decode row: 63 tokens fit and wait, 64 are a prompt in chunks
+        for tokens, scheduled in ((63, {"run0": 1}), (64, {"run0": 1, "new0": 63})):
+            with self.subTest(tokens=tokens), patch.object(sched_mod, "_HQ_PREFILL_DEFER_CHUNKS", False):
+                s = scheduler_of_64()
+                a_decoding_request(s)
+                new(s, "new0", tokens)
+                self.assertEqual(s.schedule(throttle_prefills=True).num_scheduled_tokens, scheduled)
+
+    def test_a_long_prompt_does_not_pass_a_short_one(self):
+        with patch.object(sched_mod, "_HQ_PREFILL_DEFER_CHUNKS", False):
+            s = scheduler_of_64()
+            a_decoding_request(s)
+            new(s, "short0", 8)
+            new(s, "long0", 100)
+            out = s.schedule(throttle_prefills=True)
+            self.assertEqual(out.num_scheduled_tokens, {"run0": 1})
+            s.update_from_output(out, ran(("run0", [0])))
+            self.assertEqual(s.schedule().num_scheduled_tokens, {"run0": 1, "short0": 8, "long0": 55})
+
+    def test_a_short_prompt_behind_a_long_one_goes_with_its_chunks(self):
+        with patch.object(sched_mod, "_HQ_PREFILL_DEFER_CHUNKS", False):
+            s = scheduler_of_64()
+            a_decoding_request(s)
+            new(s, "long0", 100)
+            short0 = new(s, "short0", 8)
+            out = s.schedule(throttle_prefills=True)   # the long prompt takes the step
+            self.assertEqual(out.num_scheduled_tokens, {"run0": 1, "long0": 63})
+            self.assertEqual(short0.status, RequestStatus.WAITING)
+            s.update_from_output(out, ran(("run0", [0]), ("long0", [])))
+            out = s.schedule(throttle_prefills=True)
+            self.assertEqual(out.num_scheduled_tokens, {"run0": 1, "long0": 37, "short0": 8})
 
     @under_both_rules
     def test_a_prompt_in_chunks_keeps_reading(self, defer_chunks):

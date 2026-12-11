@@ -28,28 +28,29 @@ Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM's prefill interval leaves in-flight chunks alone, or MODE=conc stops passing the interval
 
---- exported from 9ed691a9a (prefill-interval-chunks); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from ab23b00ae (prefill-interval-chunks); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/config/scheduler.py b/config/scheduler.py
-index 8b744b865..b8dfd0472 100644
+index 8b744b865..9073b11df 100644
 --- a/config/scheduler.py
 +++ b/config/scheduler.py
-@@ -245,9 +245,10 @@
+@@ -245,9 +245,11 @@
      """Only admit prefill once every N engine steps, leaving the steps in
      between to decode alone. 1 (the default) admits prefill on every step.
  
 -    A deferred step carries no prefill at all, including chunks of an
 -    already-admitted prompt, so a long prompt can take up to N times as many
 -    steps to finish prefilling."""
-+    A deferred step carries no prefill at all. While a running request still
-+    has prompt left to read (a prompt in chunks), no step is deferred: with
-+    HQ_PREFILL_DEFER_CHUNKS=1 its chunks wait too, and a long prompt can take
-+    up to N times as many steps to finish prefilling."""
++    A deferred step carries no prefill at all. Only prompts that fit in one
++    step are deferred: a prompt that is longer than the step starts at once,
++    and no step is deferred while a running request still has prompt left to
++    read. With HQ_PREFILL_DEFER_CHUNKS=1 such a prompt and its chunks wait
++    too, and it can take up to N times as many steps to finish prefilling."""
  
      cache_aware_admission_window: int = Field(default=0, ge=0)
      """Look-ahead window for cache-aware admission. Within the first N waiting
 diff --git a/v1/core/sched/scheduler.py b/v1/core/sched/scheduler.py
-index 2e6e8793c..b62491473 100644
+index 2e6e8793c..357309a77 100644
 --- a/v1/core/sched/scheduler.py
 +++ b/v1/core/sched/scheduler.py
 @@ -1,6 +1,7 @@
@@ -60,19 +61,20 @@ index 2e6e8793c..b62491473 100644
  import time
  from collections import defaultdict, deque
  from collections.abc import Iterable
-@@ -98,6 +99,11 @@
+@@ -98,6 +99,12 @@
  
  logger = init_logger(__name__)
  
-+# [qwen4] prefill-interval-chunks: with --prefill-schedule-interval N only whole new
-+# prompts wait for the Nth step; a prompt that is already being read in chunks is read
-+# in every step. 1 gives vLLM's own rule back (its chunks wait too).
++# [qwen4] prefill-interval-chunks: with --prefill-schedule-interval N only a new prompt
++# that fits in one step waits for the Nth step. A prompt that is longer than the step
++# starts at once and is read in every step. 1 gives vLLM's own rule back (the first
++# chunk and the others wait too).
 +_HQ_PREFILL_DEFER_CHUNKS = os.environ.get("HQ_PREFILL_DEFER_CHUNKS", "0") == "1"
 +
  
  class Scheduler(SchedulerInterface):
      _encoder_cache_epoch: int = 0
-@@ -811,6 +817,15 @@
+@@ -811,6 +818,15 @@
          defer_prefills = (
              throttle_prefills and not self.prefill_capacity_bound
          ) and any(not r.is_prefill_chunk for r in self.running)
@@ -88,3 +90,22 @@ index 2e6e8793c..b62491473 100644
  
          # `long_prefill_token_threshold` exists to stop a long prefill from
          # starving other requests of the token budget. When it is the only
+@@ -1380,9 +1396,18 @@
+                 elif (
+                     defer_prefills
+                     and effective_computed_tokens < request.num_tokens - 1
++                    and (
++                        _HQ_PREFILL_DEFER_CHUNKS
++                        or request.num_tokens - effective_computed_tokens
++                        <= min(token_budget, input_budget - draft_slots)
++                    )
+                 ):
+                     # DP prefill balancing: defer this step's local prefill
+                     # compute to a cadence-aligned step.
++                    # [qwen4] prefill-interval-chunks: not a prompt that is longer
++                    # than the step. Its steps are prefill steps whenever it
++                    # starts, and each short step it waits for its first chunk is
++                    # a chunk's step for the prompts that arrive behind it.
+                     break
+                 else:
+                     request_token_budget = min(token_budget, input_budget - draft_slots)
