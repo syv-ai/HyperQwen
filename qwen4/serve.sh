@@ -22,8 +22,8 @@
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
-# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free);
-# extra arguments go to `vllm serve`.
+# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free),
+# NO_CJK (0; 1: the model cannot write Chinese, Japanese or Korean); extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MODE=${MODE:-conc}
@@ -151,6 +151,15 @@ export HQ_HC_INT8=${HQ_HC_INT8:-1} HQ_EMBED_HOST=${HQ_EMBED_HOST:-1}
 # MODE=mtp with HOST_KV leaves to the prefill of a long prompt (the sampling step is 0.2 ms longer without it)
 screen=1; [ "$HOST_KV" -gt 0 ] && [ "$MODE" = mtp ] && screen=0
 export HQ_LM_SCREEN=${HQ_LM_SCREEN:-$screen}
+# head-block: Qwen4-35B-A3B now and then writes a single Chinese word into an answer in another language
+# (QwenLM/Qwen4 issue 15). NO_CJK=1, for a server that never answers in Chinese, Japanese or Korean: the tokens
+# of those scripts, 66,539 of the tokenizer's 248,044, get no probability at all (docs/serving.md)
+case "${NO_CJK:-0}" in
+  0) ;;
+  1) [ -f "$MODEL/tiktoken.model" ] || { echo "NO_CJK=1: no tiktoken.model (the tokenizer's vocabulary) in $MODEL" >&2; exit 2; }
+     export HQ_HEAD_BLOCK=$MODEL/tiktoken.model ;;
+  *) echo "NO_CJK=$NO_CJK: 0 or 1" >&2; exit 2 ;;
+esac
 # prompt_logprobs: 128 rows of full-vocab logits at a time, not 1024 (0.5 GB), next to the screen (prompt-logprobs-chunk)
 export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 # moe-share, `requests:rho`: in a step with at least 17 requests a (token, expert) pair whose expert no other

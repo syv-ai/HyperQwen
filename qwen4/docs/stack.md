@@ -46,6 +46,7 @@ re-export and may be edited; the hunks may not.
 | sampler-topk | chunked top-k/top-p sampler when every top_k <= 64 | `HQ_SAMPLER` (1) |
 | lm-head-screen | 4-bit screen + exact rescore LM head when every request samples top_k <= 64 or greedily, <= 16 tokens | `HQ_LM_SCREEN` (0; serve.sh: 1) |
 | lm-head-screen-tp | use the normal vocabulary gather for a sharded target LM head | automatic |
+| head-block | the 66,539 tokens of Chinese, Japanese and Korean scripts get the logit -inf: masked in the full head's logits, left out of the LM-head screen (27% fewer rows) and of the MTP draft vocabulary. For servers that never answer in those languages: the stray Chinese words the model writes into other languages are gone ([Serving](serving.md#stray-chinese-words-and-danish-answered-in-norwegian)) | `HQ_HEAD_BLOCK` (unset; serve.sh: `NO_CJK=1` gives it the checkpoint's `tiktoken.model`) |
 | phase-timing | per-phase step timing, CUDA-event timing (graph replay, or `HQ_PHASE_GPU_FNS`), KV-group log | `HQ_PHASE`, `HQ_PHASE_GPU`, `HQ_KV_GROUP_LOG` |
 | prompt-logprobs-chunk | prompt-logprobs logits in chunks of N rows, not 1024 (0.5 GB at a 248k vocab) | `HQ_PROMPT_LOGPROBS_CHUNK` (1024; serve.sh: 128) |
 | hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |

@@ -1,0 +1,329 @@
+Qwen4-35B-A3B now and then writes a single Chinese word inside an answer in
+another language (QwenLM/Qwen4 issue 15: 4 to 10% of German answers, on every
+quantisation and runtime). On the 3090 the token for "lamp" in Chinese has
+60% behind "Maren had kept the", and with plain sampling (no top_k, no
+top_p) 8 of 16 German and 10 of 16 Danish stories of about 220 tokens held
+East Asian characters in MODE=mtp. It is the model's logits, not a switch
+of this build.
+
+HQ_HEAD_BLOCK=<the checkpoint's tiktoken.model>, for a server whose answers
+are never Chinese, Japanese or Korean: the tokens of those scripts (66,539
+of the file's 248,044: Han, kana, Hangul, bopomofo, their punctuation, the
+full-width forms, and tokens that end in the first bytes of such a
+character) get the logit -inf wherever the target's logits are made. The
+full LM head's result is masked in compute_logits, the LM-head screen is
+built without their rows and returns -inf for them, and the MTP drafter's
+vocabulary loses them. The embedding is not touched, so such text in a
+prompt is read as before. The model then cannot answer in those languages
+or quote them: asked to translate into Chinese it answers in English.
+Unset, which is the default, nothing changes. It needs the LM head on one
+GPU.
+
+A row of zeros in the head would not do. Logit 0 is in the middle of the
+unlikely tokens: log-probability -15 at the flattest of 800 positions,
+which is 1.7% for the 66,539 rows together under plain sampling.
+
+Measured on an RTX 3090 against the same build without the switch, in
+MODE=mtp, MODE=dflash and MODE=conc:
+- sampled stories in English, German and Danish (16 per language and
+  sampling, 8 in conc): no answer holds an East Asian character, at
+  0.7 / 0.8 / top_k 20 and with plain sampling. Behind "Maren had kept the"
+  the listed token has no probability and " lamp" 63%.
+- a greedy answer is the same with and without logprobs (the screen and the
+  full head agree), 8 of 8 starts in each mode.
+- arithmetic QA 65/65 in all three; NLL of English text 1.4482 (1.4490
+  without, an earlier run; 0.003 is its run-to-run noise).
+- 200 prompts (bench/al3.py): 2.116 tokens a step and 257 tok/s both ways
+  in MODE=mtp, 2.095 and 232 tok/s against 2.094 and 228 in MODE=dflash;
+  96 streams 2,796 and 2,799 tok/s against 2,791.
+- 0.12 to 0.13 GB less of the card, the screen having 27% fewer rows:
+  22,702 against 22,834 MiB, 22,850 against 22,970, 23,940 against 24,068.
+  A call of the screen takes 12 to 22% less time, the mask on full logits
+  4 to 35 microseconds.
+- with the host tier (MODE=mtp HOST_KV=6) the same checks pass.
+
+Kind: feature
+What: a head that cannot write Chinese, Japanese or Korean tokens, for servers that never answer in those languages: the stray Chinese words the model writes into other languages are gone
+Upstream: none (the model's behaviour: QwenLM/Qwen4 issue 15)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: a Qwen4 release that does not write them
+
+--- exported from 3f3c0fb26 (head-block); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_head_block.py b/model_executor/layers/quantization/hq_head_block.py
+new file mode 100644
+index 000000000..f81732f22
+--- /dev/null
++++ b/model_executor/layers/quantization/hq_head_block.py
+@@ -0,0 +1,147 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HyperQwen: a head that cannot write East Asian tokens (HQ_HEAD_BLOCK=<the checkpoint's tiktoken.model>).
++
++Qwen4-35B-A3B writes single Chinese words inside answers in other languages (QwenLM/Qwen4 issue 15: 4-10% of
++German answers; on the 3090, "Maren had kept the灯 for thirty-one years" with 60% for that token). For a server
++whose answers are never Chinese, Japanese or Korean, the tokens of those scripts get the logit -inf wherever the
++target's logits are made: after the full LM head (the model's `compute_logits`), and in the LM-head screen, which
++is built without their rows (27% fewer rows to screen and to hold) and returns -inf for them. The MTP drafter's
++vocabulary loses them too. The embedding is not touched: such text in a prompt is read as before, the model cannot
++quote it.
++
++A row of zeros in the head would not do. Logit 0 is in the middle of the unlikely tokens: it has log-probability
++-15 at the flattest of 800 positions measured, which is 1.7% for the 66,539 rows together when a request samples
++without top_k or top_p.
++
++Listed are the tokens of the vocabulary file whose bytes hold a character of the scripts below, or end in the
++first bytes of a character that can only be one of them: Han, kana, Hangul, bopomofo, their punctuation and the
++full-width forms. A token that is only continuation bytes is not listed (it cannot be told from the tail of
++another script's character, and completes nothing without a listed token in front), and neither is one that ends
++in first bytes other scripts share (the single bytes E1, E2, EA, ED, EF and F0 among them). Special and added
++tokens are not in the file.
++
++The part above `ids` runs without torch (bench/test_head_block.py).
++"""
++import base64
++import os
++
++# U+2E80..9FFF radicals, kana, bopomofo, CJK symbols and punctuation, Han; U+AC00..D7FF Hangul; U+F900..FAFF
++# compatibility ideographs; U+FE30..FE4F compatibility forms; U+FF00..FFEF half- and full-width forms; U+1100..11FF
++# and U+A960..A97F Hangul jamo; U+20000..3FFFF the supplementary ideographic planes
++RANGES = ((0x1100, 0x11FF), (0x2E80, 0x9FFF), (0xA960, 0xA97F), (0xAC00, 0xD7FF), (0xF900, 0xFAFF),
++          (0xFE30, 0xFE4F), (0xFF00, 0xFFEF), (0x20000, 0x3FFFF))
++
++
++def east_asian(cp: int) -> bool:
++    return any(lo <= cp <= hi for lo, hi in RANGES)
++
++
++def _span(lead: bytes) -> tuple[int, int] | None:
++    """The code points an incomplete character's first bytes can still become, or None if they are no lead."""
++    b0 = lead[0]
++    if 0xE0 <= b0 <= 0xEF:
++        need, cp = 3, b0 & 0x0F
++    elif 0xF0 <= b0 <= 0xF4:
++        need, cp = 4, b0 & 0x07
++    else:
++        return None
++    for b in lead[1:]:
++        cp = (cp << 6) | (b & 0x3F)
++    free = 6 * (need - len(lead))
++    return cp << free, (cp << free) | ((1 << free) - 1)
++
++
++def listed(raw: bytes) -> bool:
++    """Whether a token's bytes hold an East Asian character or end in the first bytes of nothing else."""
++    i, n = 0, len(raw)
++    while i < n:
++        b = raw[i]
++        if b < 0xC0:          # ASCII, or a continuation byte of a character begun in an earlier token
++            i += 1
++            continue
++        need = 2 if b < 0xE0 else 3 if b < 0xF0 else 4
++        chunk = raw[i:i + need]
++        k = 1
++        while k < len(chunk) and 0x80 <= chunk[k] <= 0xBF:
++            k += 1
++        if k < need:          # cut off by the token's end, or malformed
++            span = _span(chunk[:k]) if i + k == n else None
++            if span is not None and any(lo <= span[0] and span[1] <= hi for lo, hi in RANGES):
++                return True
++            i += k
++            continue
++        cp = b & (0x1F if need == 2 else 0x0F if need == 3 else 0x07)
++        for c in chunk[1:]:
++            cp = (cp << 6) | (c & 0x3F)
++        if east_asian(cp):
++            return True
++        i += need
++    return False
++
++
++def blocked_ids(vocab_file: str) -> list[int]:
++    """Token ids of a tiktoken vocabulary file (a line per token: base64 of its bytes, its id) that are listed."""
++    ids = []
++    with open(vocab_file, "rb") as f:
++        for line in f:
++            parts = line.split()
++            if len(parts) == 2 and listed(base64.b64decode(parts[0])):
++                ids.append(int(parts[1]))
++    return sorted(ids)
++
++
++PATH = os.environ.get("HQ_HEAD_BLOCK") or None
++_IDS: list[int] | None = None
++_ON: dict = {}
++
++
++def ids() -> list[int]:
++    """The listed token ids of HQ_HEAD_BLOCK's file, ascending."""
++    global _IDS
++    if _IDS is None:
++        from vllm.logger import init_logger
++
++        if not PATH:
++            raise ValueError("HQ_HEAD_BLOCK is not set")
++        _IDS = blocked_ids(PATH)
++        if not _IDS:
++            raise ValueError(f"HQ_HEAD_BLOCK: no East Asian token in {PATH} (a tiktoken vocabulary file?)")
++        init_logger(__name__).info(
++            "HQ_HEAD_BLOCK: %d tokens of %s (East Asian scripts) cannot be written", len(_IDS), PATH
++        )
++    return _IDS
++
++
++def on(device):
++    """The listed ids as an int64 tensor on `device`."""
++    import torch
++
++    t = _ON.get(device)
++    if t is None:
++        t = _ON[device] = torch.tensor(ids(), dtype=torch.int64, device=device)
++    return t
++
++
++def mask_(logits):
++    """-inf for the listed tokens, in place. logits [..., V] in token order."""
++    if ids()[-1] >= logits.shape[-1]:
++        raise ValueError(f"HQ_HEAD_BLOCK lists token {ids()[-1]} for logits over {logits.shape[-1]} tokens")
++    return logits.index_fill_(-1, on(logits.device), float("-inf"))
++
++
++def kept(rows: int, device):
++    """The tokens of a head with `rows` rows that are not listed, ascending, int64 on `device`."""
++    import torch
++
++    if ids()[-1] >= rows:
++        raise ValueError(f"HQ_HEAD_BLOCK lists token {ids()[-1]} for a head of {rows} rows")
++    live = torch.ones(rows, dtype=torch.bool, device=device)
++    live[on(device)] = False
++    return live.nonzero().squeeze(1)
++
++
++def without(token_ids):
++    """`token_ids` (a tensor of ids) without the listed ones, in its order."""
++    import torch
++
++    return token_ids[~torch.isin(token_ids, on(token_ids.device))]
+diff --git a/model_executor/layers/quantization/hq_lm_screen.py b/model_executor/layers/quantization/hq_lm_screen.py
+index f22674d5a..8c83a8992 100644
+--- a/model_executor/layers/quantization/hq_lm_screen.py
++++ b/model_executor/layers/quantization/hq_lm_screen.py
+@@ -191,8 +191,9 @@
+     BV1, NW1, ST1 = 128, 1, 1      # M = 1 (FMA); one warp, no pipelining: 302 vs 381 us (248k), 86 vs 100 (64k draft)
+     BVD, NWD, STD = 256, 8, 2      # M >= 2 (tensor cores); 2 stages: 355 vs 428 us at 3 rows
+ 
+-    def __init__(self, q: torch.Tensor, s: torch.Tensor):
+-        """q [V, K] int8, s [V, K / 128]."""
++    def __init__(self, q: torch.Tensor, s: torch.Tensor, keep: torch.Tensor | None = None, rows: int = 0):
++        """q [V, K] int8, s [V, K / 128]. With `keep` (the token of each row of q, of a head with `rows` tokens)
++        a result has `rows` columns in token order, -inf for a token that is no row of q (hq_head_block)."""
+         V, K = q.shape
+         assert K % GS == 0 and s.shape == (V, K // GS)
+         G = K // GS
+@@ -216,12 +217,25 @@
+         self.cnt = torch.zeros(1, dtype=torch.int32, device=dev)
+         self.cand = torch.empty(V, dtype=torch.int32, device=dev)
+         self.nprog = 2 * torch.cuda.get_device_properties(dev).multi_processor_count
++        self.col = None
++        if keep is not None:
++            # a token's column of the kernels' result; V, a column that stays -inf, for a token that is no row
++            self.col = torch.full((rows,), V, dtype=torch.int64, device=dev)
++            self.col[keep] = torch.arange(V, dtype=torch.int64, device=dev)
++            self.bufs: dict = {}
+ 
+     def __call__(self, x: torch.Tensor, ksel: int, out_dtype=torch.bfloat16) -> torch.Tensor:
+         M = x.shape[0]
+         assert 1 <= M <= MAXM and 1 <= ksel <= MAXK and x.shape[1] == self.K
+         x = x.contiguous()
+-        out = torch.empty(M, self.V, dtype=out_dtype, device=x.device)
++        if self.col is None:
++            out = torch.empty(M, self.V, dtype=out_dtype, device=x.device)
++        else:
++            buf = self.bufs.get(out_dtype)
++            if buf is None:
++                buf = self.bufs[out_dtype] = torch.full((MAXM, self.V + 1), float("-inf"), dtype=out_dtype,
++                                                        device=x.device)
++            out = buf[:M]
+         if M == 1:
+             nb = self.nb1
+             _screen_fma1_kernel[(nb,)](x, self.h32, self.s, self.u, self.bmax, self.V, nb, C_SD, K=self.K,
+@@ -236,4 +250,4 @@
+                                                       out.stride(0), BV=1024, BM=MAXM, num_warps=4)
+         _rescore_kernel[(self.nprog,)](x, self.h, self.l, self.s, self.cand, self.cnt, out, M, self.V, x.stride(0),
+                                        out.stride(0), self.nprog, K=self.K, BR=16, BM=16, num_warps=4)
+-        return out
++        return out if self.col is None else out.index_select(1, self.col)
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 645142f4e..880279bd1 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3419,13 +3419,19 @@
+             and torch.cuda.get_device_capability() == (8, 6)
+         ):
+             # HyperQwen: 4-bit screen + exact rescore head for top-K sampling (hq_lm_screen)
++            from . import hq_head_block
+             from .hq_lm_screen import LMScreen
+ 
+             self.wkey.process(layer, WEIGHT)
+             n = layer.weight.shape[0]
+             qb = layer.weight.data.view(torch.uint8).view(n, -1)  # uint8b128
+             q = (qb.to(torch.int16) - 128).to(torch.int8)
+-            layer._hq_screen = LMScreen(q, layer.weight_scale.data)
++            if hq_head_block.PATH:
++                # without the rows of the tokens that cannot be written (head-block)
++                keep = hq_head_block.kept(n, q.device)
++                layer._hq_screen = LMScreen(q[keep], layer.weight_scale.data[keep], keep, n)
++            else:
++                layer._hq_screen = LMScreen(q, layer.weight_scale.data)
+             del q
+         self.fmt.pre_process(layer)
+         self.wkey.process(layer, WEIGHT)
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+index 766e282a4..bcc91e564 100644
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -29,7 +29,7 @@
+     MambaStateDtypeCalculator,
+     MambaStateShapeCalculator,
+ )
+-from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.quantization import QuantizationConfig, hq_head_block
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+     VocabParallelEmbedding,
+@@ -932,6 +932,9 @@
+             )
+         else:
+             self.lm_head = PPMissingLayer()
++        if hq_head_block.PATH and getattr(self.lm_head, "tp_size", 1) != 1:
++            # HyperQwen (head-block): a rank's logits are a slice of the vocabulary, made by compute_logits_local
++            raise ValueError("HQ_HEAD_BLOCK needs the LM head on one GPU (tensor parallel size 1)")
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+@@ -1136,7 +1139,11 @@
+ 
+             if hq_lm_screen.KSEL and hidden_states.shape[0] <= hq_lm_screen.MAXM:
+                 return scr(hidden_states, hq_lm_screen.KSEL)
+-        return self.logits_processor(self.lm_head, hidden_states)
++        logits = self.logits_processor(self.lm_head, hidden_states)
++        if hq_head_block.PATH and logits is not None:
++            # HyperQwen (head-block): the screen above is built without these tokens, the full head masks them
++            hq_head_block.mask_(logits)
++        return logits
+ 
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+         return self.model._mtp_hidden_buffer
+diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
+index 4de562375..cccca58f4 100644
+--- a/models/qwen4_exp/nvidia/mtp.py
++++ b/models/qwen4_exp/nvidia/mtp.py
+@@ -506,6 +506,9 @@
+         mdir = self.vllm_config.model_config.model
+         wmap = json.load(open(os.path.join(mdir, "model.safetensors.index.json")))["weight_map"]
+         ids = torch.load(path).long()
++        from vllm.model_executor.layers.quantization import hq_head_block
++        if hq_head_block.PATH:
++            ids = hq_head_block.without(ids)  # the target cannot write these tokens (head-block)
+         with safe_open(os.path.join(mdir, wmap["lm_head.weight"]), "pt") as f:
+             w = f.get_tensor("lm_head.weight")
+         with safe_open(os.path.join(mdir, wmap["lm_head.weight_scale"]), "pt") as f:
