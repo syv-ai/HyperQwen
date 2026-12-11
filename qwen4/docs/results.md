@@ -144,3 +144,14 @@ request waits in the queue for its pages, so its first token comes after seconds
 (`-- --watermark 0` behind the line) the two rows were 1713 and 1320 tok/s with 87 and 68 preemptions, and the
 first token came after 2.16 and 7.37 s. The same boot ran the one-line shape at 2858 tok/s: a larger `MML`
 costs short requests nothing.
+
+The 2857-2879 tok/s are 96 requests that start together, four times over. When every stream sends its next
+request as its answer ends, a prompt arrives every few steps, and a step that reads one next to the decode rows
+takes about 51 ms where a decode step takes 31. So while requests decode the launcher reads the prompts that
+arrive in every fourth step, several in one step (`--prefill-schedule-interval 4`; a prompt that is longer than
+a step is read at once, in every step):
+
+| 96 streams, one-line prompts, a request as the last one ends | tok/s | first token, median / p90 |
+|---|---|---|
+| answers of 256 to 768 tokens | 2800 (2668 without the interval) | 0.34 / 0.45 s (0.34 / 0.42) |
+| answers of 32 to 96 tokens | 2170 (1874) | 0.32 / 0.38 s (0.33 / 0.45) |
