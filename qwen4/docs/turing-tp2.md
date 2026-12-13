@@ -10,10 +10,26 @@ All numbers come from one machine (two modified RTX 2080 Ti 22 GB with NVLink, t
 series is cut against), and nothing here was reproduced on another one. Whether the `turing-unlock` module (see
 [docs/turing.md](../../docs/turing.md#turing-unlock-faster-fp16-tensor-cores)) was loaded for these runs was not recorded.
 
-**In short:** with the 4-bit checkpoint, DFlash2 with K=4, a 524,288-token window for two sessions at once and fp8 KV,
+**In short:** with the INT4 checkpoint (4-bit Qwen4-35B-A3B; the Swift fine-tune is compared below), DFlash2 with K=4, a 524,288-token window for two sessions at once and fp8 KV,
 one stream decodes 140 to 290 tok/s and two streams 250 to 510 tok/s in total, by prompt type
 ([speed](#speed)); a repeated long context is read from the prefix cache in 1 to 3 s ([prefix cache](#prefix-cache)).
 The margins over 250 tok/s for two streams are thin in two cells ([caveats](#caveats)).
+
+## Models tested
+
+Every number on this page was measured with the `reasoning_effort` set to `xhigh` (the chat template's highest level;
+`high` is the template default, see [Recipe](#recipe)), on one of these two target checkpoints, always with the DFlash2 drafter
+unless a row says MTP:
+
+| Name here | Checkpoint | What it is | Used for |
+|---|---|---|---|
+| **INT4** | local copy of a W4A16 AutoRound `compressed-tensors` quantization of `Qwen/Qwen4-35B-A3B` (its model card names that base; the Hugging Face repo it was downloaded from was not recorded) | the base Qwen4-35B-A3B model, 4-bit | all speed tables, the two 512K sessions, the soak, the speculative against non-speculative comparison, the prefill against decode measurements, and the INT4 side of the Swift comparison |
+| **Swift** | [`ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound`](https://huggingface.co/ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound), the same recipe applied to [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) | a fine-tune of Qwen4-35B-A3B (different weights, same architecture), 4-bit | the Swift side of the Swift comparison, the 32K needle checks on it, and the prefix-cache measurements (the server was Swift by then) |
+| **DFlash2** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (its card names `Qwen/Qwen4-35B-A3B` as base) | 5-layer draft model, K=4 | speculative decoding for both checkpoints; it was not trained for Swift and its acceptance on Swift matched INT4 |
+| **MTP** | the multi-token-prediction head inside each checkpoint (K=2) | built-in drafter | the MTP rows only |
+
+The NVFP4 release was not run. No other checkpoint, no other GPU model and no other thinking level was measured, so
+`high`, `low` and `off` figures would differ (shorter outputs, different draft acceptance).
 
 ## What is different from the SM86 stack
 
@@ -79,7 +95,7 @@ Clients: base URL `http://127.0.0.1:8000/v1`, model `qwen4`. The thinking level 
 
 ## Speed
 
-Tokens per second, one stream / two streams in total, thinking `xhigh`, steady state (server healthy, one warm-up
+Tokens per second, one stream / two streams in total, thinking `xhigh`, INT4 checkpoint unless a heading says otherwise, steady state (server healthy, one warm-up
 request, page cache warm), fresh prompts without prefix-cache hits. The run-to-run spread between repeated cells is
 about 5%. `bench/sm75/matrix.sh` makes the table.
 
@@ -167,7 +183,7 @@ With one GDN group, every KV block is sized for the 30 GDN layers (2,368 tokens 
 after a 190K prefill. Do not go to 0.965: the pool grows to 1.51M tokens but the first 32K prefill runs out of memory
 in the indexer's prefill workspace (512 MiB, 314 MiB free).
 
-Greedy, `xhigh`, `ignore_eos` so that both streams decode all 3,000 tokens, a needle at 40% depth (`bench/sm75/longtest.py`):
+INT4 checkpoint. Greedy, `xhigh`, `ignore_eos` so that both streams decode all 3,000 tokens, a needle at 40% depth (`bench/sm75/longtest.py`):
 
 | prompt tokens (each) | prefill | needles | decode per stream, both decoding | combined |
 |---|---|---|---|---|
@@ -187,6 +203,8 @@ server process throughout, 74 of 74 needles correct, no NaN or empty answers; GP
 and host RSS stayed at 39.9 GiB (`bench/sm75/soak.py`).
 
 ## Prefix cache
+
+Measured on the Swift checkpoint with DFlash2 K=4 (thinking `xhigh`); the mechanism does not depend on the checkpoint, but the INT4 numbers were not taken.
 
 The prefix cache is on by default, and the launcher passes `--enable-prompt-tokens-details` so that
 `usage.prompt_tokens_details.cached_tokens` is reported. In this hybrid model a hit is a multiple of the attention block
@@ -235,7 +253,7 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
 
 ## Correctness checks
 
-- Speculative against non-speculative, greedy, 20 prompts x 600 tokens: the streams diverge on 20 of 20 prompts, after 52
+- Speculative against non-speculative (INT4), greedy, 20 prompts x 600 tokens: the streams diverge on 20 of 20 prompts, after 52
   to 83 identical tokens on average, but so do two runs of the non-speculative server against each other (77 on average).
   At the divergence the top-1/top-2 logprob gap is mostly under 0.4 nats (median about 0.12): near-tie flips with coherent output; the cause of the
   run-to-run nondeterminism (fp16 split-K, Marlin, prefix-cache chunking are candidates) was not isolated. Exact greedy equality cannot be tested on this stack and
@@ -255,7 +273,7 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
   wheel, the GPU runs were not repeated elsewhere.
 - **Pinned wheel.** The patches are cut against `0.35.0rc1.dev241+g3a3294feb` with `--fuzz 0`; a different nightly will
   need re-cutting. `apply-sm75.sh` warns when the installed version differs.
-- **fp16 constraints.** Activations and the unquantized weights (attention, router, hyper-connection, embeddings, lm_head; bf16 in the checkpoint, cast with `--dtype half`) run in fp16; the 4-bit expert weights are dequantized to fp16 inside Marlin; the target's KV cache is fp8 (fp16 optional; the drafter's KV is fp16); accumulation precision inside the kernels was not audited. `--kv-cache-dtype bfloat16` is refused on sm_75. fp16 overflows were found in the drafter only (fixed by the
+- **fp16 constraints.** Activations and the weights the checkpoint leaves unquantized (router and shared experts, hyper-connection, the GDN a/b projections, the QSA indexer projection, embeddings, lm_head; bf16 in the checkpoint, cast with `--dtype half`) run in fp16; the 4-bit weights (routed experts, and all other linear layers not in that list, including the attention projections) are dequantized to fp16 inside the kernels; the target's KV cache is fp8 (fp16 optional; the drafter's KV is fp16); accumulation precision inside the kernels was not audited. `--kv-cache-dtype bfloat16` is refused on sm_75. fp16 overflows were found in the drafter only (fixed by the
   1/32 scaling); the target model showed no NaN in any run, but the near-tie drift above was not attributed to fp16 specifically.
 - **The kernel configurations are exact for fp16 with (4, 128) indexer heads on compute capability 7.5.** Other shapes,
   dtypes or GPUs take the old code path, unchanged.
