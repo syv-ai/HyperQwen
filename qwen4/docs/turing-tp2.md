@@ -237,6 +237,20 @@ together reached 301 to 339 tok/s. Findings:
 - Anything that changes earlier in the history (system prompt, tool order, compaction) loses the cache from that point.
 - It was run with the chat API and a synthetic history shaped like a coding agent's, not with a real agent client.
 
+## Prefill speed
+
+Prefill speed: (cold prompt, time to first token divided by prompt tokens, so it includes scheduling and the first decode step; the first stream's own prompt with the other slot idle or decoding; Swift checkpoint, DFlash2 K=4, `xhigh`, `--max-num-batched-tokens 2048`):
+
+| prompt tokens | cold TTFT | about tok/s |
+|---|---|---|
+| 33K | 13.1 s | 2,500 |
+| 116K | 55.0 s | 2,100 |
+| 226K | 128 s | 1,760 |
+| 464K | 354 s | 1,310 |
+| 500K (INT4, fresh) | 544 s | 920 |
+
+Prefill gets slower with context length (about 2.5K tok/s at 32K, 0.9 to 1.3K tok/s at 464K to 500K), and two fresh 500K prompts are served one after the other, so the second one's first token comes about 13 minutes in. A mixed prefill and decode step runs eagerly at about 0.43 ms per prefill token (compute-bound, about 2.4K tok/s). While one stream prefills a 32K prompt, the other stream's decode drops to 5 to 10 tok/s for about 13 s; no chunk size (256 to 4096) keeps it above 130 tok/s, and `--max-num-batched-tokens 1024` halves the worst stall for about 3% longer prefill. With the prefix cache, resuming a 33K to 464K context takes 0.9 to 2.8 s instead (table above). These are not a dedicated prefill benchmark: one run per row, about 5% noise or more, and the 500K row is INT4 while the rest are Swift.
+
 ## Prefill against decode
 
 A mixed prefill+decode step is eager and costs about 0.43 ms per prefill token (prefill is compute-bound at about 2.4K
