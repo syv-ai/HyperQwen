@@ -33,3 +33,6 @@ sm75-gdn-replay-state.patch
 sm75-mtp-draft-head.patch
 sm75-dflash2-fp16-scale.patch
 sm75-dflash2-draft-subhead.patch
+sm75-qsa-indexer-mma.patch
+sm75-attn-window-splitk.patch
+sm75-topk-topp-triton.patch
