@@ -237,8 +237,8 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
 
 - Speculative against non-speculative, greedy, 20 prompts x 600 tokens: the streams diverge on 20 of 20 prompts, after 52
   to 83 identical tokens on average, but so do two runs of the non-speculative server against each other (77 on average).
-  At the divergence the top-1/top-2 logprob gap is mostly under 0.4 nats (median about 0.12): near-tie flips of fp16
-  split-K / Marlin / prefix-cache chunking, with coherent output. Exact greedy equality cannot be tested on this stack and
+  At the divergence the top-1/top-2 logprob gap is mostly under 0.4 nats (median about 0.12): near-tie flips with coherent output; the cause of the
+  run-to-run nondeterminism (fp16 split-K, Marlin, prefix-cache chunking are candidates) was not isolated. Exact greedy equality cannot be tested on this stack and
   no distributional test (KL over many tokens) was run. (`bench/sm75/lpcmp.py`, `lpanalyze.py`)
 - Needle retrieval at 32K (two prompts), 100K, 190K, 225K, 245K, 420K and 464K to 500K was correct in every run, with no NaN.
 - Kernel checks that need a free GPU: `idx_check.py` (the `mma.sync` scorer against the old kernel, 1 to 8 decode tokens,
@@ -255,8 +255,8 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
   wheel, the GPU runs were not repeated elsewhere.
 - **Pinned wheel.** The patches are cut against `0.35.0rc1.dev241+g3a3294feb` with `--fuzz 0`; a different nightly will
   need re-cutting. `apply-sm75.sh` warns when the installed version differs.
-- **fp16 constraints.** Everything runs in fp16 (activations, fp16 or fp8 KV; `--kv-cache-dtype bfloat16` is refused on sm_75). fp16 overflows were found in the drafter only (fixed by the
-  1/32 scaling); the target model showed no NaN in any run, but the fp16 near-tie drift above is a property of this path.
+- **fp16 constraints.** Activations and the unquantized weights (attention, router, hyper-connection, embeddings, lm_head; bf16 in the checkpoint, cast with `--dtype half`) run in fp16; the 4-bit expert weights are dequantized to fp16 inside Marlin; the target's KV cache is fp8 (fp16 optional; the drafter's KV is fp16); accumulation precision inside the kernels was not audited. `--kv-cache-dtype bfloat16` is refused on sm_75. fp16 overflows were found in the drafter only (fixed by the
+  1/32 scaling); the target model showed no NaN in any run, but the near-tie drift above was not attributed to fp16 specifically.
 - **The kernel configurations are exact for fp16 with (4, 128) indexer heads on compute capability 7.5.** Other shapes,
   dtypes or GPUs take the old code path, unchanged.
 - **The sm_86 optimisations are missing** (HC kernels, small-linear, LM-head screen, w8a16, HiSparse host KV, int8 GDN
