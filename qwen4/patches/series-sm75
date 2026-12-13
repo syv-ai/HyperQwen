@@ -29,3 +29,7 @@ dflash2-drafter.patch
 sm75-fp16-dtype-gates.patch
 sm75-qsa-indexer-config.patch
 sm75-qsa-fp8-tp2.patch
+sm75-gdn-replay-state.patch
+sm75-mtp-draft-head.patch
+sm75-dflash2-fp16-scale.patch
+sm75-dflash2-draft-subhead.patch

@@ -1,0 +1,81 @@
+With HQ_GDN_REPLAY=1 and speculative decoding, the GDN layer appends the replay ring (gdn-spec-replay,
+hq_gdn_replay.ring_shapes) to its recurrent state. The model's config-time state dtype and shape functions did not
+include the ring, so the page size computed at config time was too small for the padded page. They now add the
+ring's dtypes and shapes when _hq_replay_cfg() holds (env on, a speculative config with tokens, replayssm off).
+Unset, nothing changes.
+
+Kind: fix
+What: GDN spec-replay ring in the config-time state dtype and shape
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: gdn-spec-replay carrying its own config hooks
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
+--- a/models/qwen4_exp/nvidia/model.py
++++ b/models/qwen4_exp/nvidia/model.py
+@@ -822,6 +822,18 @@ class Qwen4ExpModel(nn.Module):
+         return loaded
+ 
+ 
++def _hq_replay_cfg(vllm_config) -> bool:
++    import os
++
++    sc = vllm_config.speculative_config
++    return (
++        os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++        and sc is not None
++        and sc.num_speculative_tokens > 0
++        and not vllm_config.cache_config.use_replayssm
++    )
++
++
+ def _hq_packed_block_size(cls, vllm_config, attn_page_size_1_token, mamba_page_size, alignment):
+     import os
+     b = int(os.environ.get("HQ_ATTN_BLOCK", "0"))
+@@ -1011,12 +1023,15 @@ class Qwen4ExpForCausalLM(
+     def get_gdn_mamba_state_dtype_from_config(
+         cls, vllm_config: VllmConfig
+     ) -> tuple[torch.dtype, ...]:
+-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
++        dt = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+             vllm_config.model_config.dtype,
+             vllm_config.cache_config.mamba_cache_dtype,
+             vllm_config.cache_config.mamba_ssm_cache_dtype,
+             vllm_config.cache_config.use_replayssm,
+         )
++        if _hq_replay_cfg(vllm_config):
++            dt = dt + (torch.bfloat16, torch.bfloat16, torch.float32)
++        return dt
+ 
+     @classmethod
+     def get_gdn_mamba_state_shape_from_config(
+@@ -1031,7 +1046,7 @@ class Qwen4ExpForCausalLM(
+             else 0
+         )
+         cache_config = vllm_config.cache_config
+-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
++        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
+             tp_size,
+             hf_config.linear_num_key_heads,
+             hf_config.linear_num_value_heads,
+@@ -1041,6 +1056,18 @@ class Qwen4ExpForCausalLM(
+             num_spec,
+             cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+         )
++        if _hq_replay_cfg(vllm_config):
++            # HyperQwen (gdn-spec-replay): the layer appends the replay ring to its state (qwen_gdn_linear_attn.py
++            # _hq_ring_shapes); the config-time page size must include it or the padded page is too small.
++            from vllm.model_executor.layers.mamba.gdn.hq_gdn_replay import ring_shapes
++
++            shapes = tuple(shapes) + ring_shapes(
++                hf_config.linear_num_value_heads // tp_size,
++                hf_config.linear_key_head_dim,
++                hf_config.linear_value_head_dim,
++                num_spec,
++            )
++        return shapes
+ 
+     @classmethod
+     def get_mamba_state_dtype_from_config(

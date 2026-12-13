@@ -1,0 +1,46 @@
+HQ_MTP_VOCAB (mtp-draft-vocab) builds the pruned MTP draft head from the int8 lm_head and the hq_w8a16 op, which
+this series does not carry. On sm_75 it takes the rows of the draft vocabulary from the checkpoint's lm_head tensor,
+converts them to the model dtype (fp16) and uses a plain matmul; the other logits are -inf, as before. The slice is replicated on every rank.
+
+Kind: feature
+What: MTP draft-vocab head from an fp16 slice of the lm_head, no int8 op
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: the int8 head (hq_w8a16_op) is ported
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
+--- a/models/qwen4_exp/nvidia/mtp.py
++++ b/models/qwen4_exp/nvidia/mtp.py
+@@ -508,26 +508,22 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         path = os.environ.get("HQ_MTP_VOCAB")
+         if not path:
+             return
+-        from vllm.model_executor.layers.quantization import hq_w8a16_op  # noqa: F401
++        # sm75 port: no int8 lm_head / w8a16 op here; the bf16 head rows of the draft vocabulary, as fp16, replicated
+         mdir = self.vllm_config.model_config.model
+         wmap = json.load(open(os.path.join(mdir, "model.safetensors.index.json")))["weight_map"]
+         ids = torch.load(path).long()
+         with safe_open(os.path.join(mdir, wmap["lm_head.weight"]), "pt") as f:
+             w = f.get_tensor("lm_head.weight")
+-        with safe_open(os.path.join(mdir, wmap["lm_head.weight_scale"]), "pt") as f:
+-            sc = f.get_tensor("lm_head.weight_scale")
+-        assert w.dtype == torch.int8, "pruned MTP head needs the int8 lm_head checkpoint"
+         dev = torch.device("cuda", torch.cuda.current_device())
+-        self._hq_vocab_q = w[ids].contiguous().to(dev)
+-        self._hq_vocab_s = sc[ids].contiguous().to(dev)
++        self._hq_vocab_q = w[ids].to(self.vllm_config.model_config.dtype).contiguous().to(dev)
+         self._hq_vocab_ids = ids.to(dev)
+-        del w, sc
++        del w
+ 
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
+         if getattr(self, "_hq_vocab_q", None) is not None:
+-            small = torch.ops.vllm.hq_w8a16(hidden_states, self._hq_vocab_q, self._hq_vocab_s)
++            small = hidden_states @ self._hq_vocab_q.t()
+             out = hidden_states.new_full((hidden_states.shape[0], self.config.vocab_size), float("-inf"))
+             out[:, self._hq_vocab_ids] = small
+             return out

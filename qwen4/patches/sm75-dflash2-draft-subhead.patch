@@ -1,0 +1,104 @@
+HQ_DFLASH_VOCAB=<ids.pt> restricts the DFlash2 drafter's candidate head to a vocabulary subset (the 64k ids of
+data/mtp_vocab64k.pt). The drafter shares the TP-sharded lm_head, and its full-vocabulary GEMM reads about 0.5 GiB
+per GPU per draft step. Each rank keeps an fp16 copy of its balanced share of the subset's rows (assembled once with
+a sum all-reduce), takes top-k over them and merges the per-rank top-k like get_top_k_tokens. The rows are padded to a
+multiple of 64 and the logits sliced back: an odd row count made cuBLAS pick an align1 kernel (429 us against
+243 us in the server). Unset, the full head is used. Verification still uses the full target head.
+
+Kind: feature
+What: HQ_DFLASH_VOCAB: DFlash2 candidate head over a 64k-token subset
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: upstreamed
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -581,12 +581,82 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+             soft_cap=softcap if softcap > 0 else None,
+         )
+ 
++    def _hq_build_sub_head(self) -> None:
++        """HQ_DFLASH_VOCAB=<ids.pt>: restrict the draft top-k to a vocabulary subset.
++
++        The drafter shares the (TP-sharded) target lm_head; the full-vocab GEMM
++        reads ~0.5 GiB/GPU per draft step. This keeps only the rows of this
++        shard that belong to the subset (fp16 copy) and merges per-rank top-k
++        exactly like LogitsProcessor.get_top_k_tokens.
++        """
++        import os
++
++        path = os.environ.get("HQ_DFLASH_VOCAB")
++        self._hq_sub_ready = True
++        self._hq_sub_w = None
++        if not path:
++            return
++        from vllm.distributed import get_tp_group
++
++        w = self.lm_head.weight
++        ids = torch.load(path).long().to(w.device)
++        ids = torch.unique(ids[ids < self.config.vocab_size])  # sorted
++        si = self.lm_head.shard_indices
++        lo, hi = si.org_vocab_start_index, si.org_vocab_end_index
++        tp, rank = self.lm_head.tp_size, self.lm_head.tp_rank
++        # Balanced split: rank r owns subset positions [r*n/tp, (r+1)*n/tp). The rows
++        # live on whichever shard holds them, so assemble them chunk-wise with a sum
++        # all-reduce of zero-padded contributions (build-time only).
++        n = ids.numel()
++        mine = ids[rank * n // tp : (rank + 1) * n // tp]
++        parts = []
++        CH = 8192
++        for c0 in range(0, n, CH):
++            cid = ids[c0 : c0 + CH]
++            contrib = torch.zeros(cid.numel(), w.shape[1], dtype=w.dtype, device=w.device)
++            m = (cid >= lo) & (cid < hi)
++            contrib[m] = w[(cid[m] - lo)]
++            if tp > 1:
++                contrib = get_tp_group().all_reduce(contrib)
++            a0, a1 = max(rank * n // tp, c0), min((rank + 1) * n // tp, c0 + cid.numel())
++            if a1 > a0:
++                parts.append(contrib[a0 - c0 : a1 - c0].clone())
++        self._hq_sub_gid = mine.contiguous()
++        sw = torch.cat(parts, 0)
++        # Pad rows to a multiple of 64: an odd row count makes cuBLAS pick an align1 kernel (429 us vs 128 us here).
++        self._hq_sub_n = sw.shape[0]
++        pad = (-sw.shape[0]) % 64
++        if pad:
++            sw = torch.cat([sw, sw.new_zeros(pad, sw.shape[1])], 0)
++        self._hq_sub_w = sw.contiguous()
++
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+-        return self.candidate_logits_processor.get_top_k_tokens(
+-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+-        )
++        if not getattr(self, "_hq_sub_ready", False):
++            self._hq_build_sub_head()
++        if self._hq_sub_w is None:
++            return self.candidate_logits_processor.get_top_k_tokens(
++                self.lm_head, hidden_states, self.model.candidate_selector.top_k
++            )
++        from vllm.distributed import tensor_model_parallel_all_gather
++
++        k = self.model.candidate_selector.top_k
++        lp = self.candidate_logits_processor
++        logits = (hidden_states @ self._hq_sub_w.t())[:, : self._hq_sub_n]
++        values, idx = torch.topk(logits, k, dim=-1)
++        ids = self._hq_sub_gid[idx]
++        if self.lm_head.tp_size > 1:
++            values = tensor_model_parallel_all_gather(values, dim=-1)
++            ids = tensor_model_parallel_all_gather(ids, dim=-1)
++            values, sel = torch.topk(values, k, dim=-1)
++            ids = ids.gather(-1, sel)
++        values = values.float()
++        if lp.scale != 1.0:
++            values = values * lp.scale
++        if lp.soft_cap is not None:
++            values = torch.tanh(values / lp.soft_cap) * lp.soft_cap
++        return ids, values
+ 
+ 
+ EntryClass = DFlash2Qwen3ForCausalLM

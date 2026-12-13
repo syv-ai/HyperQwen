@@ -1,0 +1,39 @@
+In fp16 the DFlash2 drafter's layer-0 MLP overflows (massive activations above 65,504): the drafter returns NaN or a
+constant and no draft is ever accepted. After loading, o_proj and down_proj of every drafter layer are scaled by
+1/S (S = HQ_DFLASH_RES_SCALE, default 32). Everything between those projections and the residual add is linear and
+the next RMSNorm is scale invariant, so the drafter's output does not change in exact arithmetic. HQ_DFLASH_RES_SCALE=1
+turns it off. Same idea as qwen3.8/patches/dflash2-fp16-residual-scale.patch, for the Qwen4 drafter.
+
+Kind: fix
+What: DFlash2 drafter in fp16: scale the residual-stream projections by 1/32
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: drafter weights that stay in fp16 range
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -554,6 +554,21 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+ 
+     model_cls = DFlash2Qwen3Model
+ 
++    def load_weights(self, weights):
++        loaded = super().load_weights(weights)
++        # HyperQwen sm75: the bf16 drafter overflows fp16 in layer-0 MLP (massive activations > 65504).
++        # Scale the residual-stream contributions (o_proj, down_proj; everything after them up to the residual add
++        # is linear) by 1/S. RMSNorm is scale invariant, so the drafter output is unchanged; the embedding stays
++        # unscaled (negligible next to the massive layer outputs, and its own layer-0 norm keeps full precision).
++        import os
++        S = float(os.environ.get("HQ_DFLASH_RES_SCALE", "32"))
++        if S != 1.0:
++            with torch.no_grad():
++                for layer in self.model.layers:
++                    layer.self_attn.o_proj.weight.mul_(1.0 / S)
++                    layer.mlp.down_proj.weight.mul_(1.0 / S)
++        return loaded
++
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__(vllm_config=vllm_config, prefix=prefix)
+         draft_config = self.config.dflash_config
