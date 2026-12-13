@@ -1,0 +1,172 @@
+The SM86/GB300 launch configuration of the QSA indexer's Triton kernels (TILE_R=64, STAGES=2, BLOCK_N=64,
+K_TILES=16) needs 163,840 bytes of shared memory, and Turing has 64 KiB. For fp16 keys on sm_75 with the model's
+(4, 128) indexer heads the prefill logits use TILE_R=8, STAGES=1, BLOCK_N=32, K_TILES=8 with 4 warps, and the decode
+scorer BLOCK_N=32 with 4 warps; the decode warmup and the CUDA-graph profile enumeration take block_n as a
+parameter so the captured profiles and the launched ones agree. Launch arguments only, no kernel body changes;
+every other dtype, head shape and GPU keeps the old configuration.
+
+Kind: feature
+What: QSA indexer launch configuration that fits Turing shared memory (fp16, 4x128 heads)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: a general shared-memory-aware config
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+--- a/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -17,6 +17,14 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+ 
+ 
++def _fp16_sm75(dtype, heads_shape) -> bool:
++    return (
++        dtype == torch.float16
++        and current_platform.get_device_capability() == (7, 5)
++        and tuple(heads_shape) == (4, 128)
++    )
++
++
+ @triton.jit
+ def _qsa_mqa_paged_uniform_kernel(
+     q_ptr,
+@@ -286,8 +294,8 @@ def qsa_selection_width(block_topk: int, compress_ratio: int) -> int:
+     return block_topk * compress_ratio + compress_ratio - 1
+ 
+ 
+-def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
+-    programs = num_requests * triton.cdiv(columns, _DECODE_BLOCK_N)
++def _decode_tiles_per_program(num_requests: int, columns: int, block_n: int = _DECODE_BLOCK_N) -> int:
++    programs = num_requests * triton.cdiv(columns, block_n)
+     if programs < 16384:
+         return 1
+     if programs < 32768:
+@@ -297,10 +305,10 @@ def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
+     return 8
+ 
+ 
+-def _use_decode_pdl(num_requests: int, columns: int, tiles_per_program: int) -> bool:
++def _use_decode_pdl(num_requests: int, columns: int, tiles_per_program: int, block_n: int = _DECODE_BLOCK_N) -> bool:
+     if not current_platform.is_arch_support_pdl():
+         return False
+-    programs = num_requests * triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program)
++    programs = num_requests * triton.cdiv(columns, block_n * tiles_per_program)
+     return programs <= 8192
+ 
+ 
+@@ -309,14 +317,15 @@ def _qsa_decode_warmup_profiles(
+     max_num_reqs: int,
+     max_num_batched_tokens: int,
+     columns: int,
++    block_n: int = _DECODE_BLOCK_N,
+ ) -> tuple[tuple[int, int], ...]:
+     profiles: list[tuple[int, int]] = []
+     for dql in range(1, max_dql + 1):
+         max_reqs = min(max_num_reqs, max_num_batched_tokens // dql)
+         requests_by_key: dict[tuple[int, bool], int] = {}
+         for num_requests in range(1, max_reqs + 1):
+-            tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+-            use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
++            tiles_per_program = _decode_tiles_per_program(num_requests, columns, block_n)
++            use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program, block_n)
+             requests_by_key.setdefault((tiles_per_program, use_pdl), num_requests)
+         profiles.extend(
+             (dql, num_requests) for num_requests in requests_by_key.values()
+@@ -343,6 +352,7 @@ def warmup_qsa_mqa_paged_decode(
+         max_num_reqs,
+         max_num_batched_tokens,
+         columns,
++        32 if _fp16_sm75(k_cache.dtype, (num_heads, head_dim)) else _DECODE_BLOCK_N,
+     )
+     if not profiles:
+         return ()
+@@ -364,8 +374,11 @@ def warmup_qsa_mqa_paged_decode(
+             torch.float32,
+             shape=(num_rows, columns),
+         )
+-        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+-        use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
++        fp16_sm75 = _fp16_sm75(k_cache.dtype, (num_heads, head_dim))
++        block_n = 32 if fp16_sm75 else _DECODE_BLOCK_N
++        num_warps = 4 if fp16_sm75 else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
++        tiles_per_program = _decode_tiles_per_program(num_requests, columns, block_n)
++        use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program, block_n)
+         _qsa_mqa_paged_uniform_kernel.warmup(
+             q_ptr,
+             k_cache_ptr,
+@@ -383,15 +396,14 @@ def warmup_qsa_mqa_paged_decode(
+             NUM_HEADS=num_heads,
+             HEAD_DIM=head_dim,
+             DECODE_QUERY_LEN=decode_query_len,
+-            BLOCK_N=_DECODE_BLOCK_N,
++            BLOCK_N=block_n,
+             TILES_PER_PROG=tiles_per_program,
+             STAGES=2,
+             launch_pdl=use_pdl,
+-            # tuned on GB300
+-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++            num_warps=num_warps,
+             grid=(
+                 num_requests,
+-                triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
++                triton.cdiv(columns, block_n * tiles_per_program),
+             ),
+         )
+     return profiles
+@@ -421,13 +433,20 @@ def _prefill_logits(
+         num_queries, logits_width
+     )
+ 
++    fp16_sm75 = _fp16_sm75(q.dtype, q.shape[1:])
+     # tuned on GB300
+     if k_cache.dtype == torch.float8_e4m3fn:
+         TILE_R, STAGES, num_warps = 32, 2, 8
++        BLOCK_N = 64
++        K_TILES = 16
++    elif fp16_sm75:
++        TILE_R, STAGES, num_warps = 8, 1, 4
++        BLOCK_N = 32
++        K_TILES = 8
+     else:
+         TILE_R, STAGES, num_warps = 64, 2, 4
+-    BLOCK_N = 64
+-    K_TILES = 16
++        BLOCK_N = 64
++        K_TILES = 16
+     grid = (
+         page_table.shape[0],
+         triton.cdiv(min(num_queries, max_query_len), TILE_R),
+@@ -650,11 +669,14 @@ def qsa_select_paged_decode(
+ 
+     columns = page_table.shape[1] * k_cache.shape[1]
+     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+-    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
++    fp16_sm75 = _fp16_sm75(q.dtype, q.shape[1:])
++    block_n = 32 if fp16_sm75 else _DECODE_BLOCK_N
++    num_warps = 4 if fp16_sm75 else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
++    tiles_per_program = _decode_tiles_per_program(num_requests, columns, block_n)
++    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program, block_n)
+     grid = (
+         num_requests,
+-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
++        triton.cdiv(columns, block_n * tiles_per_program),
+     )
+     _qsa_mqa_paged_uniform_kernel[grid](
+         q,
+@@ -671,12 +693,11 @@ def qsa_select_paged_decode(
+         NUM_HEADS=q.shape[1],
+         HEAD_DIM=q.shape[2],
+         DECODE_QUERY_LEN=decode_query_len,
+-        BLOCK_N=_DECODE_BLOCK_N,
++        BLOCK_N=block_n,
+         TILES_PER_PROG=tiles_per_program,
+         STAGES=2,
+         launch_pdl=use_pdl,
+-        # tuned on GB300
+-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++        num_warps=num_warps,
+     )
+     _topk(
+         logits,

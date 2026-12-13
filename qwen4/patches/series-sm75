@@ -26,3 +26,6 @@ moe-managed.patch
 prefill-interval-chunks.patch
 gdn-state-int8.patch
 dflash2-drafter.patch
+sm75-fp16-dtype-gates.patch
+sm75-qsa-indexer-config.patch
+sm75-qsa-fp8-tp2.patch
