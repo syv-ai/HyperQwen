@@ -7,8 +7,12 @@
 The rest of this track is cut for one 24 GB SM86 card. This page is the same model on two Turing cards (sm_75, tensor
 parallel 2, fp16): a second patch series, `patches/series-sm75`, a launcher, `serve-sm75.sh`, and what it measured.
 All numbers come from one machine (two modified RTX 2080 Ti 22 GB with NVLink, torch 2.14.0+cu130, the wheel the
-series is cut against), and nothing here was reproduced on another one. Whether the `turing-unlock` module (see
-[docs/turing.md](../../docs/turing.md#turing-unlock-faster-fp16-tensor-cores)) was loaded for these runs was not recorded.
+series is cut against), and nothing here was reproduced on another one. The `turing-unlock` module (see
+[docs/turing.md](../../docs/turing.md#turing-unlock-faster-fp16-tensor-cores)) was active for every run: it was loaded at the
+December 10 boot (`turing_unlock` 2.0.0, `targets=all`, `TU102 FEAT UNLOCKED` logged for both cards) and the machine was not
+rebooted before or during these runs (the first run is from December 12). That was checked from the kernel log after the
+runs, not recorded while they ran, and no run was made with it off, so how much of the speed comes from the unlock is unknown;
+cards without it are expected to be slower.
 
 **In short:** with the INT4 checkpoint (4-bit Qwen4-35B-A3B; the Swift fine-tune is compared below), DFlash2 with K=4, a 524,288-token window for two sessions at once and fp8 KV,
 one stream decodes 140 to 290 tok/s and two streams 250 to 510 tok/s in total, by prompt type
