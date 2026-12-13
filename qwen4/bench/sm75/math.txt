@@ -1,0 +1,1 @@
+Solve step by step: A train leaves city A at 60 km/h. Two hours later a second train leaves A on the same track at 90 km/h. How long after the second train departs does it catch the first, and how far from A? Then prove that the sum of the first n odd numbers is n squared, and compute the sum of integers from 1 to 1000 divisible by 3 or 5.
