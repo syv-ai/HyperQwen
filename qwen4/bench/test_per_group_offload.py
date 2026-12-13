@@ -17,8 +17,8 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import get_offloading_group_ids
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import (AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheGroupRole,
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseResidentManager, MambaManager
+from vllm.v1.kv_cache_interface import (AttentionSpec, HiSparsePageSpec, KVCacheConfig, KVCacheGroup, KVCacheGroupRole,
                                         KVCacheLayerConfig, KVCacheLayout, KVCacheTensor, MambaSpec)
 from vllm.v1.kv_offload.base import (CompletedTransfer, OffloadingSpec, ReqContext, StepEndContext, StoreTrigger,
                                      make_offload_key)
@@ -244,6 +244,59 @@ class Addresses(unittest.TestCase):
         # the groups lie over each other in the pool, so the index sees block 3 change too, and no other block
         index = caches["index"]
         self.assertFalse(index[:3].any() or index[4:].any())
+
+
+
+class ResidentImportAdmissionCap(unittest.TestCase):
+    """HiSparseResidentManager must cap uncached post-import tail pages when apply_admission_cap=True."""
+
+    def _manager(self, block_size=1472, max_in_flight=2048, max_model_len=524288):
+        cfg = HiSparseResidentManager.config()
+        max_adm = HiSparseResidentManager.max_admission_blocks(
+            cfg, block_size, max_in_flight, max_model_len
+        )
+        spec = HiSparsePageSpec(block_size=block_size, page_size=1507328)
+        group = KVCacheGroup(
+            kv_cache_specs={"layer_3_resident": spec},
+            manager_config=cfg,
+            block_size=block_size,
+        )
+        pool = MagicMock()
+        pool.null_block = MagicMock(block_id=0)
+        return HiSparseResidentManager(
+            kv_cache_group=group,
+            block_pool=pool,
+            enable_caching=False,
+            kv_cache_group_id=2,
+            scheduler_block_size=block_size,
+            max_admission_blocks_per_request=max_adm,
+        )
+
+    def test_partial_external_hit_caps_tail_at_admission(self):
+        mgr = self._manager()
+        # 14.7K external hit on a 150K prompt: 92 uncached tail pages -> capped to 2 (+1 tail = 3)
+        self.assertEqual(
+            mgr.get_num_blocks_to_allocate("r", 150_000, (), 14_720, 0, 150_000, apply_admission_cap=True),
+            3,
+        )
+
+    def test_partial_external_hit_uncapped_for_per_step_alloc(self):
+        mgr = self._manager()
+        self.assertEqual(
+            mgr.get_num_blocks_to_allocate("r", 150_000, (), 14_720, 0, 150_000, apply_admission_cap=False),
+            93,
+        )
+
+    def test_full_external_hit_and_short_tail_unchanged(self):
+        mgr = self._manager()
+        self.assertEqual(
+            mgr.get_num_blocks_to_allocate("r", 14_720, (), 14_720, 0, 14_720, apply_admission_cap=True),
+            1,
+        )
+        self.assertEqual(
+            mgr.get_num_blocks_to_allocate("r", 15_720, (), 14_720, 0, 15_720, apply_admission_cap=True),
+            2,
+        )
 
 
 if __name__ == "__main__":
