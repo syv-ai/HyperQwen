@@ -27,7 +27,7 @@ unless a row says MTP:
 
 | Name here | Checkpoint | What it is | Used for |
 |---|---|---|---|
-| **INT4** | local copy of a W4A16 AutoRound `compressed-tensors` quantization of `Qwen/Qwen4-35B-A3B` (its model card names that base; the Hugging Face repo it was downloaded from was not recorded) | the base Qwen4-35B-A3B model, 4-bit | all speed tables, the two 512K sessions, the soak, the speculative against non-speculative comparison, the prefill against decode measurements, and the INT4 side of the Swift comparison |
+| **INT4** | [`ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound`](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) at commit `996e6ed`, a W4A16 AutoRound `compressed-tensors` quantization of `Qwen/Qwen4-35B-A3B` (downloaded with `hf download` on December 6; the commit comes from the download metadata and exists in that repo; the local files were not re-hashed against the Hub) | the base Qwen4-35B-A3B model, 4-bit | all speed tables, the two 512K sessions, the soak, the speculative against non-speculative comparison, the prefill against decode measurements, and the INT4 side of the Swift comparison |
 | **Swift** | [`ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound`](https://huggingface.co/ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound), the same recipe applied to [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) | a fine-tune of Qwen4-35B-A3B (different weights, same architecture), 4-bit | the Swift side of the Swift comparison, the 32K needle checks on it, and the prefix-cache measurements (the server was Swift by then) |
 | **DFlash2** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (its card names `Qwen/Qwen4-35B-A3B` as base) | 5-layer draft model, K=4 | speculative decoding for both checkpoints; it was not trained for Swift and its acceptance on Swift matched INT4 |
 | **MTP** | the multi-token-prediction head inside each checkpoint (K=2) | built-in drafter | the MTP rows only |
@@ -71,7 +71,7 @@ constants are not in the series; some of them could be re-tuned for Turing and h
 `MODEL` is a W4A16 AutoRound checkpoint in the `compressed-tensors` `pack-quantized` format of
 `Qwen4MoeForConditionalGeneration` (4-bit symmetric weights in groups of 128, groups of 32 in the MTP experts, a bf16
 `lm_head`): 21.25 GB on disk. Two were measured: a
-W4A16 AutoRound checkpoint of the base model ("INT4") and
+W4A16 AutoRound checkpoint of the base model ("INT4", `ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound`) and
 [`ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound`](https://huggingface.co/ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound)
 ("Swift"). The `HyperQwen` checkpoint of the SM86 track has an int8 `lm_head` and was not tried here. The launcher
 sets what the measurements used:
