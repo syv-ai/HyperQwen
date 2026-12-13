@@ -1,5 +1,7 @@
 # Turing: RTX 2080 Ti 22 GB on vLLM 0.33.0
 
+> Qwen4-35B-A3B on two of these cards is a separate track: [qwen4/docs/turing-tp2.md](../qwen4/docs/turing-tp2.md).
+
 For two cards, launch `bash start-turing.sh` for fp16 W4A16 target + DFlash2, TP=2,
 FlashInfer attention, and a 262136-token maximum request length. In Docker use
 `docker compose --profile turing up -d` ([docker.md](docker.md#rtx-20-series-turing-sm75)).
