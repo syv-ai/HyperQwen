@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B on two RTX 2080 Ti 22 GB (Turing, sm_75), tensor parallel 2, fp16, fp8 KV cache, CUDA graphs
-# (decode), a W4A16 AutoRound checkpoint. docs/turing-qwen4-tp2.md has the recipe and the measurements.
+# (decode), a W4A16 AutoRound checkpoint. qwen4/docs/turing-tp2.md has the recipe and the measurements.
 #
 #   MODEL=<checkpoint dir> VENV=<venv from install-sm75.sh> bash qwen4/serve-sm75.sh
 #   MODE=mtp MODEL=... bash qwen4/serve-sm75.sh      # the model's MTP head, K=2
@@ -8,7 +8,8 @@
 #
 # MODE: dflash (default; DFlash2 drafter, K=4, 524,288-token window), mtp (K=2, 262,144), nospec (65,536).
 # Knobs (environment): MODEL (required: the W4A16 checkpoint's directory), DRAFT (dflash: the DFlash2 drafter's,
-# default models/Qwen4-35B-A3B-Dflash2 at the top of the checkout), VENV (activate it), HOST (127.0.0.1) and PORT (8000),
+# default models/Qwen4-35B-A3B-Dflash2 at the top of the checkout), VENV (activate it), HOST (127.0.0.1; any address but
+# 127.0.0.1, localhost and ::1 is refused unless VLLM_API_KEY is set) and PORT (8000),
 # K (draft tokens a step), MML (max model len), MNBT (max-num-batched-tokens, 2048: 1024 halves the other stream's
 # worst decode stall while a long prompt is prefilled), UTIL (gpu-memory-utilization, 0.90: 0.965 fits more KV but
 # runs out of memory at the first 32K prefill), SEQS (2), GDN_GROUP (HQ_GDN_GROUP, 10: splits the 30 GDN layers into
@@ -22,7 +23,12 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 TOP=$(cd -- "$HERE/.." && pwd)
 MODE=${MODE:-dflash}
-: "${MODEL:?MODEL=<directory of the W4A16 AutoRound checkpoint> (see docs/turing-qwen4-tp2.md)}"
+HOST=${HOST:-127.0.0.1}
+case "$HOST" in
+  127.0.0.1|localhost|::1) ;;
+  *) [ -n "${VLLM_API_KEY:-}" ] || { echo "HOST=$HOST serves other machines: set VLLM_API_KEY=<key> too (clients then send it), or bind 127.0.0.1" >&2; exit 2; } ;;
+esac
+: "${MODEL:?MODEL=<directory of the W4A16 AutoRound checkpoint> (see qwen4/docs/turing-tp2.md)}"
 [ -f "$MODEL/config.json" ] || { echo "no checkpoint in $MODEL" >&2; exit 2; }
 [ -n "${VENV:-}" ] && source "$VENV/bin/activate"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
@@ -48,7 +54,7 @@ esac
 PARSERS=${PARSERS---enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 --enable-prompt-tokens-details}
 [ "$PARSERS" = none ] && PARSERS=
 args=(--served-model-name qwen4 --trust-remote-code --language-model-only --dtype half
-  --host "${HOST:-127.0.0.1}" --port "${PORT:-8000}" --tensor-parallel-size 2 --kv-cache-dtype fp8
+  --host "$HOST" --port "${PORT:-8000}" --tensor-parallel-size 2 --kv-cache-dtype fp8
   --max-num-seqs "${SEQS:-2}" --max-num-batched-tokens "${MNBT:-2048}" --no-enable-extensible-kv-cache --moe-backend marlin
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
   --engram-config '{"cpu_offload":true,"disk_offload":false}'
