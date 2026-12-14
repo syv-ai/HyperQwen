@@ -36,3 +36,44 @@ From the PR #499 field reports:
   (issue #531). Fixed by `hisparse-host-alloc`: [long contexts](long-contexts.md).
 - SM90, SM10x and SM12x: with the int8 GDN state the GDN prefill runs on the Triton kernel, not FlashInfer's
   (gdn-state-int8-prefill). `HQ_GDN_STATE_INT8=0` gives FlashInfer's prefill back, at the bf16 state's capacity.
+
+## Two cards on one host
+
+`--tensor-parallel-size 2` at the end of the line splits the model over two cards ([setup](../README.md#two-gpus-on-one-host)).
+The startup log then shows `tensor_parallel_size=2`, `Worker_TP0` and `Worker_TP1`. `KVM` is per card.
+
+**Two RTX 5060 Ti 16 GB** (sm_120, 180 W, Docker on Windows with WSL2, issue #556), `MODE=mtp` in `.env`:
+
+    MODE=mtp
+    MML=153600
+    SEQS=4
+    KVM=1600000000
+    SERVE_ARGS=--tensor-parallel-size=2 --gpu-memory-utilization=0.85 --enable-prefix-caching
+    GPU_COUNT=all
+
+`KVM=1600000000` on each card holds 170,514 tokens. WSL2 takes about 1.3 GiB of each card before vLLM starts, hence
+the lower `--gpu-memory-utilization` (with `KVM` set it only matters for vLLM's startup check). QA 65/65; one stream
+103 to 107 tok/s on prose, 180 on a short math answer; `demo_capture.py single`: chat 150, code 192, a module
+188 and an edit 750 tok/s.
+
+### Two RTX 3060 12 GB cards: Vision with DFlash2
+
+For one image request at a time, prepare the [Vision checkpoint](serving.md#images) and set `MODEL` to it.
+Set `DRAFT` if the DFlash2 checkpoint is outside the usual `models/` directory.
+This run used tensor parallelism across both cards, managed MoE experts and CPU offload of the Vision weights.
+Run this command from the repository root. The final option captures a decode graph for one request.
+
+```sh
+MODE=dflash VISION=1 K=7 ADAPT=0 LOOKUP=0 LOW_RAM=1 HQ_MOE_MANAGED=1 \
+HQ_LM_SCREEN=0 HQ_DFLASH_SCREEN=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+MML=4096 SEQS=1 KVM=300000000 VISION_IMAGES=1 VISION_MAX_PIXELS=1048576 WARMUP=0 \
+bash qwen4/serve.sh --tensor-parallel-size 2 --disable-custom-all-reduce \
+  --gpu-memory-utilization 0.96 --cpu-offload-gb 1 --cpu-offload-params visual \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}'
+```
+
+On two Italian document pages, the same command without the `--compilation-config` override selected
+`FULL_AND_PIECEWISE` and gave 56.4 decode tok/s. With the override, decode reached 204.4 tok/s and mean
+time per page fell from 20.45 to 5.88 s.
+These are warm reads from two fresh engine starts per profile. All four starts returned the same JSON for each
+page. The capture size of one was tested at concurrency one. [Measurements and test conditions](https://github.com/syv-ai/HyperQwen/issues/557#issuecomment-7653466577)
