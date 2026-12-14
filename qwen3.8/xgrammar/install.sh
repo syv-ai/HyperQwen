@@ -2,12 +2,15 @@
 # Build xgrammar from mlc-ai/xgrammar#989 plus the Qwen template-newline fix on top of it (xgrammar/README.md) and
 # install it over the release vLLM pins. Without it, a maxLength on a tool's string parameter puts Qwen's XML tool
 # grammar on a slow path under TOOL_STRICT=parameter: ~78 ms per token mask, decode ~170 -> ~7 tok/s.
-# Needs git, a C++17 compiler and network (pip fetches the build backend). No GPU.
+# Needs git, a C++17 compiler and network (pip fetches the build backend); uv for a venv without pip. No GPU.
 # usage: bash xgrammar/install.sh        env: PY (venv python, default venv/bin/python)
+# qwen4/install.sh and qwen4/Dockerfile run it too, for the same tool-call format.
 set -e
 PY=${PY:-venv/bin/python}
 HERE=$(cd "$(dirname "$0")" && pwd)
 read -r REPO COMMIT < "$HERE/PIN"
+# a uv venv (qwen4/install.sh) comes without pip
+"$PY" -m pip --version >/dev/null 2>&1 || uv pip install -q --python "$PY" pip
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 git -C "$W" init -q src
@@ -30,9 +33,10 @@ done
 # The lower bound is the pinned xgrammar's own runtime requirement: the wheel goes in with --no-deps, so nothing
 # else would raise an older copy already in the venv.
 TVM_FFI='apache-tvm-ffi>=0.1.11,<0.1.16'
-echo "$TVM_FFI" > "$W/constraints.txt"
-PIP_BUILD_CONSTRAINT="$W/constraints.txt" PIP_CONSTRAINT="$W/constraints.txt" "$PY" -m pip wheel -q --no-deps -w "$W/dist" "$W/src"
 "$PY" -m pip install -q "$TVM_FFI"
+# the bindings build against the runtime copy the venv keeps, not the newest one the range allows
+"$PY" -c 'import importlib.metadata as m; print("apache-tvm-ffi==" + m.version("apache-tvm-ffi"))' > "$W/constraints.txt"
+PIP_BUILD_CONSTRAINT="$W/constraints.txt" PIP_CONSTRAINT="$W/constraints.txt" "$PY" -m pip wheel -q --no-deps -w "$W/dist" "$W/src"
 "$PY" -m pip install -q --no-deps --force-reinstall "$W"/dist/xgrammar-*.whl
 "$PY" "$HERE/check.py"
 "$PY" -c "import vllm.v1.structured_output.backend_xgrammar"

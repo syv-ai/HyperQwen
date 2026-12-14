@@ -6,6 +6,8 @@ On Qwen3-Coder's tool format (the `qwen_3_coder` structural tag), a string param
 - the fix keeps the template's two framing newlines out of the bound, so "\\n" + 40 chars + "\\n" is accepted
   (#989 alone accepts 38);
 - empty-xml-args.patch bounds a call to a tool without arguments (#480): 64 newlines after <function=ping> are refused.
+- qwen-empty-call-close.patch (mlc-ai/xgrammar#1004) takes the template's own close of a call without arguments,
+  <function=ping>\\n</function>, for an empty object and for a tool without "parameters"; a required field still refuses it.
 Usage: python xgrammar/check.py
 """
 import importlib.metadata
@@ -42,7 +44,22 @@ for name, text, want in [("no-argument call closes", pre + "\n</function>\n</too
     cases[name] = (None, want)
     if xg.GrammarMatcher(noarg).accept_string(text) != want:
         bad.append(name)
+# qwen-empty-call-close.patch (mlc-ai/xgrammar#1004): the template closes a call without arguments right after the
+# function's newline. Refused before, so a model that followed the template wrote an argument instead, and a tool
+# without "parameters" (any arguments) got invented ones on every call.
+nokey = xg.GrammarCompiler(vocab, cache_enabled=False).compile_structural_tag(xg.get_model_structural_tag(
+    "qwen_3_coder", tools=[{"type": "function", "function": {"name": "ping"}}], tool_choice="auto",
+    reasoning="disabled"))
+template = pre + "</function>\n</tool_call>"
+for name, g, text, want in [
+        ("template close, empty object (#1004)", noarg, template, True),
+        ("template close, no parameters key (#1004)", nokey, template, True),
+        ("empty call refused when a field is required", grammar,
+         "<tool_call>\n<function=save>\n</function>\n</tool_call>", False)]:
+    cases[name] = (None, want)
+    if xg.GrammarMatcher(g).accept_string(text) != want:
+        bad.append(name)
 version = importlib.metadata.version("xgrammar")
 if bad:
     raise SystemExit(f"xgrammar {version}: failed {bad}")
-print(f"xgrammar {version}: #989, the Qwen framing fix and the bounded no-argument call present ({len(cases)} cases)")
+print(f"xgrammar {version}: #989, the Qwen framing fix, the bounded no-argument call and #1004 present ({len(cases)} cases)")
