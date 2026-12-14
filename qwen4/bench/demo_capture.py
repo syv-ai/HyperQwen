@@ -158,9 +158,17 @@ def batch(n, d, out):
         return t0
 
     t0 = asyncio.run(main())
+    if not stamps:
+        print("batch: no completion tokens received", file=sys.stderr)
+        sys.exit(2)
     w0, w1 = t0 + WARM, t0 + d
     in_window = sum(w0 <= t <= w1 for t in stamps)
-    pct = lambda v, p: v[min(len(v) - 1, int(len(v) * p))]
+
+    # The initial requests can keep producing tokens beyond the end of the window.
+    # Only later sends qualify for latency, and a one-token answer has no TPOT.
+    def pct(values, p):
+        return values[min(len(values) - 1, int(len(values) * p))]
+
     ttft = sorted((r[2] - r[1]) * 1e3 for r in rows if r[1] >= w0)
     tpot = sorted((r[3] - r[2]) * 1e3 / (r[4] - 1) for r in rows if r[4] > 1 and r[1] >= w0)
     hist = [0] * (int((max(stamps) - t0) * 10) + 1)
@@ -171,20 +179,26 @@ def batch(n, d, out):
         "output_len": OUT, "input_len": round(statistics.mean(r[5] for r in rows)),
         "sustained_tok_s": round(in_window / (w1 - w0), 1), "window_tokens": in_window, "generated": len(stamps),
         "requests": len(rows), "requests_done": sum(r[3] <= w1 for r in rows),
-        "mean_ttft_ms": round(statistics.mean(ttft), 1), "median_ttft_ms": round(statistics.median(ttft), 1),
-        "p90_ttft_ms": round(pct(ttft, 0.9), 1), "p99_ttft_ms": round(pct(ttft, 0.99), 1),
-        "mean_tpot_ms": round(statistics.mean(tpot), 2), "median_tpot_ms": round(statistics.median(tpot), 2),
-        "p99_tpot_ms": round(pct(tpot, 0.99), 2),
+        "mean_ttft_ms": round(statistics.mean(ttft), 1) if ttft else None,
+        "median_ttft_ms": round(statistics.median(ttft), 1) if ttft else None,
+        "p90_ttft_ms": round(pct(ttft, 0.9), 1) if ttft else None,
+        "p99_ttft_ms": round(pct(ttft, 0.99), 1) if ttft else None,
+        "mean_tpot_ms": round(statistics.mean(tpot), 2) if tpot else None,
+        "median_tpot_ms": round(statistics.median(tpot), 2) if tpot else None,
+        "p99_tpot_ms": round(pct(tpot, 0.99), 2) if tpot else None,
         # per request: its worker, then seconds after the start: sent, first token, end; and its tokens
         "per_request": [[r[0], round(r[1] - t0, 3), round(r[2] - t0, 3), round(r[3] - t0, 3), r[4]] for r in sorted(rows)],
         "tokens_per_100ms": hist,
     }
     os.makedirs(out, exist_ok=True)
     path = os.path.join(out, "batch.json")
-    json.dump(res, open(path, "w"), separators=(",", ":"))
+    with open(path, "w") as fp:
+        json.dump(res, fp, separators=(",", ":"))
+    first = (f"p50 {res['median_ttft_ms']:.0f} ms p90 {res['p90_ttft_ms']:.0f} ms over {len(ttft)} requests"
+             if ttft else "n/a (no requests sent after warm-up)")
+    per_token = f"{res['median_tpot_ms']} ms" if tpot else "n/a"
     print(f"N={n} sustained {res['sustained_tok_s']} tok/s over {w1 - w0:.0f}s window (tokens counted; total {len(stamps)}); "
-          f"TTFT p50 {res['median_ttft_ms']:.0f} ms p90 {res['p90_ttft_ms']:.0f} ms over {len(ttft)} requests; "
-          f"time per token median {res['median_tpot_ms']} ms; {res['requests']} requests")
+          f"TTFT {first}; time per token median {per_token}; {res['requests']} requests")
     print("wrote", path)
 
 
