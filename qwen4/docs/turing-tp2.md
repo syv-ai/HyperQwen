@@ -4,6 +4,9 @@
 [Serving](serving.md) · [Stack](stack.md) · **Turing, two cards** · [Benchmarks](benchmarks.md) ·
 [Tried and rejected](tried-and-rejected.md) · [Turing and Qwen3.8-27B](../../docs/turing.md)
 
+> This track is maintained by its contributors and is not tested by the HyperQwen maintainers, who have no sm_75 card.
+> CI only checks that `series-sm75` still applies to the wheel and that the launcher's arguments are right.
+
 The rest of this track is cut for one 24 GB SM86 card. This page is the same model on two Turing cards (sm_75, tensor
 parallel 2, fp16): a second patch series, `patches/series-sm75`, a launcher, `serve-sm75.sh`, and what it measured.
 All numbers come from one machine (two modified RTX 2080 Ti 22 GB with NVLink, torch 2.14.0+cu130, the wheel the
@@ -47,17 +50,23 @@ kernels do not fit. `series-sm75` is 22 of the patches of `series` that have no 
 | `sm75-fp16-dtype-gates` | QSA backend, attention layer, indexer, `ops/qsa.py` and the hyper-connection parameters accept fp16 on sm_75 (they required bf16); bf16 elsewhere is unchanged |
 | `sm75-qsa-indexer-config` | launch configuration of the indexer kernels that fits 64 KiB of shared memory (the SM86 one needs 160 KiB); no kernel body changes |
 | `sm75-qsa-fp8-tp2` | fp8 KV under TP=2: fp8 query accepted, fp16 output, split-K with one stage and BLOCK_N 32 |
-| `sm75-gdn-replay-state` | the GDN replay ring (`HQ_GDN_REPLAY=1`) is counted in the config-time state page size |
-| `sm75-mtp-draft-head` | `HQ_MTP_VOCAB` head from an fp16 slice of the lm_head (this series has no int8 head op) |
-| `sm75-dflash2-fp16-scale` | the drafter's layer-0 MLP overflows fp16 (0% acceptance); `o_proj` and `down_proj` are scaled by 1/32, which RMSNorm cancels (`HQ_DFLASH_RES_SCALE`) |
-| `sm75-dflash2-draft-subhead` | `HQ_DFLASH_VOCAB`: the drafter's candidates come from a 64k-token subset, rows padded to a multiple of 64 |
+| `sm75-gdn-replay-state` | on sm_75, the GDN replay ring (`HQ_GDN_REPLAY=1`) is counted in the config-time state page size |
+| `sm75-mtp-draft-head` | on sm_75, the `HQ_MTP_VOCAB` head is an fp16 slice of the lm_head (this series has no int8 head op); other GPUs keep the int8 head |
+| `sm75-dflash2-fp16-scale` | the drafter's layer-0 MLP overflows fp16 (0% acceptance); with fp16 drafter weights `o_proj` and `down_proj` are scaled by 1/32, which RMSNorm cancels (`HQ_DFLASH_RES_SCALE` overrides; bf16 is left at 1) |
+| `sm75-dflash2-draft-subhead` | `HQ_DFLASH_VOCAB` (opt-in): the drafter's candidates come from a 64k-token subset, rows padded to a multiple of 64 |
 | `sm75-qsa-indexer-mma` | decode indexer scorer with `mma.sync` through inline PTX (485 to about 90 us per layer at 190K); `HQ_QSA_MMA=0` turns it off |
-| `sm75-attn-window-splitk` | window-aware split-K segments also for short multi-token causal queries (drafter attention 440 to 90 us per layer) |
+| `sm75-attn-window-splitk` | on sm_75, window-aware split-K segments also for short multi-token causal queries (drafter attention 440 to 90 us per layer) |
 | `sm75-topk-topp-triton` | the Triton top-k/top-p sampler is enabled on sm_75 (about 1.5 ms per step when sampling) |
 
 The patches were cut by diffing the vLLM tree before and after each one (the stack's other patches are exported
-from commits on a vLLM checkout); applying the series to the wheel gives the tree the measurements below were made on
-(checked file by file, no differences). The sm_86-only patches (`hc-sm86`, `small-linear`, `gemma-norms`,
+from commits on a vLLM checkout). The measurements below were made on the tree before the review's gating (see
+[Caveats](#caveats)); the gated series changes eight files of it, and a boot of `serve-sm75.sh` from a fresh
+`install-sm75.sh` venv with it was re-measured on December 14 (Swift checkpoint, same flags, one run per cell):
+the same 1,274,524-token KV pool, short math 295 / 500 (greedy) and 290 / 486 (T=0.6), short prose 154 / 270 and
+160 / 253, 32K 188 / 241 (299 while both decode) and 173 / 242 (301), draft acceptance 0.75-0.78 math, 0.26-0.30
+prose, 0.39-0.44 32K, both 32K needles correct greedy and at T=0.6, no NaN; `MODE=mtp` booted and gave 199 / 359 on
+short math with a tool call answered. The earlier Swift numbers of the same cells ([Swift and INT4](#swift-and-int4))
+are within about 5% except two-stream sampled prose (273 then, 253 now; the cell's spread is about that large). The sm_86-only patches (`hc-sm86`, `small-linear`, `gemma-norms`,
 `sampler-topk`, `lm-head-screen*`, `qsa-*-sm86`, `w8a16-triton`, `head-block`, ...) and the ones with 3090-tuned
 constants are not in the series; some of them could be re-tuned for Turing and have not been tried.
 
@@ -91,7 +100,8 @@ sets what the measurements used:
 - `HQ_GDN_GROUP=10` is what makes two 512K sessions fit ([below](#two-sessions-of-512k-tokens)).
 - The engram (n-gram) tables stay in host memory: about 40 GiB of host RSS. Decode did no disk reads in the
   `/proc/<pid>/io` check, so the host needs the memory free.
-- It binds 127.0.0.1; `HOST=0.0.0.0` with `VLLM_API_KEY=<key>` serves other machines.
+- It binds 127.0.0.1; `HOST=0.0.0.0` with `VLLM_API_KEY=<key>` serves other machines. Any other `HOST` than
+  127.0.0.1, `localhost` or `::1` without `VLLM_API_KEY` is refused before anything starts.
 
 Clients: base URL `http://127.0.0.1:8000/v1`, model `qwen4`. The thinking level is
 `chat_template_kwargs.reasoning_effort` (`xhigh`, `high`, `low`, `off`); without it the template says `high`.
@@ -293,24 +303,32 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
   need re-cutting. `apply-sm75.sh` warns when the installed version differs.
 - **fp16 constraints.** Activations and the weights the checkpoint leaves unquantized (router and shared experts, hyper-connection, the GDN a/b projections, the QSA indexer projection, embeddings, lm_head; bf16 in the checkpoint, cast with `--dtype half`) run in fp16; the 4-bit weights (routed experts, and all other linear layers not in that list, including the attention projections) are dequantized to fp16 inside the kernels; the target's KV cache is fp8 (fp16 optional; the drafter's KV is fp16); accumulation precision inside the kernels was not audited. `--kv-cache-dtype bfloat16` is refused on sm_75. fp16 overflows were found in the drafter only (fixed by the
   1/32 scaling); the target model showed no NaN in any run, but the near-tie drift above was not attributed to fp16 specifically.
-- **The kernel configurations are exact for fp16 with (4, 128) indexer heads on compute capability 7.5.** Other shapes,
-  dtypes or GPUs take the old code path, unchanged.
+- **Gating.** Every behaviour change of the `sm75-*` patches is gated, so the two series could be mixed without
+  changing what another GPU runs: on compute capability 7.5 (`sm75-gdn-replay-state`, `sm75-mtp-draft-head`,
+  `sm75-attn-window-splitk`, `sm75-topk-topp-triton`, the split-K stages of `sm75-qsa-fp8-tp2`, the fp8-query output
+  dtype in `ops/qsa.py`), on fp16 (`sm75-dflash2-fp16-scale`, the hyper-connection padding), on fp16 on compute
+  capability 7.5 (the QSA dtype gates; fp16 is still refused elsewhere) or on fp16 with (4, 128) indexer heads on 7.5
+  (`sm75-qsa-indexer-config`, `sm75-qsa-indexer-mma`). `HQ_DFLASH_VOCAB` (`sm75-dflash2-draft-subhead`) is opt-in on
+  any GPU and `serve.sh` does not set it. For bf16 the rewritten checks (dtype tests, `fp8` detected by dtype, the
+  hyper-connection parameters in the model's dtype) are equivalent to the ones they replace. This was read from the
+  code, not run: the maintainers' sm_86 card and anything newer were not used to test it.
 - **The sm_86 optimisations are missing** (HC kernels, small-linear, LM-head screen, w8a16, HiSparse host KV, int8 GDN
   prefill, qsa-prepare). Host-memory KV was not made to work: with `--kv-offloading-size` the KV guard still required GPU-resident KV for the whole
   `max-model-len` (seen on one card in a first bring-up, not retried under TP=2).
 - **Checkpoints.** Only the two W4A16 checkpoints above were run. The Swift speed and looping numbers are from one run
   each at the stated sampling.
 - **Prompts** for the benchmarks are built from the Python source files of the venv (`mkprompts.py`), so they differ
-  slightly with another vLLM tree; the tools write nothing outside `HQ_OUT` (default: the current directory) and the
-  directory of the scripts.
+  slightly with another vLLM tree; the tools write only into `HQ_OUT` and `HQ_PROMPTS` (both default to the current
+  directory), never into the checkout.
 
 ## Benchmarks
 
-`bench/sm75/`, run against a started server (`HQ_URL`, default `http://127.0.0.1:8000`, `HQ_OUT` for result files):
+`bench/sm75/`, run against a started server (`HQ_URL`, default `http://127.0.0.1:8000`; `HQ_OUT` for result files and
+`HQ_PROMPTS` for the 32K prompts, both default to the current directory, `HQ_PROMPTS` to `HQ_OUT` when that is set):
 
 | tool | what it does |
 |---|---|
-| `mkprompts.py` | writes `prompt32k_A.txt` and `prompt32k_B.txt` (two 32K-token prompts with planted facts) from the venv's Python files; needs the server for `/tokenize` |
+| `mkprompts.py` | writes `prompt32k_A.txt` and `prompt32k_B.txt` (two 32K-token prompts with planted facts) into `HQ_PROMPTS` from the venv's Python files; needs the server for `/tokenize`; `matrix.sh`, `quick.sh`, `needle.py` and `interf.py` read them there |
 | `matrix.sh TAG` | the speed matrix: short math and prose, 32K, greedy and T=0.6, 1 and 2 streams (`p5bench.py` is its client) |
 | `quick.sh TAG` | the 32K cells with a fixed seed and the GPU step time (`steps.py`) |
 | `needle.py` | the two 32K needle prompts, checks that the planted facts are in the answer |
@@ -318,6 +336,6 @@ time. 1024 halves the worst stall for +3% in A's TTFT, but single-stream 32K gre
 | `interf.py TAG` | prefill-against-decode interference |
 | `loop.py TAG TEMP [N] [MAXTOK]` | looping and thinking-length check on the 31 prompts of `prompts.py` |
 | `lpcmp.py TAG`, `lpanalyze.py` | greedy logprob runs and their divergence analysis |
-| `soak.py MINUTES` | mixed-length soak with memory sampling |
-| `pc.py TOKENS seq\|conc [SEED]`, `pclib.py` | prefix-cache test: main agent plus subagent |
+| `soak.py MINUTES` | mixed-length soak with memory sampling (`soak-result.json`, `soak-mem.csv` in `HQ_OUT`) |
+| `pc.py TOKENS seq\|conc [SEED]`, `pclib.py` | prefix-cache test: main agent plus subagent (`results-*.json` in `HQ_OUT`) |
 | `idx_check.py`, `attn_test.py`, `topp_test.py` | kernel checks against the reference paths (stop the server first; they use the GPU) |
