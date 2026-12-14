@@ -131,10 +131,10 @@ Settings measured on 12 and 16 GB cards: [Other cards](docs/other-cards.md#two-c
 - **The download was interrupted**: start it again. It keeps the files that are whole.
 - **It stops while starting, short of GPU memory**: something else is using the card, a desktop or another
   process. [What to lower](docs/other-cards.md)
-- **The first start dies without an error**: the container or WSL2 is short of memory. The model keeps a 32 GB
-  table in host memory, not on the card, and with less than 42 GB free the server reads it from the disk
-  instead and says so in its log. `LOW_RAM=1` in front of the line does that on any host.
-  [What it costs](docs/serving.md#the-recipe)
+- **The first start dies without an error**: the container or WSL2 is short of memory. By default the n-gram table
+  reserves 32 GiB of host memory. The launcher normally reads it from disk below 42 GiB free, or below
+  59 GiB with `HQ_MOE_MANAGED=1`. `LOW_RAM=1` requests disk reads on any host.
+  [How to reduce the reservation and what disk reads cost](docs/serving.md#the-recipe)
 - **WSL2**: loading the model from a Windows drive (`/mnt/c`) starved a tester's 32 GB host of memory.
   [What helped](docs/other-cards.md)
 - **Answers are one character repeated**, and the log says `this server does not answer with text`: the

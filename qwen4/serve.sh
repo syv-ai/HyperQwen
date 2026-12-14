@@ -23,7 +23,7 @@
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
 # HQ_UNIQUE_ITEMS (0; 1: a json_schema with uniqueItems is served, not enforced), LOW_RAM (1: the model's n-gram
-# table is read from the disk, for hosts with less than 42 GiB of free memory; unset: by what the host has free),
+# table is read from the disk, 0: in host memory, unset: by the free memory and the host allocations below),
 # NO_CJK (0; 1: the model cannot write Chinese, Japanese or Korean); extra arguments go to `vllm serve`.
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -95,7 +95,7 @@ esac
 # host (6 in a first start, 16 with HOST_KV=11) and the same answers, about 10% slower with one stream and 15-20%
 # with 96, and a long prompt is read a quarter to a third slower (docs/serving.md). LOW_RAM=0 keeps the table in
 # memory. Unset, the disk is taken when the host has less memory free than the table in memory needs with the
-# first start's compile: 42 GiB, HOST_KV and what HOST_CHATS pins.
+# first start's compile, the managed experts, HOST_KV and what HOST_CHATS pins.
 free_gib() {  # the host memory a server can have, in whole GiB; nothing where it cannot be read
   local a lim cur stat cache c=${HQ_CGROUP:-/sys/fs/cgroup}
   a=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' "${HQ_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
@@ -124,6 +124,17 @@ case "${LOW_RAM:-auto}" in
   0|1) ;;
   auto)
     LOW_RAM=0; have=$(free_gib); need=$(( 42 + HOST_KV + chats_gib ))
+    # With the explicit 512 MiB rounding threshold, PyTorch pins about 19.1 GiB for the FP8 table
+    # instead of 32 GiB. Allow 31 GiB including startup when there is no host KV pool.
+    # Torch reads the first defined variable in this order, even when it is empty.
+    alloc=${PYTORCH_CUDA_ALLOC_CONF-${PYTORCH_HIP_ALLOC_CONF-${PYTORCH_ALLOC_CONF-}}}
+    if [[ $HOST_KV == 0 &&
+          ,$alloc, == *,pinned_max_round_threshold_mb:512,* &&
+          $alloc != *pinned_max_round_threshold_mb*pinned_max_round_threshold_mb* ]]; then
+      need=31
+    fi
+    # The host keeps a copy of the routed NVFP4 experts, 16.9 GiB in total across TP ranks.
+    if [[ ${HQ_MOE_MANAGED:-0} == 1 ]]; then need=$(( need + 17 )); fi
     if [ -n "$have" ] && [ "$have" -lt "$need" ]; then
       LOW_RAM=1
       echo "[qwen4] $have GiB of host memory free, and the n-gram table in memory needs $need: it is read from the" \

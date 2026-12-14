@@ -28,6 +28,7 @@ FAILS=0; N=0
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK -u NO_CJK -u HQ_HEAD_BLOCK \
+        -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_HIP_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP -u TOOLS -u TOOL_STRICT -u XG_FAIL PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
         bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
@@ -206,6 +207,53 @@ check "41 GiB free: exit 0" 0 $RC
 has "  the table is read from the disk" "$OUT" " $DISK "
 has "  and the launcher says so, with both numbers" "$OUT" "[qwen4] 41 GiB of host memory free, and the n-gram table in memory needs 42"
 has "  and how to keep it in memory" "$OUT" "LOW_RAM=0"
+# Opting into smaller pinned allocations keeps the table in memory with 31 GiB available.
+printf '%s\n' 'echo "allocator=${PYTORCH_ALLOC_CONF-unset}"' >> "$T/bin/vllm"
+pin=pinned_max_round_threshold_mb:512
+mem 31; auto MODE=conc PYTORCH_ALLOC_CONF="$pin"
+check "smaller pinned allocations at the threshold: exit 0" 0 $RC
+hasnot "31 GiB free with the pinned threshold: in host memory" "$OUT" "$DISK"
+has "  keeps the allocator setting" "$OUT" "allocator=$pin"
+mem 30; auto MODE=conc PYTORCH_ALLOC_CONF="$pin"
+has "30 GiB free with the pinned threshold: from the disk" "$OUT" " $DISK "
+has "  reports the smaller budget" "$OUT" "needs 31"
+mem 120 $((32 * G)) $((G / 2))
+auto MODE=conc PYTORCH_ALLOC_CONF="expandable_segments:True,$pin"
+hasnot "32 GiB cgroup with half a GiB in use and other allocator settings: in host memory" "$OUT" "$DISK"
+has "  preserves all settings" "$OUT" "allocator=expandable_segments:True,$pin"
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+has "the CUDA allocator variable takes precedence" "$OUT" " $DISK "
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_HIP_ALLOC_CONF=
+has "an empty legacy allocator variable also takes precedence" "$OUT" " $DISK "
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HOST_KV=1
+has "a host KV pool keeps its original budget" "$OUT" "needs 43"
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" LOW_RAM=1
+has "an explicit disk request wins" "$OUT" " $DISK "
+for other in "pinned_max_round_threshold_mb:51200" "$pin,pinned_max_round_threshold_mb:65536" "other_$pin"; do
+  auto MODE=conc PYTORCH_ALLOC_CONF="$other"
+  has "no lower estimate for $other" "$OUT" "needs 42"
+done
+# Managed NVFP4 experts keep another 16.9 GiB on the host, shared across the TP ranks.
+for free in 40 42 48 56 58; do
+  mem "$free"; auto MODE=mtp HQ_MOE_MANAGED=1
+  has "$free GiB free with managed experts: from the disk" "$OUT" " $DISK "
+  has "  counts the host copy once" "$OUT" "needs 59"
+done
+mem 59; auto MODE=mtp HQ_MOE_MANAGED=1
+check "managed experts at the threshold" 0 $RC
+hasnot "59 GiB free with managed experts: in host memory" "$OUT" "$DISK"
+auto MODE=mtp HQ_MOE_MANAGED=1 LOW_RAM=1
+has "explicit disk with managed experts" "$OUT" " $DISK "
+mem 120 $((48 * G)) $((G / 2))
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
+has "47 GiB in a cgroup with smaller pinned allocations and managed experts" "$OUT" "needs 48"
+auto MODE=conc HQ_MOE_MANAGED=1 LOW_RAM=0
+hasnot "explicit RAM with managed experts" "$OUT" "$DISK"
+mem 48; auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
+check "smaller pinned allocations with managed experts at the threshold" 0 $RC
+hasnot "48 GiB then keeps the table in memory" "$OUT" "$DISK"
+auto MODE=mtp HQ_MOE_MANAGED=1 HOST_KV=6 HOST_CHATS=4 PYTORCH_ALLOC_CONF="$pin"
+has "managed experts, host KV and chats count together" "$OUT" "needs 67"
 mem 14; auto MODE=conc
 has "14 GiB free, MODE=conc: from the disk" "$OUT" " $DISK "
 mem 50; auto MODE=conc HOST_KV=11
