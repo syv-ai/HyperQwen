@@ -16,7 +16,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var is a link)
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
-printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\necho "allocator=${PYTORCH_ALLOC_CONF-unset}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 # qwen3.8/xgrammar/check.py as a venv with the source build answers it; XG_FAIL=1: the released xgrammar
 mkdir -p "$T/co/qwen3.8/xgrammar"
@@ -28,6 +28,7 @@ FAILS=0; N=0
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK -u NO_CJK -u HQ_HEAD_BLOCK \
+        -u PYTORCH_CUDA_ALLOC_CONF -u PYTORCH_HIP_ALLOC_CONF -u PYTORCH_ALLOC_CONF -u HQ_MOE_MANAGED \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP -u TOOLS -u TOOL_STRICT -u XG_FAIL PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
         bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
@@ -206,6 +207,33 @@ check "41 GiB free: exit 0" 0 $RC
 has "  the table is read from the disk" "$OUT" " $DISK "
 has "  and the launcher says so, with both numbers" "$OUT" "[qwen4] 41 GiB of host memory free, and the n-gram table in memory needs 42"
 has "  and how to keep it in memory" "$OUT" "LOW_RAM=0"
+# Opting into smaller pinned allocations keeps the table in memory with 31 GiB available.
+pin=pinned_max_round_threshold_mb:512
+mem 31; auto MODE=conc PYTORCH_ALLOC_CONF="$pin"
+check "smaller pinned allocations at the threshold: exit 0" 0 $RC
+hasnot "31 GiB free with the pinned threshold: in host memory" "$OUT" "$DISK"
+has "  keeps the allocator setting" "$OUT" "allocator=$pin"
+mem 30; auto MODE=conc PYTORCH_ALLOC_CONF="$pin"
+has "30 GiB free with the pinned threshold: from the disk" "$OUT" " $DISK "
+has "  reports the smaller budget" "$OUT" "needs 31"
+mem 120 $((32 * G)) $((G / 2))
+auto MODE=conc PYTORCH_ALLOC_CONF="expandable_segments:True,$pin"
+hasnot "32 GiB cgroup with half a GiB in use and other allocator settings: in host memory" "$OUT" "$DISK"
+has "  preserves all settings" "$OUT" "allocator=expandable_segments:True,$pin"
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+has "the CUDA allocator variable takes precedence" "$OUT" " $DISK "
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_HIP_ALLOC_CONF=
+has "an empty legacy allocator variable also takes precedence" "$OUT" " $DISK "
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
+has "managed experts keep the original budget" "$OUT" "needs 42"
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HOST_KV=1
+has "a host KV pool keeps its original budget" "$OUT" "needs 43"
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" LOW_RAM=1
+has "an explicit disk request wins" "$OUT" " $DISK "
+for other in "pinned_max_round_threshold_mb:51200" "$pin,pinned_max_round_threshold_mb:65536" "other_$pin"; do
+  auto MODE=conc PYTORCH_ALLOC_CONF="$other"
+  has "no lower estimate for $other" "$OUT" "needs 42"
+done
 mem 14; auto MODE=conc
 has "14 GiB free, MODE=conc: from the disk" "$OUT" " $DISK "
 mem 50; auto MODE=conc HOST_KV=11

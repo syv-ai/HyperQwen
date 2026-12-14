@@ -224,12 +224,12 @@ What the recipe sets, and why:
   to a full KV cache.
 - `HQ_HC_INT8=1 HQ_EMBED_HOST=1`. int8 HC weights, and the NVFP4 embedding in pinned host memory.
 - `LOW_RAM` (unset: by the host's free memory). The engine keeps the model's n-gram table in pinned host memory,
-  32 GiB, which makes a server 36.5 GiB of the host (48.5 with `HOST_KV=11`). `LOW_RAM=1` passes
-  `--engram-config.disk_offload=true`: the rows a step needs are read from the checkpoint's file, and the server
-  takes 4.5 GiB (5.8 in a first start, which compiles; 15.4 with `HOST_KV=11`). Unset, `serve.sh` takes the disk
-  when `MemAvailable`, or what a container's memory limit leaves, is below 42 GiB plus `HOST_KV`, and says so in
-  one line; `LOW_RAM=0` keeps the table in memory. The answers do not change: the gate's prompts give the same
-  tokens and log-probs to the last digit as the server with the table in memory, QA is 65/65, and a 300k-token
+  reserving 32 GiB with the default allocator. A server then uses 36.5 GiB of host memory (48.5 with
+  `HOST_KV=11`). `LOW_RAM=1` passes `--engram-config.disk_offload=true` to read the rows each step needs
+  from the checkpoint file. This takes 4.5 GiB (5.8 during first-start compilation, 15.4 with `HOST_KV=11`).
+  In auto mode, `serve.sh` selects disk reads and logs that choice when `MemAvailable` or the free memory
+  within the container is below the budget, normally 42 GiB plus `HOST_KV`. `LOW_RAM=0` keeps the table in
+  memory. With either setting the gate's prompts give identical tokens and log-probs, QA is 65/65, and a 300k-token
   request returns the same 191 tokens. On the 3090 box (the checkpoint on an NVMe SSD), with the container held
   to the free memory of a smaller host:
 
@@ -245,6 +245,18 @@ What the recipe sets, and why:
   free, so that the page cache holds the file, one stream costs the same (207-210 tok/s on prose against 228 in
   the same minutes), 96 streams lose 14-15%, and the 300k-token prompt starts to answer after 75 s. A slower disk
   than an NVMe SSD was not measured.
+
+  To keep the table in memory with less free RAM on the Qwen4 PyTorch 2.14 stack, set
+  `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:512` and leave `LOW_RAM` unset. PyTorch then skips
+  power-of-two rounding for pinned allocations larger than 512 MiB. On two 12 GB RTX 3060 cards with TP2,
+  this reduced shared host memory during generation from 32.31 to 19.38 GiB with the same FP8 table.
+  The launcher uses a 31 GiB free-memory budget for this setting, including startup headroom. It keeps
+  the usual budget with `HQ_MOE_MANAGED=1` or `HOST_KV`, which also use host memory.
+
+  With other allocator options, add `pinned_max_round_threshold_mb:512` once as a comma-separated entry.
+  PyTorch reads the first defined variable in the order `PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_HIP_ALLOC_CONF`,
+  `PYTORCH_ALLOC_CONF`. The launcher leaves all three untouched. `LOW_RAM=0` and `LOW_RAM=1` still override
+  the automatic choice. A 32 GiB machine may have less than 31 GiB free after the OS and other processes.
 - `HQ_LM_SCREEN=1`. Vocabulary-sharded target heads use the normal tensor-parallel logits processor.
   An unsharded head reads a 4-bit plane of itself first and rescores only the rows that can reach
   the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from

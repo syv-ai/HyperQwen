@@ -124,6 +124,15 @@ case "${LOW_RAM:-auto}" in
   0|1) ;;
   auto)
     LOW_RAM=0; have=$(free_gib); need=$(( 42 + HOST_KV + chats_gib ))
+    # With the explicit 512 MiB rounding threshold, PyTorch pins about 19.1 GiB for the FP8 table
+    # instead of 32 GiB. Keep 31 GiB for the server including startup. Leave other host pools alone.
+    # Torch reads the first defined variable in this order, even when it is empty.
+    alloc=${PYTORCH_CUDA_ALLOC_CONF-${PYTORCH_HIP_ALLOC_CONF-${PYTORCH_ALLOC_CONF-}}}
+    if [[ $HOST_KV == 0 && ${HQ_MOE_MANAGED:-0} == 0 &&
+          ,$alloc, == *,pinned_max_round_threshold_mb:512,* &&
+          $alloc != *pinned_max_round_threshold_mb*pinned_max_round_threshold_mb* ]]; then
+      need=31
+    fi
     if [ -n "$have" ] && [ "$have" -lt "$need" ]; then
       LOW_RAM=1
       echo "[qwen4] $have GiB of host memory free, and the n-gram table in memory needs $need: it is read from the" \
