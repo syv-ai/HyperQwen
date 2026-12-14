@@ -2,7 +2,7 @@ Triton lowers tl.dot to CUDA-core FMA on Turing, so the decode indexer scorer wa
 tokens. For fp16, 4x128 heads on sm_75 the decode scorer is a second kernel that issues mma.sync.m16n8k8
 (fp16 in, fp32 accumulate) through inline PTX, one warp per 16 keys, with the query columns of 1..8 decode tokens as
 the MMA's N dimension. About 90 us per layer at 190K, exact against the old kernel for decode query lengths 1 to 8
-(bench/p7 idx_check). HQ_QSA_MMA=0 selects the old kernel.
+(qwen4/bench/sm75/idx_check.py). HQ_QSA_MMA=0 selects the old kernel.
 
 Kind: feature
 What: tensor-core (mma.sync) decode indexer scorer for sm_75

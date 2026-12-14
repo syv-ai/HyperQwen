@@ -5,10 +5,12 @@ parameters all required bf16.
 On sm_75 with fp16 activations: the QSA backend lists float16 among its dtypes; the attention layer, the indexer
 and attend() accept fp16 (an fp16 KV cache, or fp8 E4M3 / uint8, is the storage; cache_dtype=bfloat16 is refused on
 sm_75); the indexer's key cache defaults to fp16; the fused QSA prepare kernel is off; ops/qsa.py detects an fp8
-cache by dtype (float8_e4m3fn / uint8) instead of "not bf16", allocates its output in the query's dtype and warms up
-with the cache's dtype. The hyper-connection weights take the model's dtype instead of a fixed bf16
-(model.py, mtp.py), and load_hyperconnection_padding() zeroes the GEMM-alignment rows the loader leaves behind.
-bf16 behaviour on other GPUs is unchanged. Without it the model does not load in fp16.
+cache by dtype (float8_e4m3fn / uint8) instead of "not bf16", and its sparse-attention output and warmup use the
+activation dtype (the query's, or for an fp8 query fp16 on sm_75 and bf16 elsewhere, as before). The
+hyper-connection weights take the model's dtype instead of a fixed bf16 (model.py, mtp.py), and
+load_hyperconnection_padding() zeroes the GEMM-alignment rows the loader leaves behind in fp16 weights.
+fp16 is refused on every GPU but sm_75 (as before), and for bf16 every check and allocation is the one it replaces,
+on every GPU. Without it the model does not load in fp16.
 
 Kind: feature
 What: fp16 on sm_75: QSA / indexer / hyper-connection dtype gates
@@ -21,7 +23,7 @@ Retires-when: upstreamed or bf16 tensor cores
 diff --git a/models/qwen4_exp/nvidia/hyperconnection.py b/models/qwen4_exp/nvidia/hyperconnection.py
 --- a/models/qwen4_exp/nvidia/hyperconnection.py
 +++ b/models/qwen4_exp/nvidia/hyperconnection.py
-@@ -299,4 +299,18 @@ __all__ = [
+@@ -299,4 +299,20 @@ __all__ = [
      "GatedSharedMoEOutput",
      "GroupedGemmaRMSNorm",
      "HyperConnectionConfig",
@@ -32,11 +34,13 @@ diff --git a/models/qwen4_exp/nvidia/hyperconnection.py b/models/qwen4_exp/nvidi
 +def load_hyperconnection_padding(model: nn.Module) -> None:
 +    # The checkpoint contains the down and injection projections. The final
 +    # shard exists solely to align the runtime GEMM to a multiple of 16 rows;
-+    # keep those padding rows zeroed.
++    # keep those padding rows zeroed. HyperQwen sm75: fp16 weights only (Turing); bf16 is left as it was.
 +    for module in model.modules():
 +        if isinstance(module, GatedResidual) and module.pad_size:
 +            projection = module.input_mix_weight_down_block_inject
 +            weight = projection.weight
++            if weight.dtype != torch.float16:
++                continue
 +            with torch.no_grad():
 +                weight[weight.shape[0] - module.pad_size:].zero_()
 +
@@ -121,7 +125,20 @@ diff --git a/models/qwen4_exp/nvidia/mtp.py b/models/qwen4_exp/nvidia/mtp.py
 diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qsa.py
 --- a/models/qwen4_exp/nvidia/ops/qsa.py
 +++ b/models/qwen4_exp/nvidia/ops/qsa.py
-@@ -772,7 +772,7 @@ def qsa_sparse_paged_attention(
+@@ -61,6 +61,12 @@ def _maybe_dequant(tile):
+         return tile
+ 
+ 
++@lru_cache(maxsize=1)
++def _is_sm75() -> bool:
++    """True on sm_75 (Turing), where the model runs in fp16 (HyperQwen sm75)."""
++    return current_platform.get_device_capability() == (7, 5)
++
++
+ @lru_cache(maxsize=1)
+ def _is_sm80() -> bool:
+     """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
+@@ -772,7 +778,7 @@ def qsa_sparse_paged_attention(
      head_dim = q.shape[2]
      assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
      assert k_cache.dtype == v_cache.dtype
@@ -130,7 +147,7 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
      if is_fp8:
          assert k_scale is not None and v_scale is not None
          # Host pre-multiply: fold the K dequant scale into the attention scale
-@@ -791,7 +791,7 @@ def qsa_sparse_paged_attention(
+@@ -791,7 +797,7 @@ def qsa_sparse_paged_attention(
              assert k_cache.dtype == torch.float8_e4m3fn
              assert q.dtype == torch.float8_e4m3fn
      else:
@@ -139,20 +156,23 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
          softmax_scale = head_dim**-0.5
          output_scale = 1.0
      assert indices.dtype == block_table.dtype == torch.int32
-@@ -804,10 +804,10 @@ def qsa_sparse_paged_attention(
+@@ -803,11 +809,13 @@ def qsa_sparse_paged_attention(
+     assert indices.stride(1) == block_table.stride(1) == 1
      assert token_to_req.stride(0) == 1
  
++    # The output is in the activation dtype (the query's; for an fp8 query bf16, fp16 on sm_75: HyperQwen sm75).
++    out_dtype = q.dtype if not is_fp8 else (torch.float16 if _is_sm75() else torch.bfloat16)
      if out is None:
 -        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-+        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
++        out = torch.empty(q.shape, dtype=out_dtype, device=q.device)
      if out.shape != q.shape:
          raise ValueError("QSA sparse output must match its query")
 -    assert out.dtype == torch.bfloat16 and out.device == q.device
-+    assert out.dtype == q.dtype and out.device == q.device
++    assert out.dtype == out_dtype and out.device == q.device
      assert out.stride(2) == 1
      assert output_gate.is_contiguous()
      output_gate_view = output_gate.view_as(q)
-@@ -868,7 +868,7 @@ def _qsa_sparse_paged_splitk(
+@@ -868,7 +876,7 @@ def _qsa_sparse_paged_splitk(
      valid_counts: torch.Tensor | None,
  ) -> torch.Tensor:
      """The split-K kernel (and merge) at _select_config's config."""
@@ -161,7 +181,7 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
      group_size = q.shape[1] // k_cache.shape[2]
      block_m = triton.next_power_of_2(group_size)
      physical_indices = valid_counts is not None
-@@ -1028,7 +1028,7 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1028,7 +1036,7 @@ def warmup_qsa_sparse_paged_attention(
      num_rows = 16
      num_requests = 16
      q_ptr = TritonWarmupTensor(
@@ -170,17 +190,20 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
          shape=(num_rows, num_query_heads, head_dim),
      )
      k_cache_ptr = TritonWarmupTensor(
-@@ -1057,11 +1057,11 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1056,12 +1064,14 @@ def warmup_qsa_sparse_paged_attention(
+         strides=tuple(block_table.stride()),
      )
      token_to_req_ptr = TritonWarmupTensor(torch.int32)
++    # Output and gate in the activation dtype (the cache's; under an fp8 cache bf16, fp16 on sm_75: HyperQwen sm75).
++    act_dtype = key_cache.dtype if not is_fp8 else (torch.float16 if _is_sm75() else torch.bfloat16)
      output_ptr = TritonWarmupTensor(
 -        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
-+        key_cache.dtype if not is_fp8 else fp8_dtype, shape=(num_rows, num_query_heads, head_dim)
++        act_dtype, shape=(num_rows, num_query_heads, head_dim)
      )
      # The output gate is mandatory at runtime; warm the gated specialization.
      output_gate_ptr = TritonWarmupTensor(
 -        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
-+        key_cache.dtype if not is_fp8 else fp8_dtype, shape=(num_rows, num_query_heads, head_dim)
++        act_dtype, shape=(num_rows, num_query_heads, head_dim)
      )
      head_stride = head_dim
      row_stride = num_query_heads * head_dim
@@ -196,24 +219,24 @@ diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
      # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
      # with the layer's per-tensor scales and dequantized on load inside the QSA
      # Triton kernel.
-@@ -674,13 +674,13 @@ class Qwen4ExpQSAImpl(
+@@ -674,13 +674,14 @@ class Qwen4ExpQSAImpl(
              # other host-scale backends; folded into the kernel's scales.
              k_scale = layer._k_scale_float
              v_scale = layer._v_scale_float
--        if query.dtype != layer.q_dtype or key_cache.dtype not in (
++        # HyperQwen sm75: activation_dtype is bf16 except fp16 on sm_75 (__init__ refuses anything else).
+         if query.dtype != layer.q_dtype or key_cache.dtype not in (
 -            torch.bfloat16,
-+        if query.dtype not in (torch.bfloat16, torch.float16) or key_cache.dtype not in (
-+            query.dtype,
++            layer.activation_dtype,
              torch.float8_e4m3fn,
              torch.uint8,
          ):
              raise NotImplementedError(
 -                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
-+                "Qwen4Exp QSA requires Q and K/V to share a dtype, or FP8-e4m3 Q and K/V"
++                "Qwen4Exp QSA requires BF16 (FP16 on SM75) Q and K/V, or FP8-e4m3 Q and K/V"
              )
  
          from .ops.qsa import qsa_sparse_paged_attention
-@@ -724,8 +724,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -724,8 +725,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          model_config = vllm_config.model_config
          if cache_config is None:
              raise ValueError("Qwen4Exp QSA requires a paged KV cache")
@@ -231,7 +254,7 @@ diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
          if cache_config.cache_dtype == "nvfp4":
              architecture = model_config.architecture
              speculative_config = vllm_config.speculative_config
-@@ -842,12 +849,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -842,12 +850,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              self.kv_cache_dtype, model_config
          )
          # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
@@ -249,7 +272,7 @@ diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
              )
          self.kv_sharing_target_layer_name = None
          self.kv_cache = torch.tensor([])
-@@ -887,7 +897,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -887,7 +898,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          self.q_dtype = (
              torch.float8_e4m3fn
              if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
@@ -258,7 +281,7 @@ diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
          )
          self.flashinfer_qsa_supported = (
              index_group is None
-@@ -906,7 +916,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -906,7 +917,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          # them take the separate kernels. The fused writer receives an fp8
          # pointer, which Triton cannot lower below sm_89.
          self.use_fused_qsa_prepare = (

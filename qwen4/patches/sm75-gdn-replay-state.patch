@@ -1,8 +1,8 @@
 With HQ_GDN_REPLAY=1 and speculative decoding, the GDN layer appends the replay ring (gdn-spec-replay,
 hq_gdn_replay.ring_shapes) to its recurrent state. The model's config-time state dtype and shape functions did not
 include the ring, so the page size computed at config time was too small for the padded page. They now add the
-ring's dtypes and shapes when _hq_replay_cfg() holds (env on, a speculative config with tokens, replayssm off).
-Unset, nothing changes.
+ring's dtypes and shapes when _hq_replay_cfg() holds (env on, compute capability 7.5, a speculative config with
+tokens, replayssm off). On other GPUs (where serve.sh also sets HQ_GDN_REPLAY=1) and with it unset, nothing changes.
 
 Kind: fix
 What: GDN spec-replay ring in the config-time state dtype and shape
@@ -15,16 +15,20 @@ Retires-when: gdn-spec-replay carrying its own config hooks
 diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
 --- a/models/qwen4_exp/nvidia/model.py
 +++ b/models/qwen4_exp/nvidia/model.py
-@@ -822,6 +822,18 @@ class Qwen4ExpModel(nn.Module):
+@@ -822,6 +822,22 @@ class Qwen4ExpModel(nn.Module):
          return loaded
  
  
 +def _hq_replay_cfg(vllm_config) -> bool:
++    # HyperQwen sm75: only on sm_75 (Turing); every other GPU keeps the config-time state of the series.
 +    import os
++
++    from vllm.platforms import current_platform
 +
 +    sc = vllm_config.speculative_config
 +    return (
 +        os.environ.get("HQ_GDN_REPLAY", "0") == "1"
++        and current_platform.get_device_capability() == (7, 5)
 +        and sc is not None
 +        and sc.num_speculative_tokens > 0
 +        and not vllm_config.cache_config.use_replayssm
@@ -34,7 +38,7 @@ diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
  def _hq_packed_block_size(cls, vllm_config, attn_page_size_1_token, mamba_page_size, alignment):
      import os
      b = int(os.environ.get("HQ_ATTN_BLOCK", "0"))
-@@ -1011,12 +1023,15 @@ class Qwen4ExpForCausalLM(
+@@ -1011,12 +1027,15 @@ class Qwen4ExpForCausalLM(
      def get_gdn_mamba_state_dtype_from_config(
          cls, vllm_config: VllmConfig
      ) -> tuple[torch.dtype, ...]:
@@ -51,7 +55,7 @@ diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
  
      @classmethod
      def get_gdn_mamba_state_shape_from_config(
-@@ -1031,7 +1046,7 @@ class Qwen4ExpForCausalLM(
+@@ -1031,7 +1050,7 @@ class Qwen4ExpForCausalLM(
              else 0
          )
          cache_config = vllm_config.cache_config
@@ -60,7 +64,7 @@ diff --git a/models/qwen4_exp/nvidia/model.py b/models/qwen4_exp/nvidia/model.py
              tp_size,
              hf_config.linear_num_key_heads,
              hf_config.linear_num_value_heads,
-@@ -1041,6 +1056,18 @@ class Qwen4ExpForCausalLM(
+@@ -1041,6 +1060,18 @@ class Qwen4ExpForCausalLM(
              num_spec,
              cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
          )

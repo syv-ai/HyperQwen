@@ -1,10 +1,10 @@
-With --kv-cache-dtype fp8 and TP=2 the sparse attention is called with an fp8 E4M3 query: attend() accepts it, the
-output of the sparse kernel is allocated in fp16 for an fp8 / uint8 query, and the split-K kernel runs one pipeline
-stage with BLOCK_N capped at 32 on sm_75 (two stages of 64-wide tiles need 72 KiB of shared memory, the limit is
-64 KiB). Both split-K launches pass num_stages from the new _splitk_stages(), which is 2 everywhere else.
+With --kv-cache-dtype fp8 (TP=2 on two 2080 Ti) the sparse attention's split-K kernel runs one pipeline stage with
+BLOCK_N capped at 32 on sm_75 (two stages of 64-wide tiles need 72 KiB of shared memory, the limit is 64 KiB). Both
+split-K launches pass num_stages from the new _splitk_stages(), which is 2 everywhere else, and the BLOCK_N cap only
+applies when it is 1. The fp8 query and the fp16 output it writes are handled by sm75-fp16-dtype-gates.
 
 Kind: feature
-What: fp8-KV sparse attention on sm_75 under TP=2 (query dtype, split-K stages)
+What: fp8-KV sparse attention on sm_75: split-K stages and tile width that fit 64 KiB
 Upstream: none
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
 Retires-when: a general shared-memory-aware config
@@ -25,9 +25,9 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
 +
 +
  @lru_cache(maxsize=1)
- def _is_sm80() -> bool:
-     """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
-@@ -704,6 +710,9 @@ def _select_config(
+ def _is_sm75() -> bool:
+     """True on sm_75 (Turing), where the model runs in fp16 (HyperQwen sm75)."""
+@@ -710,6 +716,9 @@ def _select_config(
          # Wider tiles measured faster for the byte-decode path on A100;
          # unmeasured on sm_86, which keeps the table's tiles.
          BLOCK_N, num_warps = 128, 4
@@ -37,27 +37,7 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
      num_tiles = triton.cdiv(num_columns, BLOCK_N)
      # Never more splits than tiles, never empty.
      num_splits = min(target_splits, num_tiles)
-@@ -804,10 +813,17 @@ def qsa_sparse_paged_attention(
-     assert token_to_req.stride(0) == 1
- 
-     if out is None:
--        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-+        out = torch.empty(
-+            q.shape,
-+            dtype=torch.float16 if q.dtype == torch.uint8 else q.dtype,
-+            device=q.device,
-+        )
-     if out.shape != q.shape:
-         raise ValueError("QSA sparse output must match its query")
--    assert out.dtype == q.dtype and out.device == q.device
-+    assert out.device == q.device
-+    assert out.dtype == q.dtype or (
-+        q.dtype == torch.uint8 and out.dtype in (torch.bfloat16, torch.float16)
-+    )
-     assert out.stride(2) == 1
-     assert output_gate.is_contiguous()
-     output_gate_view = output_gate.view_as(q)
-@@ -952,7 +968,7 @@ def _qsa_sparse_paged_splitk(
+@@ -960,7 +969,7 @@ def _qsa_sparse_paged_splitk(
          if physical_indices
          else 0,
          num_warps=partial_warps,
@@ -66,7 +46,7 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
          launch_pdl=use_pdl,
      )
      if num_splits == 1:
-@@ -1129,7 +1145,7 @@ def warmup_qsa_sparse_paged_attention(
+@@ -1139,7 +1148,7 @@ def warmup_qsa_sparse_paged_attention(
              if physical_indices
              else 0,
              num_warps=warps,
@@ -75,19 +55,3 @@ diff --git a/models/qwen4_exp/nvidia/ops/qsa.py b/models/qwen4_exp/nvidia/ops/qs
              launch_pdl=use_pdl,
              grid=(num_rows, num_kv_heads, num_splits),
          )
-diff --git a/models/qwen4_exp/nvidia/qsa.py b/models/qwen4_exp/nvidia/qsa.py
---- a/models/qwen4_exp/nvidia/qsa.py
-+++ b/models/qwen4_exp/nvidia/qsa.py
-@@ -674,7 +674,11 @@ class Qwen4ExpQSAImpl(
-             # other host-scale backends; folded into the kernel's scales.
-             k_scale = layer._k_scale_float
-             v_scale = layer._v_scale_float
--        if query.dtype not in (torch.bfloat16, torch.float16) or key_cache.dtype not in (
-+        if query.dtype not in (
-+            torch.bfloat16,
-+            torch.float16,
-+            torch.float8_e4m3fn,
-+        ) or key_cache.dtype not in (
-             query.dtype,
-             torch.float8_e4m3fn,
-             torch.uint8,

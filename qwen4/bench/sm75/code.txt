@@ -1,1 +1,0 @@
-Write a complete Python module implementing an LRU cache class with get, put, and a thread-safe wrapper, plus unit tests using pytest. Include type hints and docstrings.

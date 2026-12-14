@@ -3,7 +3,8 @@ data/mtp_vocab64k.pt). The drafter shares the TP-sharded lm_head, and its full-v
 per GPU per draft step. Each rank keeps an fp16 copy of its balanced share of the subset's rows (assembled once with
 a sum all-reduce), takes top-k over them and merges the per-rank top-k like get_top_k_tokens. The rows are padded to a
 multiple of 64 and the logits sliced back: an odd row count made cuBLAS pick an align1 kernel (429 us against
-243 us in the server). Unset, the full head is used. Verification still uses the full target head.
+243 us in the server). Opt-in on any GPU: unset (the default, and what serve.sh does), the full head is used. Verification still uses the
+full target head.
 
 Kind: feature
 What: HQ_DFLASH_VOCAB: DFlash2 candidate head over a 64k-token subset
@@ -16,7 +17,7 @@ Retires-when: upstreamed
 diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
 --- a/model_executor/models/qwen3_dflash2.py
 +++ b/model_executor/models/qwen3_dflash2.py
-@@ -581,12 +581,82 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+@@ -591,12 +591,82 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
              soft_cap=softcap if softcap > 0 else None,
          )
  
