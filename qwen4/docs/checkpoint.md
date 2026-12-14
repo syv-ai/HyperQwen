@@ -56,6 +56,11 @@ and the files without routed experts are hard-linked:
 
     python qwen4/scripts/int4_experts.py /models/q4-sm86-v2m GPTQ_DIR /models/q4-sm86-v2m-int4
 
+On the 3090 with g128 experts, the card holds 1.45 GB less at the same `KVM` and QA gives 64/65 (NVFP4: 65/65).
+Speed is NVFP4's within the box's noise: `MODE=conc` 2,825 to 2,947 tok/s at 96 streams, `MODE=mtp` prose 231,
+math 401 and code 392 tok/s. Given to the KV cache (`KVM=3900000000` in `MODE=conc`), the saved memory holds 182,044
+tokens instead of 121,344.
+
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
     HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &
