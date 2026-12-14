@@ -90,6 +90,7 @@ re-export and may be edited; the hunks may not.
 | qsa-indexer-fp8-sm86 | PR #519: with `--attention-config '{"indexer_kv_dtype":"fp8"}'` the QSA indexer's key cache is float8_e4m3fn on sm_86 as well, half the index's memory on the card and in the host tier; the selection kernels decode E4M3 in software. Off unless asked for |
 | marlin-moe-w13-scales | fix for stock vLLM: the Marlin MoE path of GPTQ, AWQ and other int-weight experts permuted w13's group scales with K taken as the intermediate partition instead of the hidden size, so a partition no larger than the group (TP=4 at group 128 on Qwen4) got the single-group permutation and wrong expert output. CPU test: `bench/test_marlin_moe_scales.py` | none |
 | moe-int4-experts | routed experts in ModelOpt `INT4_PB_WO`: symmetric int4, one bf16 scale per 128 or 64 input columns, on Marlin WNA16 (the INT8_PB_WO MoE method, now parametric in the bit width). From a GPTQ checkpoint with `scripts/int4_experts.py`, see [Checkpoint](checkpoint.md). `moe-managed` places them too | none |
+| hisparse-resident-import-cap | caps uncached post-import tail pages in `HiSparseResidentManager.get_num_blocks_to_allocate` when `apply_admission_cap=True`, preventing scheduler livelock on partial `HOST_CHATS` hits with a long uncached tail | always on |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
