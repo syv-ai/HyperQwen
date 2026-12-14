@@ -44,6 +44,10 @@ case "$HOST_KV" in
   ''|*[!0-9]*) echo "HOST_KV=$HOST_KV: whole GiB of host memory for the KV cache (0: off)" >&2; exit 2 ;;
 esac
 HOST_KV=$((10#$HOST_KV))
+# Resolve both ways of enabling images before MODE=agent sets its context and KV budget.
+case "${VISION:-0}" in 0|1) ;; *) echo "VISION=$VISION: 1 = images, 0 = text only" >&2; exit 2 ;; esac
+vision=${VISION:-0}
+for a in "$@"; do [ "$a" != --no-language-model-only ] || vision=1; done
 # MODE=agent: one coding agent or chat app (Hermes, Cline, Open WebUI). Such a client sends its tools and the whole
 # conversation with every request and asks for tens of thousands of tokens of context, where the modes ship with
 # 4,096 for speed. It is MODE=mtp with requests of up to 98,304 tokens, one at a time, and prefix caching, so that
@@ -53,7 +57,7 @@ HOST_KV=$((10#$HOST_KV))
 if [ "$MODE" = agent ]; then
   MODE=mtp
   if [ "$HOST_KV" -gt 0 ]; then :
-  elif [ "${VISION:-0}" = 1 ]; then MML=${MML:-32768}; SEQS=${SEQS:-1}; KVM=${KVM:-1000000000}
+  elif [ "$vision" = 1 ]; then MML=${MML:-32768}; SEQS=${SEQS:-1}; KVM=${KVM:-1000000000}
   else MML=${MML:-98304}; SEQS=${SEQS:-1}; KVM=${KVM:-2200000000}; fi
   set -- --enable-prefix-caching "$@"
 fi
@@ -201,9 +205,6 @@ common=(--served-model-name qwen4 --trust-remote-code --reasoning-parser qwen4
 # 999 images (VISION_IMAGES caps them).
 # The tower is built whether or not the checkpoint has its weights, and a quantized model's loader does not report
 # weights it never got: a checkpoint without them is refused. --no-language-model-only at the end counts as VISION=1.
-case "${VISION:-0}" in 0|1) ;; *) echo "VISION=$VISION: 1 = images, 0 = text only" >&2; exit 2 ;; esac
-vision=${VISION:-0}
-for a in "$@"; do [ "$a" != --no-language-model-only ] || vision=1; done
 if [ "$vision" = 1 ]; then
   case "${VISION_IMAGES:-1}" in ''|0*|*[!0-9]*) echo "VISION_IMAGES=$VISION_IMAGES: images a request, from 1 up" >&2; exit 2 ;; esac
   case "${VISION_MAX_PIXELS:-2097152}" in
