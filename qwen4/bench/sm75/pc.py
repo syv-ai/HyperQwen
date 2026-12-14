@@ -1,5 +1,5 @@
-# usage: pc.py TARGET_TOKENS MODE(seq|conc) [SEED] [cold]   -> results-<T>-<mode>-<seed>.json
-import sys,json,time,threading,random
+# usage: pc.py TARGET_TOKENS MODE(seq|conc) [SEED] [cold]   -> $HQ_OUT/results-<T>-<mode>-<seed>.json (default: the current directory)
+import sys,json,time,threading,random,os
 from pclib import *
 T=int(sys.argv[1]);MODE=sys.argv[2];SEED=int(sys.argv[3]) if len(sys.argv)>3 else 1;DOCOLD=len(sys.argv)>4 and sys.argv[4]=="cold"
 R={"target":T,"mode":MODE,"seed":SEED,"req":[]}
@@ -70,4 +70,5 @@ r3,a3,p3,g3=chat(m3,max_tokens=500,tag="main3_after_B");rec(r3)
 if DOCOLD:
     mc=copy.deepcopy(mB);mc[0]["content"]+=" [cold-variant]"
     rc,ac,_,_=chat(mc,max_tokens=800,tag="main2_cold_reference");rec(rc,{"needle_found":code in ((ac.get("content") or "")+(ac.get("reasoning") or "")),"out_head":(ac.get("content") or "")[:150]})
-json.dump(R,open("results-%d-%s-%d.json"%(T,MODE,SEED),"w"),indent=1)
+OUT=os.environ.get("HQ_OUT",".");os.makedirs(OUT,exist_ok=True)
+json.dump(R,open(os.path.join(OUT,"results-%d-%s-%d.json"%(T,MODE,SEED)),"w"),indent=1)

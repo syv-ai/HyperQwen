@@ -9,4 +9,5 @@ for p in sel:
     L=r["choices"][0]["logprobs"]["content"]
     out.append(dict(id=p[0],toks=[x["token"] for x in L],lp=[x["logprob"] for x in L],top=[[(t["token"],t["logprob"]) for t in x["top_logprobs"]] for x in L]))
     print(p[0],len(L),flush=True)
+os.makedirs(os.environ.get("HQ_OUT","."),exist_ok=True)
 json.dump(out,open(os.path.join(os.environ.get("HQ_OUT","."),f"lp-{tag}.json"),"w"))

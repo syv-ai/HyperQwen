@@ -1,7 +1,9 @@
 # usage: soak.py MINUTES  -- 2 concurrent clients, mixed short/32K/100K prompts (distinct, needle each), thinking xhigh, sampled.
 # Also samples nvidia-smi memory and host RSS of vllm processes every 30 s into soak-mem.csv. Writes soak-result.json.
+# Both go to $HQ_OUT (default: the current directory).
 import sys,json,time,threading,urllib.request,glob,random,subprocess,os,re
-URL=os.environ.get("HQ_URL","http://127.0.0.1:8000");MIN=float(sys.argv[1]);HERE=os.path.dirname(os.path.abspath(__file__))
+URL=os.environ.get("HQ_URL","http://127.0.0.1:8000");MIN=float(sys.argv[1])
+OUT=os.environ.get("HQ_OUT",".");os.makedirs(OUT,exist_ok=True)
 def post(path,b,timeout=1800):
     return urllib.request.urlopen(urllib.request.Request(URL+path,json.dumps(b).encode(),{"Content-Type":"application/json"}),timeout=timeout)
 def ntok(s): return json.load(post("/tokenize",{"model":"qwen4","prompt":s}))["count"]
@@ -54,7 +56,7 @@ def client(cid):
         else:
             p,e=build(32000 if k=="32k" else 100000,cid*1000+i);req(k,p,e,1500)
 def mem():
-    f=open(HERE+"/soak-mem.csv","w");f.write("t_s,gpu0_mib,gpu1_mib,host_rss_gib_vllm,host_used_gib\n")
+    f=open(os.path.join(OUT,"soak-mem.csv"),"w");f.write("t_s,gpu0_mib,gpu1_mib,host_rss_gib_vllm,host_used_gib\n")
     while time.time()<stop+60:
         g=subprocess.run(["nvidia-smi","--query-gpu=memory.used","--format=csv,noheader,nounits"],capture_output=True,text=True).stdout.split()
         rss=0
@@ -67,5 +69,5 @@ T0=time.time()
 ts=[threading.Thread(target=client,args=(c,)) for c in (1,2)]+[threading.Thread(target=mem,daemon=True)]
 [t.start() for t in ts];[t.join() for t in ts[:2]]
 stats["wall_s"]=round(time.time()-T0);stats["errors"]=errs
-json.dump(dict(stats=stats,log=log),open(HERE+"/soak-result.json","w"),indent=1)
+json.dump(dict(stats=stats,log=log),open(os.path.join(OUT,"soak-result.json"),"w"),indent=1)
 print(json.dumps(stats))

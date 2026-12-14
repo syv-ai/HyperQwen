@@ -2,7 +2,7 @@
 # Cut against the same wheel as `series`. Only patches that apply without sm_86-only code are taken from it
 # (the 22 below and dflash2-drafter); the sm_86-gated ones (hc-sm86, small-linear, gemma-norms, sampler-topk,
 # lm-head-screen*, qsa-*-sm86, w8a16-triton, head-block, ...) and the 3090-tuned ones are not in it.
-# The sm75-* patches at the end are the Turing port; see docs/turing-qwen4-tp2.md.
+# The sm75-* patches at the end are the Turing port; see qwen4/docs/turing-tp2.md.
 wheel-no-enable-pdl.patch
 embed-quant-host.patch
 mtp-share-target-heads.patch

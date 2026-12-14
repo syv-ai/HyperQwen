@@ -46,4 +46,5 @@ if __name__=="__main__":
     # draft acceptance
     acc=(m1[2]-m0[2])/(m1[1]-m0[1]) if m1[1]!=m0[1] else None
     print(f"RESULT {tag} c={conc} T={temp} sum_tps={agg:.1f} per_stream={agg/conc:.1f} tokens_per_step={al if al is None else round(al,2)} accept_rate={acc if acc is None else round(acc,3)} wall_tps={overlap_tps}",flush=True)
+    os.makedirs(os.environ.get("HQ_OUT","."),exist_ok=True)
     json.dump({k:{kk:vv for kk,vv in v.items() if kk!='ts'} for k,v in out.items()},open(os.path.join(os.environ.get("HQ_OUT","."),f"p5-out-{tag}-c{conc}-T{temp}.json"),"w"))

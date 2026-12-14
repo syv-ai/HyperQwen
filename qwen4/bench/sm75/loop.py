@@ -38,4 +38,5 @@ sm=dict(tag=tag,T=T,n=n,wall=time.time()-t0,hit_max=sum(r["fin"]=="length" for r
  mean_z=S.mean(r["zratio"] for r in R),mean_rep20=S.mean(r["rep20"] for r in R),n_rep20_gt10=sum(r["rep20"]>0.1 for r in R),mean_replines=S.mean(r["replines"] for r in R),
  checkable=sum(r["correct"] is not None for r in R),correct=sum(bool(r["correct"]) for r in R))
 print("SUMMARY",json.dumps(sm))
+os.makedirs(os.environ.get("HQ_OUT","."),exist_ok=True)
 json.dump(dict(summary=sm,results=[r for r in R]),open(os.path.join(os.environ.get("HQ_OUT","."),f"loop-{tag}-T{T}.json"),"w"))

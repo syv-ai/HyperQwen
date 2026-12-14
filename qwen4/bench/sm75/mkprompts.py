@@ -1,10 +1,13 @@
-# builds two different ~32K-token prompts with planted needles (start + middle) and a reasoning question at the end
+# builds two different ~32K-token prompts with planted needles (start + middle) and a reasoning question at the end:
+# prompt32k_A.txt and prompt32k_B.txt in $HQ_PROMPTS (default: $HQ_OUT, else the current directory), where matrix.sh,
+# quick.sh, needle.py and interf.py read them.
 import glob,json,urllib.request,random,sys,os
 TARGET=int(sys.argv[1]) if len(sys.argv)>1 else 32000
 def ntok(s):
     r=urllib.request.Request(os.environ.get("HQ_URL","http://127.0.0.1:8000")+"/tokenize",json.dumps({"model":"qwen4","prompt":s}).encode(),{"Content-Type":"application/json"})
     return json.load(urllib.request.urlopen(r))["count"]
 import sysconfig
+PD=os.environ.get("HQ_PROMPTS") or os.environ.get("HQ_OUT") or ".";os.makedirs(PD,exist_ok=True)
 SP=os.environ.get("HQ_CORPUS",sysconfig.get_paths()["purelib"]).rstrip("/")+"/"  # corpus: python source files of this venv
 srcs={"A":sorted(glob.glob(SP+"vllm/entrypoints/openai/**/*.py",recursive=True)+glob.glob(SP+"vllm/v1/core/*.py")),
       "B":sorted(glob.glob("/usr/lib/python3*/*.py")+glob.glob("/usr/share/doc/**/*",recursive=True))}
@@ -35,4 +38,4 @@ for k in "AB":
         # scale body (keep needle in the middle): cut equal amounts from end
         ratio=TARGET/n;body=body[:int(len(body)*ratio)] if ratio<1 else body+"".join(chunks[i:i+1]);i+= ratio>=1
         n=ntok(full(body))
-    open(os.path.join(os.path.dirname(os.path.abspath(__file__)),f"prompt32k_{k}.txt"),"w").write(full(body));print(k,n,len(full(body)))
+    open(os.path.join(PD,f"prompt32k_{k}.txt"),"w").write(full(body));print(k,n,len(full(body)))

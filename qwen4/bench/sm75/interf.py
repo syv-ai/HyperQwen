@@ -1,12 +1,13 @@
 # usage: interf.py TAG [TEMP]  : stream B decodes (short prose prompt, 2500 tok); after 6 s stream A submits a fresh 32K prompt
 # (nonce defeats prefix cache). Reports B tok/s before A, during A's prefill (A start -> A first token), after; A TTFT.
+# The 32K prompt is prompt32k_A.txt in $HQ_PROMPTS (default: $HQ_OUT, else the current directory; see mkprompts.py).
 import sys,threading,time,os
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
 os.environ['P5_NONCE']='1'
 import p5bench as p
 tag=sys.argv[1]; T=float(sys.argv[2]) if len(sys.argv)>2 else 0.0
 H=os.path.dirname(os.path.abspath(__file__)); p.SUFFIX=open(H+'/suffix.txt').read()
-pb=open(H+'/prose.txt').read(); pa=open(H+'/prompt32k_A.txt').read()
+pb=open(H+'/prose.txt').read(); pa=open(os.path.join(os.environ.get('HQ_PROMPTS') or os.environ.get('HQ_OUT') or '.','prompt32k_A.txt')).read()
 out={}
 tb=threading.Thread(target=p.run,args=(pb,3000,T,'xhigh',out,'B')); p.SUFFIX_B=''
 tb.start(); time.sleep(6)
