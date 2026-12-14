@@ -34,6 +34,16 @@ RUN UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1 PY=/app/venv/bin/python bash qwen3.8/xgramm
 # serve.sh expects (it knows --compress-mode, which FlashInfer's build passes), and the entrypoint fetches what it
 # should when it should (against a stub Hub).
 COPY qwen4/ qwen4/
+# The Turing track (patches/series-sm75, docs/turing-tp2.md) is not in the image, but it takes 22 of the series'
+# patches and is cut against the same wheel: apply-sm75.sh on a copy of the unpatched package (with the dist-info
+# whose version it checks) fails the build when a change to a shared patch stops it applying; the copy is dropped.
+RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))'); \
+    S=$(mktemp -d); cp -a "$PKG" "$S/vllm"; cp -a "$PKG"/../vllm-*.dist-info "$S/"; \
+    bash qwen4/apply-sm75.sh "$S/vllm"; \
+    venv/bin/python -m compileall -q "$S/vllm"; \
+    rm -rf "$S"; \
+    bash qwen4/bench/test_series_sm75.sh; \
+    bash qwen4/bench/test_serve_sm75.sh
 RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))'); \
     bash qwen4/apply.sh "$PKG"; \
     venv/bin/python -m compileall -q "$PKG"; \
