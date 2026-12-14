@@ -164,6 +164,7 @@ log.
 | [Other cards and shared cards](docs/other-cards.md) | what testers ran into on the 4090 and 5090, under WSL2 and in capped containers |
 | [Checkpoint](docs/checkpoint.md) | what the download is, and how to convert it yourself |
 | [Stack](docs/stack.md) | the vLLM base and the patch series |
+| [Turing, two cards](docs/turing-tp2.md) | the model on two RTX 2080 Ti 22 GB (sm_75, TP=2, fp16): `series-sm75`, `serve-sm75.sh`, speed, 512k-token windows, prefix cache |
 | [Benchmarks](docs/benchmarks.md) | the scripts behind the numbers, and how to run them |
 | [Tried and rejected](docs/tried-and-rejected.md) | what did not work |
 | [Client examples](../docs/clients.md) | OpenCode and other clients; written for Qwen3.8-27B, so put in this page's URL and model name |

@@ -19,6 +19,11 @@ touches `qwen3.8/patches/`.
 3. `patches/series`: this track's topics, in apply order. Each file starts with its provenance headers (`Kind:`,
    `What:`, `Upstream:`, `Cut-against:`, `Retires-when:`) like the main series.
 
+`patches/series-sm75` is the same track for Turing (sm_75): the same base and the same wheel, 22 of the `series` patches,
+`dflash2-drafter`, and the `sm75-*` ones. `install-sm75.sh` and `apply-sm75.sh` take the place of `install.sh` and `apply.sh`;
+[Turing, two cards](turing-tp2.md) has the recipe and the measurements. Its `sm75-*` patches were cut by diffing the
+tree before and after each one, not exported from commits.
+
 `install.sh` creates a venv with (1) and runs `apply.sh`, which applies (2) and (3) with `--fuzz 0`, staged, like
 `qwen3.8/patches/apply.sh`; then it builds xgrammar from `qwen3.8/xgrammar/` over the release (`XGRAMMAR=0` skips it):
 

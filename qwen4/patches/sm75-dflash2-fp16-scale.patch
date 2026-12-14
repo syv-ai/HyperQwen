@@ -1,0 +1,51 @@
+In fp16 the DFlash2 drafter's layer-0 MLP overflows (massive activations above 65,504): the drafter returns NaN or a
+constant and no draft is ever accepted. After loading, o_proj and down_proj of every drafter layer are scaled by
+1/S. Everything between those projections and the residual add is linear and the next RMSNorm is scale invariant, so
+the drafter's output does not change in exact arithmetic. As in qwen3.8/patches/dflash2-fp16-residual-scale.patch,
+S is 32 only when the drafter's weights are fp16 and 1 (untouched) otherwise, so bf16 is unchanged;
+HQ_DFLASH_RES_SCALE overrides it (1 disables). When it scales, each rank logs "HyperQwen: DFlash2 drafter
+o_proj/down_proj scaled by 1/32 (fp16 weights)" once at load.
+
+Kind: fix
+What: DFlash2 drafter in fp16: scale the residual-stream projections by 1/32 (fp16 weights only)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: drafter weights that stay in fp16 range
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -554,6 +554,31 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+ 
+     model_cls = DFlash2Qwen3Model
+ 
++    def load_weights(self, weights):
++        loaded = super().load_weights(weights)
++        # HyperQwen sm75: the bf16 drafter overflows fp16 in layer-0 MLP (massive activations > 65504).
++        # Scale the residual-stream contributions (o_proj, down_proj; everything after them up to the residual add
++        # is linear) by 1/S. RMSNorm is scale invariant, so the drafter output is unchanged; the embedding stays
++        # unscaled (negligible next to the massive layer outputs, and its own layer-0 norm keeps full precision).
++        # On by default only for fp16 weights (Turing runs --dtype half); bf16 keeps scale 1 and is untouched, as in
++        # qwen3.8's dflash2-fp16-residual-scale. HQ_DFLASH_RES_SCALE overrides it (1 disables).
++        import os
++
++        from vllm.logger import init_logger
++
++        fp16 = self.model.layers[0].mlp.down_proj.weight.dtype == torch.float16
++        S = float(os.environ.get("HQ_DFLASH_RES_SCALE", "") or (32 if fp16 else 1))
++        if S != 1.0:
++            with torch.no_grad():
++                for layer in self.model.layers:
++                    layer.self_attn.o_proj.weight.mul_(1.0 / S)
++                    layer.mlp.down_proj.weight.mul_(1.0 / S)
++            init_logger(__name__).info(
++                "HyperQwen: DFlash2 drafter o_proj/down_proj scaled by 1/%g (%s weights)",
++                S, "fp16" if fp16 else "non-fp16",
++            )
++        return loaded
++
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__(vllm_config=vllm_config, prefix=prefix)
+         draft_config = self.config.dflash_config

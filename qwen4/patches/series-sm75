@@ -1,0 +1,38 @@
+# The Qwen4 series for Turing (sm_75, RTX 2080 Ti), applied by apply-sm75.sh after base/pr71659-vllm.diff.
+# Cut against the same wheel as `series`. Only patches that apply without sm_86-only code are taken from it
+# (the 22 below and dflash2-drafter); the sm_86-gated ones (hc-sm86, small-linear, gemma-norms, sampler-topk,
+# lm-head-screen*, qsa-*-sm86, w8a16-triton, head-block, ...) and the 3090-tuned ones are not in it.
+# The sm75-* patches at the end are the Turing port; see qwen4/docs/turing-tp2.md.
+wheel-no-enable-pdl.patch
+embed-quant-host.patch
+mtp-share-target-heads.patch
+mtp-draft-vocab.patch
+gdn-spec-replay.patch
+gdn-state-index-batch.patch
+kv-grouping.patch
+prompt-logprobs-chunk.patch
+hq-compile-hash.patch
+kv-alloc-fastpath.patch
+xgrammar-unique-items.patch
+spec-adapt-k.patch
+gdn-null-state-scatter.patch
+spec-lookup.patch
+spec-lookup-places.patch
+gdn-replay-conv-window.patch
+gdn-replay-prefix-cache.patch
+phase-timing.patch
+mamba-md-reuse.patch
+moe-managed.patch
+prefill-interval-chunks.patch
+gdn-state-int8.patch
+dflash2-drafter.patch
+sm75-fp16-dtype-gates.patch
+sm75-qsa-indexer-config.patch
+sm75-qsa-fp8-tp2.patch
+sm75-gdn-replay-state.patch
+sm75-mtp-draft-head.patch
+sm75-dflash2-fp16-scale.patch
+sm75-dflash2-draft-subhead.patch
+sm75-qsa-indexer-mma.patch
+sm75-attn-window-splitk.patch
+sm75-topk-topp-triton.patch

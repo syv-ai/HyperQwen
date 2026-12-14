@@ -1,0 +1,263 @@
+Triton lowers tl.dot to CUDA-core FMA on Turing, so the decode indexer scorer was about 485 us per layer at 190K
+tokens. For fp16, 4x128 heads on sm_75 the decode scorer is a second kernel that issues mma.sync.m16n8k8
+(fp16 in, fp32 accumulate) through inline PTX, one warp per 16 keys, with the query columns of 1..8 decode tokens as
+the MMA's N dimension. About 90 us per layer at 190K, exact against the old kernel for decode query lengths 1 to 8
+(qwen4/bench/sm75/idx_check.py). HQ_QSA_MMA=0 selects the old kernel.
+
+Kind: feature
+What: tensor-core (mma.sync) decode indexer scorer for sm_75
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: Triton emits mma.sync for tl.dot on sm_75
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+--- a/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Triton kernels for Qwen4Exp QSA index selection."""
+ 
++import os
++
+ import torch
+ 
+ import vllm.envs as envs
+@@ -122,6 +124,124 @@ def _qsa_mqa_paged_uniform_kernel(
+         )
+ 
+ 
++# ---------------------------------------------------------------------------
++# sm75 tensor-core decode scorer (phase 7). Triton lowers tl.dot to CUDA-core FMA
++# on Turing, which made the uniform decode scorer ~7x slower than needed. This
++# variant issues mma.sync.m16n8k8 (fp16 in, fp32 accumulate) through inline PTX.
++# Each warp scores 16 keys against all query-columns (col = query*4 + head);
++# 128-element 1-D tensors hold exactly one element per thread, so the elements
++# are the mma fragment registers of that lane.
++# ---------------------------------------------------------------------------
++@triton.jit
++def _mma(a0, a1, b, c0, c1, c2, c3):
++    return tl.inline_asm_elementwise(
++        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {$0,$1,$2,$3}, {$4,$5}, {$6}, {$7,$8,$9,$10};",
++        "=f,=f,=f,=f,r,r,r,f,f,f,f",
++        [a0, a1, b, c0, c1, c2, c3],
++        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
++        is_pure=True,
++        pack=1,
++    )
++
++@triton.jit
++def _xor1(x):
++    return tl.inline_asm_elementwise(
++        "shfl.sync.bfly.b32 $0, $1, 1, 0x1f, 0xffffffff;",
++        "=f,f",
++        [x],
++        dtype=tl.float32,
++        is_pure=False,
++        pack=1,
++    )
++
++@triton.jit
++def _qsa_mqa_paged_mma_kernel(
++    q32_ptr,            # int32 view of q: [rows, heads, 64]
++    k32_ptr,            # int32 view of k cache: [blocks, page, 1, 64]
++    page_table_ptr,
++    visible_blocks_ptr,
++    logits_ptr,
++    stride_q_row,       # int32 units
++    stride_q_head,
++    stride_cache_block,
++    stride_cache_token,
++    stride_table_req,
++    stride_logits_row,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    DECODE_QUERY_LEN: tl.constexpr,
++    TILES_PER_PROG: tl.constexpr,
++):
++    # 4 warps; each warp scores 16 keys per tile; heads == 4, head_dim == 128.
++    NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
++    NT: tl.constexpr = (DECODE_QUERY_LEN + 1) // 2  # n8 tiles; query-col m = j*4 + h
++    request = tl.program_id(0)
++    prog_start = tl.program_id(1) * TILES_PER_PROG * 64
++    q_offs = tl.arange(0, 8)
++    vis_rows = tl.load(visible_blocks_ptr + request * DECODE_QUERY_LEN + q_offs, mask=q_offs < DECODE_QUERY_LEN, other=0)
++    max_visible = tl.max(vis_rows, axis=0)
++    if prog_start >= max_visible:
++        return
++    tid = tl.arange(0, 128)
++    lane = tid % 32
++    warp = tid // 32
++    r = lane // 4
++    cp = lane % 4
++    for tile in range(TILES_PER_PROG):
++        base = prog_start + tile * 64 + warp * 16
++        key_lo = base + r
++        key_hi = base + r + 8
++        live_lo = key_lo < max_visible
++        live_hi = key_hi < max_visible
++        pg_lo = tl.minimum(key_lo // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
++        pg_hi = tl.minimum(key_hi // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
++        phys_lo = tl.load(page_table_ptr + request * stride_table_req + pg_lo, mask=live_lo, other=0).to(tl.int64)
++        phys_hi = tl.load(page_table_ptr + request * stride_table_req + pg_hi, mask=live_hi, other=0).to(tl.int64)
++        kp_lo = k32_ptr + phys_lo * stride_cache_block + (key_lo % PAGE_SIZE) * stride_cache_token + cp
++        kp_hi = k32_ptr + phys_hi * stride_cache_block + (key_hi % PAGE_SIZE) * stride_cache_token + cp
++        z = tl.zeros((128,), tl.float32)
++        c00 = z; c01 = z; c02 = z; c03 = z
++        c10 = z; c11 = z; c12 = z; c13 = z
++        c20 = z; c21 = z; c22 = z; c23 = z
++        c30 = z; c31 = z; c32 = z; c33 = z
++        # B fragment: lane holds q-col n = r (j = n // 4, head = n % 4), dims [s*8 + cp*2, +1]
++        for s in tl.static_range(16):
++            a0 = tl.load(kp_lo + s * 4, mask=live_lo, other=0)
++            a1 = tl.load(kp_hi + s * 4, mask=live_hi, other=0)
++            for t in tl.static_range(NT):
++                m = t * 8 + r
++                j = m // 4
++                h = m % 4
++                b = tl.load(q32_ptr + (request * DECODE_QUERY_LEN + j) * stride_q_row + h * stride_q_head + s * 4 + cp, mask=j < DECODE_QUERY_LEN, other=0)
++                if t == 0:
++                    c00, c01, c02, c03 = _mma(a0, a1, b, c00, c01, c02, c03)
++                elif t == 1:
++                    c10, c11, c12, c13 = _mma(a0, a1, b, c10, c11, c12, c13)
++                elif t == 2:
++                    c20, c21, c22, c23 = _mma(a0, a1, b, c20, c21, c22, c23)
++                else:
++                    c30, c31, c32, c33 = _mma(a0, a1, b, c30, c31, c32, c33)
++        for t in tl.static_range(NT):
++            if t == 0:
++                x0, x1, x2, x3 = c00, c01, c02, c03
++            elif t == 1:
++                x0, x1, x2, x3 = c10, c11, c12, c13
++            elif t == 2:
++                x0, x1, x2, x3 = c20, c21, c22, c23
++            else:
++                x0, x1, x2, x3 = c30, c31, c32, c33
++            s_lo = tl.maximum(x0, 0.0) + tl.maximum(x1, 0.0)
++            s_hi = tl.maximum(x2, 0.0) + tl.maximum(x3, 0.0)
++            s_lo = s_lo + _xor1(s_lo)
++            s_hi = s_hi + _xor1(s_hi)
++            jq = t * 2 + cp // 2
++            row = request * DECODE_QUERY_LEN + jq
++            vis_q = tl.load(visible_blocks_ptr + row, mask=jq < DECODE_QUERY_LEN, other=0)
++            ok = (cp % 2 == 0) & (jq < DECODE_QUERY_LEN)
++            tl.store(logits_ptr + row * stride_logits_row + key_lo, s_lo, mask=ok & (key_lo < vis_q) & (key_lo < NUM_COLUMNS))
++            tl.store(logits_ptr + row * stride_logits_row + key_hi, s_hi, mask=ok & (key_hi < vis_q) & (key_hi < NUM_COLUMNS))
++
++
+ @triton.jit(
+     do_not_specialize=["num_rows", "query_offset"],
+     do_not_specialize_on_alignment=[
+@@ -364,6 +484,7 @@ def warmup_qsa_mqa_paged_decode(
+     )
+     visible_blocks_ptr = TritonWarmupTensor(torch.int32)
+ 
++    mma_done: set[int] = set()
+     for decode_query_len, num_requests in profiles:
+         num_rows = decode_query_len * num_requests
+         q_ptr = TritonWarmupTensor(
+@@ -406,6 +527,34 @@ def warmup_qsa_mqa_paged_decode(
+                 triton.cdiv(columns, block_n * tiles_per_program),
+             ),
+         )
++        if (
++            fp16_sm75
++            and os.environ.get("HQ_QSA_MMA", "1") != "0"
++            and k_cache.dtype == torch.float16
++            and decode_query_len <= 8
++            and decode_query_len not in mma_done
++        ):
++            mma_done.add(decode_query_len)
++            i32 = TritonWarmupTensor(torch.int32)
++            _qsa_mqa_paged_mma_kernel.warmup(
++                i32,
++                i32,
++                page_table_ptr,
++                visible_blocks_ptr,
++                logits_ptr,
++                num_heads * head_dim // 2,
++                head_dim // 2,
++                k_cache.stride(0) // 2,
++                k_cache.stride(1) // 2,
++                page_table.stride(0),
++                columns,
++                PAGE_SIZE=page_size,
++                PAGE_TABLE_WIDTH=page_table_width,
++                DECODE_QUERY_LEN=decode_query_len,
++                TILES_PER_PROG=1,
++                num_warps=4,
++                grid=(num_requests, triton.cdiv(columns, 64)),
++            )
+     return profiles
+ 
+ 
+@@ -629,6 +778,46 @@ def _topk(
+     )
+ 
+ 
++def _use_mma_decode(q: torch.Tensor, k_cache: torch.Tensor, decode_query_len: int) -> bool:
++    return (
++        os.environ.get("HQ_QSA_MMA", "1") != "0"
++        and _fp16_sm75(q.dtype, q.shape[1:])
++        and k_cache.dtype == torch.float16
++        and 1 <= decode_query_len <= 8
++        and q.stride(-1) == 1
++        and q.stride(0) % 2 == 0
++        and q.stride(1) % 2 == 0
++        and k_cache.stride(-1) == 1
++        and k_cache.stride(0) % 2 == 0
++        and k_cache.stride(1) % 2 == 0
++        and k_cache.shape[-1] == 128
++    )
++
++
++def _launch_mma_decode(q, k_cache, page_table, visible_blocks, logits, decode_query_len, num_requests):
++    columns = logits.shape[1]
++    q32 = q.view(torch.int32)
++    k32 = k_cache.view(torch.int32)
++    _qsa_mqa_paged_mma_kernel[(num_requests, triton.cdiv(columns, 64))](
++        q32,
++        k32,
++        page_table,
++        visible_blocks,
++        logits,
++        q32.stride(0),
++        q32.stride(1),
++        k32.stride(0),
++        k32.stride(1),
++        page_table.stride(0),
++        logits.stride(0),
++        PAGE_SIZE=k_cache.shape[1],
++        PAGE_TABLE_WIDTH=page_table.shape[1],
++        DECODE_QUERY_LEN=decode_query_len,
++        TILES_PER_PROG=1,
++        num_warps=4,
++    )
++
++
+ def qsa_select_paged_decode(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -670,6 +859,21 @@ def qsa_select_paged_decode(
+     columns = page_table.shape[1] * k_cache.shape[1]
+     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+     fp16_sm75 = _fp16_sm75(q.dtype, q.shape[1:])
++    if _use_mma_decode(q, k_cache, decode_query_len):
++        _launch_mma_decode(
++            q, k_cache, page_table, visible_blocks, logits, decode_query_len, num_requests
++        )
++        _topk(
++            logits,
++            visible_blocks,
++            token_topk,
++            compress_ratio,
++            block_indices,
++            torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
++            topk_backend,
++            prefill=False,
++        )
++        return
+     block_n = 32 if fp16_sm75 else _DECODE_BLOCK_N
+     num_warps = 4 if fp16_sm75 else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
+     tiles_per_program = _decode_tiles_per_program(num_requests, columns, block_n)

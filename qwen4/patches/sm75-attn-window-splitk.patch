@@ -1,0 +1,104 @@
+On sm_75 the split-K "window segments" path of the Triton unified attention, which only served a sliding window with
+one query token per sequence, also serves short multi-token causal queries (speculative verify and the drafter). The
+segment range is widened by max_seqlen_q - 1 positions so every query row of the chunk sees its window, and
+window_segments is an int (0 = off, else max_seqlen_q). The DFlash2 drafter's attention went from 440 us to 90 us per
+layer (5 layers), exact against the 2D path. Every other GPU keeps the max_seqlen_q == 1 condition and the bool (the
+segment layout helper reads True as a window of one query, the old layout).
+
+Kind: perf
+What: window-aware split-K segments for multi-token causal queries
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: upstreamed
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/v1/attention/ops/triton_attention_helpers.py b/v1/attention/ops/triton_attention_helpers.py
+--- a/v1/attention/ops/triton_attention_helpers.py
++++ b/v1/attention/ops/triton_attention_helpers.py
+@@ -148,7 +148,7 @@ def split_k_segment_layout(
+     NUM_SEGMENTS: tl.constexpr,
+     SLIDING_WINDOW: tl.constexpr,
+     TILE_SIZE: tl.constexpr,
+-    WINDOW_SEGMENTS: tl.constexpr,
++    WINDOW_SEGMENTS: tl.constexpr,  # 0 = off, n>=1 = window of queries of len <= n
+ ):
+     """Split-K (3D) segment layout of one sequence.
+ 
+@@ -162,7 +162,9 @@ def split_k_segment_layout(
+     the layout.
+     """
+     if WINDOW_SEGMENTS:
+-        base_tile = tl.maximum(seq_len - SLIDING_WINDOW, 0) // TILE_SIZE
++        base_tile = (
++            tl.maximum(seq_len - SLIDING_WINDOW - (WINDOW_SEGMENTS - 1), 0) // TILE_SIZE
++        )
+         num_tiles = cdiv_fn(seq_len, TILE_SIZE) - base_tile
+     else:
+         base_tile = 0
+diff --git a/v1/attention/ops/triton_unified_attention.py b/v1/attention/ops/triton_unified_attention.py
+--- a/v1/attention/ops/triton_unified_attention.py
++++ b/v1/attention/ops/triton_unified_attention.py
+@@ -34,6 +34,18 @@ from vllm.v1.kv_cache_interface import KVQuantMode
+ logger = init_logger(__name__)
+ is_batch_invariant = envs.VLLM_BATCH_INVARIANT
+ float8_info = torch.finfo(current_platform.fp8_dtype())
++
++# HyperQwen sm75: window split-K for multi-token queries is enabled on sm_75 only.
++_HQ_SM75: bool | None = None
++
++
++def _hq_is_sm75() -> bool:
++    global _HQ_SM75
++    if _HQ_SM75 is None:
++        _HQ_SM75 = current_platform.is_cuda() and current_platform.get_device_capability() == (7, 5)
++    return _HQ_SM75
++
++
+ # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
+ MAX_3D_QUERY_LEN = 8
+ 
+@@ -410,7 +422,7 @@ def kernel_unified_attention(
+     # segments so every segment does useful work once seq_len exceeds the
+     # window. Enabled by the launcher for plain causal sliding windows only;
+     # ``reduce_segments`` must be launched with the same value.
+-    WINDOW_SEGMENTS: tl.constexpr = False,
++    WINDOW_SEGMENTS: tl.constexpr = 0,
+     # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
+     v_cache_delta: tl.int64 = 0,
+     K_ALIGN: tl.constexpr = 1,
+@@ -861,7 +873,7 @@ def reduce_segments(
+     FP8_MAX: tl.constexpr = float8_info.max,
+     # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW the segments were
+     # produced with (see kernel_unified_attention).
+-    WINDOW_SEGMENTS: tl.constexpr = False,
++    WINDOW_SEGMENTS: tl.constexpr = 0,
+     SLIDING_WINDOW: tl.constexpr = 0,
+ ):
+     query_token_idx = tl.program_id(0)
+@@ -1420,10 +1432,15 @@ def unified_attention(
+     # causal window and one query token per sequence (what
+     # split_k_segment_layout assumes), split only the window's tiles
+     # instead. Every other case keeps the whole-sequence split.
++    # (HyperQwen sm75 perf: on sm_75 also for short multi-token causal queries
++    # (spec verify/draft); the window is then widened by max_seqlen_q - 1
++    # positions and window_segments is 0 when off, else max_seqlen_q. Every
++    # other GPU keeps the one-query-token condition and the bool.)
++    hq_sm75 = _hq_is_sm75()
+     window_segments = (
+         use_3d
+         and window_aware_segments
+-        and max_seqlen_q == 1
++        and (max_seqlen_q == 1 or hq_sm75)
+         and sliding_window_val > 0
+         and chunk_lookback < 0
+         and use_causal
+@@ -1431,6 +1448,8 @@ def unified_attention(
+         and not use_mm_prefix
+         and not use_rswa
+     )
++    if hq_sm75:
++        window_segments = max(int(max_seqlen_q), 1) if window_segments else 0
+ 
+     # The kernel signature is the same for 2D and 3D — only the launch
+     # grid + a handful of constexpr toggles differ.  Per-token-head scale

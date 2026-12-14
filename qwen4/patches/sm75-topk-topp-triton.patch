@@ -1,0 +1,27 @@
+vLLM's Triton top-k/top-p sampler is limited to compute capability 8 or higher. It is validated on sm_75 (68 SMs)
+against the PyTorch sort path and enabled there; it saves about 1.5 ms per step of the sorted top-p sampler when
+sampling.
+
+Kind: perf
+What: enable the Triton top-k/top-p sampler on sm_75
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 + series-sm75 up to the previous patch
+Retires-when: upstreamed
+
+--- sm75 series (Turing): cut by diffing the tree before and after this patch; regenerate in series order, do not edit ---
+
+diff --git a/v1/sample/ops/topk_topp_triton.py b/v1/sample/ops/topk_topp_triton.py
+--- a/v1/sample/ops/topk_topp_triton.py
++++ b/v1/sample/ops/topk_topp_triton.py
+@@ -166,7 +166,10 @@ def _supported_device() -> bool:
+     if not current_platform.is_cuda():
+         return False
+     capability = current_platform.get_device_capability()
+-    return capability is not None and capability.major >= 8
++    # sm75 (Turing, 68 SMs) validated against the PyTorch sort path (phase 7)
++    return capability is not None and (
++        capability.major >= 8 or (capability.major, capability.minor) == (7, 5)
++    )
+ 
+ 
+ LEVELS_OPTS = dict(num_warps=4)
