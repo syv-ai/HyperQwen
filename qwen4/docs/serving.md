@@ -262,6 +262,8 @@ What the recipe sets, and why:
   Qwen3.8 track): on the release a no-argument call can run to `max_tokens` and a string with `maxLength` decodes at
   ~7 tok/s. Without that build (a venv from before it, `XGRAMMAR=0`) `qwen3.8/xgrammar/check.py` fails at boot and
   the launcher keeps vLLM's default, with one line that says so.
+  A tool without `parameters` takes any arguments; `"parameters": {"type": "object", "properties": {},
+  "additionalProperties": false}` holds its calls to none.
 - `HOST_KV=<GiB>` (off). The attention K/V of a context in that much pinned host memory, for contexts past the
   320k tokens that fit on the card: `VLLM_KV_CACHE_LAYOUT=BLNHC`, vLLM's `HiSparseConnector`, 4096-token prefill
   chunks, one request at a time with graphs for batches of up to 256 tokens, and in `MODE=mtp` up to 6 drafts

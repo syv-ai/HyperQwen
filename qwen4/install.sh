@@ -20,5 +20,8 @@ uv pip install --python "$VENV/bin/python" "meteorjson==3.13.0" "meteorjson-orjs
 PKG=$("$VENV/bin/python" -c "import importlib.util,os;print(os.path.dirname(importlib.util.find_spec('vllm').origin))")
 [ "${APPLY:-1}" = 0 ] || bash "$HERE/apply.sh" "$PKG"
 # xgrammar from source with the fixes for Qwen's XML tool calls (qwen3.8/xgrammar/README.md); needs git and a C++17
-# compiler. XGRAMMAR=0 keeps the release (qwen4/Dockerfile builds it in a layer of its own)
-[ "${XGRAMMAR:-1}" = 0 ] || PY="$VENV/bin/python" bash "$HERE/../qwen3.8/xgrammar/install.sh"
+# compiler. XGRAMMAR=0 keeps the release (qwen4/Dockerfile builds it in a layer of its own). Without the build the
+# install still completes: serve.sh then keeps vLLM's default strict level for tools and says so at boot.
+[ "${XGRAMMAR:-1}" = 0 ] || PY="$VENV/bin/python" bash "$HERE/../qwen3.8/xgrammar/install.sh" || \
+  echo "qwen4/install.sh: the xgrammar source build failed (git and a C++17 compiler?); tools keep vLLM's default" \
+       "strict level, the rest is installed. qwen3.8/xgrammar/README.md" >&2
