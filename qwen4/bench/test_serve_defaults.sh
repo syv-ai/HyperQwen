@@ -4,9 +4,10 @@
 # it asks for: the drafter's K, or KCOPY for requests that repeat their text (spec-lookup). And of LOW_RAM, the
 # n-gram table from the disk: by the knob, or by the memory the host or a container's limit has free. And of
 # NO_CJK (head-block), of MODE=agent, the preset for one coding agent or chat app, and of VISION=1's arguments and
-# that a checkpoint without a vision tower is refused. serve.sh runs from a copy of the checkout's layout in a
-# temporary directory and `vllm` is a stub that prints its arguments and what it was given of the environment, so
-# this needs no GPU, model or network.
+# that a checkpoint without a vision tower is refused. And of TOOL_STRICT: parameter only where the venv's xgrammar
+# passes qwen3.8/xgrammar/check.py. serve.sh runs from a copy of the checkout's layout in a temporary directory and
+# `vllm` is a stub that prints its arguments and what it was given of the environment, so this needs no GPU, model or
+# network.
 #
 #   bash qwen4/bench/test_serve_defaults.sh
 set -u
@@ -17,6 +18,9 @@ mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
 printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
+# qwen3.8/xgrammar/check.py as a venv with the source build answers it; XG_FAIL=1: the released xgrammar
+mkdir -p "$T/co/qwen3.8/xgrammar"
+printf 'import os, sys\nsys.exit(1 if os.environ.get("XG_FAIL") == "1" else 0)\n' > "$T/co/qwen3.8/xgrammar/check.py"
 CK=$T/co/models/Qwen4-35B-A3B-HyperQwen
 DR=$T/co/models/Qwen4-35B-A3B-Dflash2
 FAILS=0; N=0
@@ -24,7 +28,7 @@ FAILS=0; N=0
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK -u NO_CJK -u HQ_HEAD_BLOCK \
-        -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
+        -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP -u TOOLS -u TOOL_STRICT -u XG_FAIL PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
         bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
   RC=$?
 }
@@ -335,6 +339,28 @@ for k in VISION_IMAGES=0 VISION_IMAGES=01 VISION_IMAGES=x VISION_MAX_PIXELS=1000
   vis VISION=1 $k
   check "$k: exit 2" 2 $RC
 done
+
+# TOOL_STRICT: parameter only where the venv's xgrammar has qwen3.8/xgrammar/'s fixes
+run MODE=mtp
+has "TOOL_STRICT unset, xgrammar passes check.py: parameter" "$OUT" "--tool-call-parser qwen4 --tool-strict-level parameter "
+hasnot "  and no note" "$OUT" "[qwen4] tools"
+run MODE=mtp XG_FAIL=1
+check "xgrammar fails check.py: exit 0" 0 $RC
+hasnot "  vLLM's default strict level" "$OUT" "--tool-strict-level"
+has "  says why and how to build it" "$OUT" "PY=\$VENV/bin/python bash qwen3.8/xgrammar/install.sh"
+mv "$T/co/qwen3.8/xgrammar/check.py" "$T/check.py.bak"
+run MODE=mtp
+hasnot "no qwen3.8/xgrammar/check.py: vLLM's default" "$OUT" "--tool-strict-level"
+has "  with the note" "$OUT" "[qwen4] tools"
+mv "$T/check.py.bak" "$T/co/qwen3.8/xgrammar/check.py"
+for v in auto parameter; do
+  run MODE=mtp XG_FAIL=1 TOOL_STRICT=$v
+  has "TOOL_STRICT=$v is taken as it is, whatever check.py says" "$OUT" "--tool-strict-level $v "
+  hasnot "  and no note" "$OUT" "[qwen4] tools"
+done
+run MODE=mtp TOOLS=0 XG_FAIL=1
+hasnot "TOOLS=0: no tool flags" "$OUT" "--tool-call-parser"
+hasnot "  and no note" "$OUT" "[qwen4] tools"
 
 echo "$N checks, $FAILS failed"
 [ "$FAILS" = 0 ]

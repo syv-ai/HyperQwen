@@ -15,10 +15,10 @@
 # costs relative to a step without drafts: 0.15 in mtp, 0.065 in dflash; 0 drafts K tokens in every step, and K is
 # then 2 in mtp), LOOKUP (16: the tokens of its own text a request has to repeat before its steps draft that text;
 # 0: off), KCOPY (the most draft tokens of such a step: 63 while the KV cache has room for SEQS requests' states
-# at that size, else K; K or less: never more than K), KV (fp8; nvfp4), KVM (KV cache bytes),
-# SEQS, MML (max model len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with
-# VISION_MAX_PIXELS and VISION_IMAGES), TOOLS (1: tool calling; TOOL_PARSER, qwen4), WARMUP (1: compile the first-use
-# kernels right after boot),
+# at that size, else K; K or less: never more than K), KV (fp8; nvfp4), KVM (KV cache bytes), SEQS, MML (max model
+# len), VENV (activate it), DRAFT (dflash: the drafter's directory), VISION (0; 1: images, with VISION_MAX_PIXELS and
+# VISION_IMAGES), TOOLS (1: tool calling; TOOL_PARSER, qwen4; TOOL_STRICT, parameter where the venv's xgrammar passes
+# qwen3.8/xgrammar/check.py, else vLLM's own), WARMUP (1: compile the first-use kernels right after boot),
 # MOE_BACKEND (marlin), HQ_MOE_SHARE (17:0.9; 0: no expert sharing between the requests of a step), HOST_KV (GiB of
 # host memory for the attention K/V of long contexts: 11 holds the model's 1M tokens, docs/long-contexts.md),
 # HOST_CHATS (with HOST_KV: how many chats that left the card stay ready in host memory, and prefix caching on),
@@ -230,8 +230,26 @@ if [ "$vision" = 1 ]; then
 else
   common+=(--language-model-only)
 fi
-# tool calling: the parser has to match the call format of the checkpoint's chat template
-[ "${TOOLS:-1}" = 1 ] && common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
+# Tool calling: the parser has to match the call format of the checkpoint's chat template. vLLM's default strict
+# level, auto, holds a call to its tool's schema only when the tool says strict: true: a forced call (tool_choice
+# required or named) to a tool without parameters gets invented arguments. parameter holds every call to its schema,
+# as qwen3.8's launchers do, but on the released xgrammar such a call can run to max_tokens and a string with
+# maxLength decodes at ~7 tok/s (qwen3.8/xgrammar/README.md): it is the default only where the venv has the build
+# install.sh makes from qwen3.8/xgrammar/, which check.py (CPU, ~3 s) tells. A TOOL_STRICT that is given is taken.
+if [ "${TOOLS:-1}" = 1 ]; then
+  common+=(--enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER:-qwen4}")
+  strict=${TOOL_STRICT:-}
+  if [ -z "$strict" ]; then
+    if python3 "$HERE/../qwen3.8/xgrammar/check.py" >/dev/null 2>&1; then
+      strict=parameter
+    else
+      echo "[qwen4] tools: vLLM's default strict level, a forced call to a tool without parameters can get invented" \
+           "arguments. This venv's xgrammar fails qwen3.8/xgrammar/check.py, and parameter needs it:" \
+           "PY=\$VENV/bin/python bash qwen3.8/xgrammar/install.sh builds it" >&2
+    fi
+  fi
+  [ -z "$strict" ] || common+=(--tool-strict-level "$strict")
+fi
 
 # The kernels outside the CUDA graphs compile on first use: 18 s on the first request with an empty Triton cache,
 # and again at the first greedy request and at 2 and 16 streams. scripts/warmup.py waits for /health in the
