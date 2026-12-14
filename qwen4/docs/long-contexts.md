@@ -170,6 +170,10 @@ the answers behind 90k tokens are the same to the last bit of every log-probabil
 speed. The issue's reporter ran the change under WSL2 on a 3090 at 250 W: 336k tokens in `MODE=conc HOST_KV=4`
 (first token after 77 s, 120 tok/s) and 509k in `MODE=mtp HOST_KV=6` with prefix caching (169 s, 170 tok/s).
 
+If WSL2 rejects the full mapped allocation despite free system RAM, there is an
+[experimental WSL2 overlay](../experimental/wsl_hisparse/README.md) for one GPU. It stages rows from pageable
+RAM through smaller mapped buffers. It is separate from the default patch series and may slow host misses.
+
 The tier is vLLM's HiSparse (`HiSparseConnector`), which the pinned vLLM carries. PR #512 made it start and hold
 1M tokens on a 24 GB SM86 card (`hisparse-sm86`): the KV planner keeps HiSparse's own groups, and the stock
 prefill staging, which copies every page of a request to the card for every layer of every chunk, gathers in
