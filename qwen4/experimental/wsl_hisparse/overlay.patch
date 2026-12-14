@@ -1,0 +1,146 @@
+--- a/v1/hisparse/runtime.py
++++ b/v1/hisparse/runtime.py
+@@ -272,6 +272,9 @@
+             assert self.backing.numel() == size, "HiSparse host pool size changed."
+             return self.backing
+         config = self.kv_cache_config
++        from vllm.v1.hisparse import wsl_stage
++
++        wsl_stage.check_config(self.vllm_config, config)
+         if config.hisparse_shared_host_pool:
+             tensor_sizes = [
+                 size
+@@ -294,9 +297,9 @@
+             self.backing = self.registered[:size]
+         else:
+             check_hisparse_host_memory(size)
+-            self.backing, self.registered = allocate_pinned_host_pool(size)
+-            # a pool from cudaHostAlloc has no registration to undo at teardown (hisparse-host-alloc)
+-            self.pinned = [] if hq_host_alloc.needed() else [self.registered]
++            # Only the row windows are registered. Never pass this backing
++            # directly to a kernel that dereferences a host address.
++            self.backing = wsl_stage.newpool(size)
+         return self.backing
+ 
+ 
+--- a/v1/hisparse/backend.py
++++ b/v1/hisparse/backend.py
+@@ -110,7 +110,9 @@
+         unpin_tensor(tensor)
+ 
+     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+-        return torch.ops._C_cache_ops
++        from vllm.v1.hisparse import wsl_stage
++
++        return wsl_stage.StageOps()
+ 
+     def create_ipc_event(self) -> Any:
+         return torch.cuda.Event(interprocess=True)
+@@ -127,9 +129,9 @@
+     def swap_blocks_batch(
+         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor
+     ) -> None:
+-        from vllm import _custom_ops as ops
++        from vllm.v1.hisparse import wsl_stage
+ 
+-        ops.swap_blocks_batch(src, dst, sizes)
++        wsl_stage.dma(src, dst, sizes)
+ 
+ 
+ class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
+--- a/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -422,6 +422,9 @@
+         request_ids: list[str] | None = None,
+         num_tokens: int = 0,
+     ) -> None:
++        from vllm.v1.hisparse import wsl_stage
++
++        wsl_stage.resident = metadata.all_context_pages_resident is True
+         self._stage_row_mirror_mapping(num_tokens)
+         self._finish_previous_step()
+         previous_host_write_event = self.host_write_event
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -1926,6 +1926,10 @@
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
++        from vllm.v1.hisparse import wsl_stage
++
++        # A step without a fresh positive signal must use the full graph.
++        wsl_stage.resident = False
+         if not dummy_run:
+             self.draft_tokens_handler.begin_step(scheduler_output)
+             # Update the request states.
+--- a/v1/worker/gpu/cudagraph_utils.py
++++ b/v1/worker/gpu/cudagraph_utils.py
+@@ -191,6 +191,7 @@
+         # dispatch() is a plain dict lookup instead of a per-call bisect.
+         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
+ 
++        self.resident_graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+         # The stream of the last capture; graphs replayed inside these ones (in
+@@ -431,6 +432,7 @@
+         every captured graph holding a stale data pointer. `_capture_descs` is
+         kept, so `needs_capture()` still reports the work to redo.
+         """
++        self.resident_graphs.clear()
+         self.graphs.clear()
+         self._graphs_captured = False
+         if self.breakable_cg_runner is not None:
+@@ -516,6 +518,9 @@
+                         assert desc not in self.graphs, (
+                             f"Graph already captured for {desc}"
+                         )
++                        from vllm.v1.hisparse import wsl_stage
++
++                        before_staged = wsl_stage.staged_calls
+                         graph = torch.cuda.CUDAGraph()
+                         # Sync offloader's copy stream before capture.
+                         # Ensure any pre-capture prefetches from offloader are complete.
+@@ -540,6 +545,31 @@
+                             free_after = torch.accelerator.get_memory_info()[0]
+                             self._capture_mem_samples.append(free_before - free_after)
+                         self.graphs[desc] = graph
++                        # The ordinary graph still handles mixed and spilled batches.
++                        if (
++                            wsl_stage.enable_resident_graph
++                            and self._capture_mem_samples is None
++                            and wsl_stage.staged_calls > before_staged
++                        ):
++                            wsl_stage.capturing_resident = True
++                            try:
++                                fast_fn = create_forward_fn(desc)
++                                fast_graph = torch.cuda.CUDAGraph()
++                                get_offloader().sync_prev_onload()
++                                with (
++                                    capture_pool(self.pool, self.vllm_config) as fast_pool,
++                                    torch.cuda.graph(
++                                        fast_graph,
++                                        fast_pool,
++                                        stream=self._capture_stream(desc),
++                                    ),
++                                ):
++                                    fast_fn(CUDAGraphMode.FULL)
++                                    get_offloader().join_after_forward()
++                                self.resident_graphs[desc] = fast_graph
++                                compilation_counter.num_cudagraph_captured += 1
++                            finally:
++                                wsl_stage.capturing_resident = False
+                         compilation_counter.num_cudagraph_captured += 1
+ 
+         self._graphs_captured = True
+@@ -609,7 +639,9 @@
+         # cannot see. Without this, replay could overwrite static buffers
+         # while those copies are still in flight.
+         get_offloader().sync_prev_onload()
+-        self.graphs[desc].replay()
++        from vllm.v1.hisparse import wsl_stage
++
++        wsl_stage.replay(desc, self.graphs, self.resident_graphs)
+ 
+     def init_breakable_cg_runner(
+         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
