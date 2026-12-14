@@ -186,6 +186,10 @@ export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 export HQ_MOE_SHARE=${HQ_MOE_SHARE:-17:0.9}
 # int4 GDN in/out projections (w4-gdn), when the GPTQ sidecar exists (qwen4/scripts/gptq_w4.py); frees 0.6 GB
 W4_SIDECAR=${HQ_W4_SIDECAR:-$MODEL/w4_gptq.safetensors}
+# The g128 and g64 checkpoints in #521 use a different name for the same GDN tensor layout.
+if [ -z "${HQ_W4_SIDECAR:-}" ] && [ ! -f "$W4_SIDECAR" ]; then
+  W4_SIDECAR=$MODEL/w4_gptq_mix.safetensors
+fi
 if [ -z "${HQ_W4+set}" ] && [ -f "$W4_SIDECAR" ]; then
   export HQ_W4='linear_attn\.(in_proj|out_proj)' HQ_W4_SIDECAR=$W4_SIDECAR
 fi

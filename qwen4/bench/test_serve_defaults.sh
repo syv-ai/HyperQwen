@@ -17,6 +17,7 @@ T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var i
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
 printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
+printf '%s\n' 'echo "gdn: ${HQ_W4-unset} sidecar=${HQ_W4_SIDECAR-unset}"' >> "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 # qwen3.8/xgrammar/check.py as a venv with the source build answers it; XG_FAIL=1: the released xgrammar
 mkdir -p "$T/co/qwen3.8/xgrammar"
@@ -67,6 +68,28 @@ done
 run
 check "no MODE either: exit 0" 0 $RC
 has "  the default mode, the same checkpoint" "$OUT" "argv: serve $CK "
+
+# The g128 and g64 checkpoints in #521 name the GDN sidecar w4_gptq_mix.safetensors.
+mkdir "$T/mix"
+std=$T/mix/w4_gptq.safetensors
+mix=$T/mix/w4_gptq_mix.safetensors
+w4='linear_attn\.(in_proj|out_proj)'
+run MODE=mtp MODEL="$T/mix"
+has "no sidecar: keep int8" "$OUT" "gdn: unset sidecar=unset"
+: > "$mix"
+run MODE=mtp MODEL="$T/mix"
+has "the mix sidecar alone enables W4" "$OUT" "gdn: $w4 sidecar=$mix"
+run MODE=conc MODEL="$T/mix" HQ_GDN_STATE_INT8=1
+has "  conc gets the W4 budget" "$OUT" "--max-num-seqs 96 --kv-cache-memory 2600000000 "
+run MODE=mtp MODEL="$T/mix" HQ_W4=
+has "  HQ_W4= still disables it" "$OUT" "gdn:  sidecar=unset"
+run MODE=mtp MODEL="$T/mix" HQ_W4_SIDECAR="$T/missing"
+has "  no fallback for a missing explicit file" "$OUT" "gdn: unset sidecar=$T/missing"
+: > "$std"
+run MODE=mtp MODEL="$T/mix"
+has "the standard file wins when both exist" "$OUT" "gdn: $w4 sidecar=$std"
+run MODE=mtp MODEL="$T/mix" HQ_W4_SIDECAR="$mix"
+has "  an explicit file wins over both" "$OUT" "gdn: $w4 sidecar=$mix"
 
 : > "$T/other/ckpt/config.json"
 run MODE=mtp MODEL="$T/other/ckpt"
