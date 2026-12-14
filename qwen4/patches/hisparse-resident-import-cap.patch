@@ -1,0 +1,50 @@
+HiSparseResidentManager.get_num_blocks_to_allocate forgot apply_admission_cap on
+the external-hit branch (total_computed_tokens > num_local_computed_tokens).
+
+When HOST_CHATS (PerGroupCPUOffloadingSpec) returns a partial external prefix
+hit and the remaining uncached tail of the prompt is long (e.g. a shared system
+prompt on a new long request, or a sleeping chat whose tail chunks were evicted
+once the CPU offload pool reached 100% residency), kv_cache_manager.allocate_slots
+runs its full_sequence_must_fit admission check with apply_admission_cap=True
+and num_tokens=request.num_tokens.
+
+On the cold/local-hit branch below, required is capped to
+self.max_admission_blocks_per_request (2 pages/layer at BATCHED=2048, i.e. 22
+GPU blocks across Qwen4's 11 QSA layers) because resident pages spill to host
+and unpin between prefill chunks. On the external-hit branch, every uncached
+tail page was counted uncapped across all 11 QSA layers: for a 14.7K hit on a
+150K prompt, 93 pages/layer = 1,023 GPU blocks, exceeding a 696-block (1.05 GiB)
+pool. Even a +65K uncached tail (707 > 696 blocks) makes allocate_slots return
+None permanently while running == 0, livelocking the scheduler at the head of
+the waiting queue (~340 lookups/s) and blocking all subsequent requests.
+
+Fix: apply max_admission_blocks_per_request to the uncached post-import tail
+pages when apply_admission_cap=True (matching the non-import branch), while
+keeping needs_tail (the writable imported tail page) and leaving
+apply_admission_cap=False (per-step allocation) untouched.
+
+Kind: fix
+What: HiSparseResidentManager caps uncached post-import tail pages at admission (apply_admission_cap=True), preventing scheduler livelock on partial HOST_CHATS hits with a long tail
+diff --git a/v1/core/single_type_kv_cache_manager.py b/v1/core/single_type_kv_cache_manager.py
+--- a/v1/core/single_type_kv_cache_manager.py
++++ b/v1/core/single_type_kv_cache_manager.py
+@@ -3322,9 +3322,18 @@
+             imported_pages = cdiv(total_computed_tokens, self.block_size)
+             existing = len(self.req_to_blocks.get(request_id, ()))
+             needs_tail = self.get_resident_page(request_id, imported_pages - 1) is None
+-            return int(needs_tail) + max(
++            extra = max(
+                 cdiv(num_tokens, self.block_size) - max(imported_pages, existing), 0
+             )
++            if apply_admission_cap:
++                # Cap post-import prefill tail pages to one step's admission
++                # budget, matching the non-import path below; resident pages
++                # spill to host and unpin between prefill chunks. Without this
++                # cap, a partial HOST_CHATS hit with a long uncached tail
++                # exceeds the GPU pool at full_sequence_must_fit and livelocks
++                # the scheduler at running=0.
++                extra = min(extra, self.max_admission_blocks_per_request)
++            return int(needs_tail) + extra
+         existing = len(self.req_to_blocks.get(request_id, ()))
+         host_pages = cdiv(num_local_computed_tokens, self.block_size)
+         required = cdiv(num_tokens, self.block_size)

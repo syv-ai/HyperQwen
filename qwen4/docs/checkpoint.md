@@ -49,6 +49,18 @@ has no MTP layer and stays as it is.
 (Apache-2.0, 0.8 GB in bf16), served as downloaded: five layers that read five of the target's hidden states and
 its last 2,048 tokens, and write eight positions at once.
 
+Routed experts in int4 instead (4.125 bits per weight at group 128, 4.25 at 64, against NVFP4's 4.5: 15.5 or 16.0
+GiB instead of 16.9) come from a GPTQ checkpoint of the same model, 4-bit, symmetric, without act-order (e.g.
+GPTQModel). Its experts replace those of a converted checkpoint; every other tensor (MTP experts included) is kept,
+and the files without routed experts are hard-linked:
+
+    python qwen4/scripts/int4_experts.py /models/q4-sm86-v2m GPTQ_DIR /models/q4-sm86-v2m-int4
+
+On the 3090 with g128 experts, the card holds 1.45 GB less at the same `KVM` and QA gives 64/65 (NVFP4: 65/65).
+Speed is NVFP4's within the box's noise: `MODE=conc` 2,825 to 2,947 tok/s at 96 streams, `MODE=mtp` prose 231,
+math 401 and code 392 tok/s. Given to the KV cache (`KVM=3900000000` in `MODE=conc`), the saved memory holds 182,044
+tokens instead of 121,344.
+
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
     HQ_HCOLLECT=/tmp/hess KVM=1000000000 MODE=conc MODEL=/models/q4-sm86-v2 bash qwen4/serve.sh --enforce-eager &
