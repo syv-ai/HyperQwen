@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -90,10 +91,12 @@ def write(ckpt, out, vision):
 
     index = load(os.path.join(ckpt, INDEX))
     os.makedirs(out)
+    target = os.path.realpath(out)
     linked = 0
     for root, dirs, files in os.walk(ckpt):
         rel = os.path.relpath(root, ckpt)
-        dirs[:] = [d for d in dirs if not d.startswith(".")]          # .cache/huggingface of `hf download`
+        # Skip .cache/huggingface and our own output when OUT is under CHECKPOINT.
+        dirs[:] = [d for d in dirs if not d.startswith(".") and os.path.realpath(os.path.join(root, d)) != target]
         os.makedirs(os.path.join(out, rel), exist_ok=True)
         for f in files:
             if rel == "." and (f == INDEX or f.startswith(".")):
@@ -126,13 +129,16 @@ def main(argv):
                  f"(vision_config in config.json: {'vision_config' in cfg}; missing: {missing})")
     if os.path.exists(out):
         sys.exit(f"[add_vision] {out} exists: give another OUT, or move it aside")
-    part = out + ".download"
-    raw = load(os.environ["RAW"], "rb") if os.environ.get("RAW") else fetch(man, part)
+    if os.environ.get("RAW"):
+        raw = load(os.environ["RAW"], "rb")
+    else:
+        parent = os.path.dirname(os.path.abspath(out))
+        os.makedirs(parent, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            raw = fetch(man, os.path.join(tmp, "vision.download"))
     vision = tower(man, raw)
     del raw
     linked = write(ckpt, out, vision)
-    if os.path.exists(part):
-        os.remove(part)
     gib = sum(x.numel() for x in vision.values()) * 2 / 2**30
     print(f"[add_vision] {out}: {len(vision)} tensors of the tower ({gib:.2f} GiB) in vision.safetensors, "
           f"{linked} files of {ckpt} linked. Serve it with MODEL={out} VISION=1")
