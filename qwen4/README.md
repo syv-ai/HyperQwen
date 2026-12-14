@@ -4,13 +4,15 @@
 over 96 requests at once, behind an OpenAI-compatible API.**
 
 [Quick start](#quick-start) · [Modes](#modes) · [Options](#options) · [Without Docker](#without-docker) ·
+[Two GPUs](#two-gpus-on-one-host) ·
 [If it does not start](#if-it-does-not-start) · [More](#more) · [← main README](../README.md)
 
 ## Quick start
 
 You need:
 
-- an NVIDIA card with 24 GB (measured on an RTX 3090; testers ran it on the RTX 3090 Ti, 4090 and 5090)
+- an NVIDIA card with 24 GB (measured on an RTX 3090; testers ran it on the RTX 3090 Ti, 4090 and 5090), or
+  [two smaller ones](#two-gpus-on-one-host)
 - Linux or WSL2, with an NVIDIA driver for CUDA 13 (tested: 615)
 - Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
 - 60 GB of free disk (the model is 43 GB, the image 11 GB) and 16 GB of free memory; with 42 GB of it the
@@ -107,6 +109,18 @@ The first start compiles for 7 to 8 minutes, a later one takes 2. `MML`, `SEQS`,
 `--host 0.0.0.0` (with `VLLM_API_KEY=<key>` in front) to serve other machines. `MODE=dflash` needs its drafter
 first: `hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2`. A checkpoint or a
 drafter in another place is `MODEL=<directory>` or `DRAFT=<directory>` in front.
+
+## Two GPUs on one host
+
+Two cards split the model (tensor parallelism). With Compose, from `qwen4/`:
+
+    GPU_COUNT=2 MODE=mtp SERVE_ARGS="--tensor-parallel-size 2" docker compose up -d
+
+Without Docker, from the repository root after the steps above:
+
+    CUDA_VISIBLE_DEVICES=0,1 MODE=mtp bash qwen4/serve.sh --tensor-parallel-size 2
+
+Settings measured on 12 and 16 GB cards: [Other cards](docs/other-cards.md#two-cards-on-one-host).
 
 ## If it does not start
 

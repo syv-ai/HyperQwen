@@ -1,7 +1,7 @@
 # More than one GPU
 
-What transfers to a second card and what does not, plus the tensor-parallel
-shapes this model's head count allows.
+This guide covers tensor-parallel sizes and settings for Qwen3.8-27B. For Qwen4-35B-A3B, see
+[Two GPUs on one host](../qwen4/README.md#two-gpus-on-one-host).
 
 [← back to the main README](../README.md)
 
