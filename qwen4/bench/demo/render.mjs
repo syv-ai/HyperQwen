@@ -66,7 +66,7 @@ const duration = await first.evaluate(() => window.HQ.duration);
 console.log(`film: ${duration.toFixed(2)} s`);
 console.log((await first.evaluate(() => window.HQ.scenes)).map((s) => `  ${s.name.padEnd(16)} ${s.start.toFixed(2)}-${s.end.toFixed(2)}`).join("\n"));
 const m = await first.evaluate(() => window.HQ.model);
-console.log(`96 streams: mean time per token ${m.meanTpotMs.toFixed(2)} ms`);
+console.log(`96 streams: mean time per token ${m.meanTpotMs == null ? "n/a" : m.meanTpotMs.toFixed(2) + " ms"}`);
 
 if (STILLS) {
   const dir = join(HERE, "stills");

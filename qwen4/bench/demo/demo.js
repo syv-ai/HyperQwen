@@ -906,7 +906,7 @@
       const perLane = Math.max(...lanesB.map((rs) => rs.filter((r) => r.end <= D).length));
       return { lanes: lanesB, reqs, D, OUT, endsSorted, tokensAt, series, perLane, total: tokensAt(D, false) };
     })();
-    const WIN = B.duration_s - B.warmup_s, EACH = 1000 / B.median_tpot_ms;   // the measured window, and tok/s of one stream
+    const WIN = B.duration_s - B.warmup_s, EACH = B.median_tpot_ms > 0 ? 1000 / B.median_tpot_ms : null;   // the measured window, and tok/s of one stream
     film.batchModel = { meanTpotMs: B.mean_tpot_ms, series: sim.series };
 
     const BT = { intro: 0.9, real: 8.0, ramp: 1.6, speed: 14, hold: 5.2 };
@@ -1029,8 +1029,8 @@
       const hwid = (finished ? numFinal : num)(ctx, heroStr, x - 4, 368, hf, finished ? C.fastHot : C.ink);
       txt(ctx, "tok/s", x + hwid + 10, 368, { font: `600 34px ${SANS}`, color: C.dim });
       const dec = sim.reqs.filter((r) => s >= r.first && s < r.end).length;
-      const per = EACH;
-      txt(ctx, finished ? `the tokens of seconds ${fmt(B.warmup_s, 0)} to ${fmt(B.duration_s, 0)}, over ${fmt(WIN, 0)} s` : `${dec} streams decoding × ~${fmt(per, 1)} tok/s each`,
+      const streams = EACH == null ? `${dec} streams decoding` : `${dec} streams decoding × ~${fmt(EACH, 1)} tok/s each`;
+      txt(ctx, finished ? `the tokens of seconds ${fmt(B.warmup_s, 0)} to ${fmt(B.duration_s, 0)}, over ${fmt(WIN, 0)} s` : streams,
           x, 422, { font: `500 20px ${SANS}`, color: C.dim });
 
       // chart
@@ -1095,8 +1095,10 @@
         g.addColorStop(0, "#FFFFFF"); g.addColorStop(1, "#FFD9AE");
         txt(ctx, `${fmt(B.window_tokens)} tokens in ${fmt(WIN, 0)} s`, x2 + 54, y2 + 158, { font: `800 76px ${SANS}`, color: g, ls: "-2px" });
         const cols3 = [[fmt(B.sustained_tok_s, 0), "tok/s sustained", "tokens ÷ wall clock"],
-                       [fmt(EACH, 1), "tok/s per stream", `median ${fmt(B.median_tpot_ms, 1)} ms a token`],
-                       [fmt(B.median_ttft_ms / 1000, 2) + " s", "to the first token", `median · p90 ${fmt(B.p90_ttft_ms / 1000, 2)} s`]];
+                       EACH == null ? ["n/a", "tok/s per stream", "no usable time per token"] :
+                         [fmt(EACH, 1), "tok/s per stream", `median ${fmt(B.median_tpot_ms, 1)} ms a token`],
+                       B.median_ttft_ms == null ? ["n/a", "to the first token", "no sends after warm-up"] :
+                         [fmt(B.median_ttft_ms / 1000, 2) + " s", "to the first token", `median · p90 ${fmt(B.p90_ttft_ms / 1000, 2)} s`]];
         cols3.forEach(([v, l1, l2], i) => {
           const xx = x2 + 56 + i * 310, yy = y2 + 250;
           txt(ctx, v, xx, yy, { font: `700 44px ${SANS}`, color: i === 0 ? C.fastHot : C.ink });
