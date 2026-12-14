@@ -16,7 +16,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var is a link)
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
-printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\necho "allocator=${PYTORCH_ALLOC_CONF-unset}"\n' > "$T/bin/vllm"
+printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 # qwen3.8/xgrammar/check.py as a venv with the source build answers it; XG_FAIL=1: the released xgrammar
 mkdir -p "$T/co/qwen3.8/xgrammar"
@@ -208,6 +208,7 @@ has "  the table is read from the disk" "$OUT" " $DISK "
 has "  and the launcher says so, with both numbers" "$OUT" "[qwen4] 41 GiB of host memory free, and the n-gram table in memory needs 42"
 has "  and how to keep it in memory" "$OUT" "LOW_RAM=0"
 # Opting into smaller pinned allocations keeps the table in memory with 31 GiB available.
+printf '%s\n' 'echo "allocator=${PYTORCH_ALLOC_CONF-unset}"' >> "$T/bin/vllm"
 pin=pinned_max_round_threshold_mb:512
 mem 31; auto MODE=conc PYTORCH_ALLOC_CONF="$pin"
 check "smaller pinned allocations at the threshold: exit 0" 0 $RC
