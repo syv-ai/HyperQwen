@@ -224,8 +224,6 @@ auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_CUDA_ALLOC_CONF=expandable_segm
 has "the CUDA allocator variable takes precedence" "$OUT" " $DISK "
 auto MODE=conc PYTORCH_ALLOC_CONF="$pin" PYTORCH_HIP_ALLOC_CONF=
 has "an empty legacy allocator variable also takes precedence" "$OUT" " $DISK "
-auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
-has "managed experts keep the original budget" "$OUT" "needs 42"
 auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HOST_KV=1
 has "a host KV pool keeps its original budget" "$OUT" "needs 43"
 auto MODE=conc PYTORCH_ALLOC_CONF="$pin" LOW_RAM=1
@@ -234,6 +232,27 @@ for other in "pinned_max_round_threshold_mb:51200" "$pin,pinned_max_round_thresh
   auto MODE=conc PYTORCH_ALLOC_CONF="$other"
   has "no lower estimate for $other" "$OUT" "needs 42"
 done
+# Managed NVFP4 experts keep another 16.9 GiB on the host, shared across the TP ranks.
+for free in 40 42 48 56 58; do
+  mem "$free"; auto MODE=mtp HQ_MOE_MANAGED=1
+  has "$free GiB free with managed experts: from the disk" "$OUT" " $DISK "
+  has "  counts the host copy once" "$OUT" "needs 59"
+done
+mem 59; auto MODE=mtp HQ_MOE_MANAGED=1
+check "managed experts at the threshold" 0 $RC
+hasnot "59 GiB free with managed experts: in host memory" "$OUT" "$DISK"
+auto MODE=mtp HQ_MOE_MANAGED=1 LOW_RAM=1
+has "explicit disk with managed experts" "$OUT" " $DISK "
+mem 120 $((48 * G)) $((G / 2))
+auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
+has "47 GiB in a cgroup with smaller pinned allocations and managed experts" "$OUT" "needs 48"
+auto MODE=conc HQ_MOE_MANAGED=1 LOW_RAM=0
+hasnot "explicit RAM with managed experts" "$OUT" "$DISK"
+mem 48; auto MODE=conc PYTORCH_ALLOC_CONF="$pin" HQ_MOE_MANAGED=1
+check "smaller pinned allocations with managed experts at the threshold" 0 $RC
+hasnot "48 GiB then keeps the table in memory" "$OUT" "$DISK"
+auto MODE=mtp HQ_MOE_MANAGED=1 HOST_KV=6 HOST_CHATS=4 PYTORCH_ALLOC_CONF="$pin"
+has "managed experts, host KV and chats count together" "$OUT" "needs 67"
 mem 14; auto MODE=conc
 has "14 GiB free, MODE=conc: from the disk" "$OUT" " $DISK "
 mem 50; auto MODE=conc HOST_KV=11

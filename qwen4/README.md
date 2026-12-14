@@ -132,8 +132,8 @@ Settings measured on 12 and 16 GB cards: [Other cards](docs/other-cards.md#two-c
 - **It stops while starting, short of GPU memory**: something else is using the card, a desktop or another
   process. [What to lower](docs/other-cards.md)
 - **The first start dies without an error**: the container or WSL2 is short of memory. By default the n-gram table
-  reserves 32 GiB of host memory. With less than 42 GiB free the launcher normally reads it from disk.
-  `LOW_RAM=1` requests disk reads on any host.
+  reserves 32 GiB of host memory. The launcher normally reads it from disk below 42 GiB free, or below
+  59 GiB with `HQ_MOE_MANAGED=1`. `LOW_RAM=1` requests disk reads on any host.
   [How to reduce the reservation and what disk reads cost](docs/serving.md#the-recipe)
 - **WSL2**: loading the model from a Windows drive (`/mnt/c`) starved a tester's 32 GB host of memory.
   [What helped](docs/other-cards.md)

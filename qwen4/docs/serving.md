@@ -22,7 +22,7 @@ follows when the first-use kernels are compiled (on our 3090 box two minutes to 
 | a long prefix that repeats (a document or a system prompt asked again; of a chat's earlier turns the prompt, not the answer) | `--enable-prefix-caching` after the `MODE=mtp` or the `MODE=dflash` line: what the cache holds is not read again (on the 3090 a 26k-token prompt then starts to answer after 0.12 s, not 5 s). It takes room in the KV cache (with the settings for long prompts above it holds 56,772 tokens in `MODE=mtp` instead of 90,415, and 54,494 instead of 83,558 in `MODE=dflash`; 79,389 and 73,361 with `KCOPY=24`), and `MODE=conc` refuses it: see [Serving](#serving) |
 | to reach it from another machine | `VLLM_API_KEY=<key>` in front and `--host 0.0.0.0` at the end, with compose `VLLM_API_KEY=<key> BIND=0.0.0.0` in front; as shipped it listens on 127.0.0.1 without a key |
 | another port | `PORT=8001` in front |
-| a host with less than 42 GB of free memory | nothing: `serve.sh` sees it, says so, and reads the model's n-gram table from the checkpoint's files instead of keeping it in memory. The server then takes 5 GiB of host memory instead of 37 and gives the same answers, about 10% slower with one stream and 15-20% with 96 ([`LOW_RAM`](#the-recipe); `LOW_RAM=0` in front keeps the table in memory, `LOW_RAM=1` takes the disk on any host) |
+| a host short of free memory | `serve.sh` automatically reads the n-gram table from disk below the [host memory budget](#the-recipe). With the default settings the server then takes 5 GiB of host memory instead of 37 and gives the same answers, about 10% slower with one stream and 15-20% with 96. `LOW_RAM=0` forces memory and `LOW_RAM=1` forces disk. |
 | `json_schema` output whose arrays have `uniqueItems` | `HQ_UNIQUE_ITEMS=1` in front: the schema is served by xgrammar without enforcing the uniqueness (everything else in it binds), so an array can repeat an item and the client has to check. Without it such a request fails with HTTP 400: vLLM hands the schema to guidance, which does not take Qwen4's tokenizer |
 | images as input | `VISION=1` and a checkpoint with the vision tower, which `qwen4/scripts/add_vision.py` adds to the published one (a 0.9 GB download): [Images](#images) |
 | the answer without the reasoning block | `"chat_template_kwargs": {"enable_thinking": false}` in the request, as in the [quick start](../README.md#quick-start) |
@@ -228,8 +228,10 @@ What the recipe sets, and why:
   `HOST_KV=11`). `LOW_RAM=1` passes `--engram-config.disk_offload=true` to read the rows each step needs
   from the checkpoint file. This takes 4.5 GiB (5.8 during first-start compilation, 15.4 with `HOST_KV=11`).
   In auto mode, `serve.sh` selects disk reads and logs that choice when `MemAvailable` or the free memory
-  within the container is below the budget, normally 42 GiB plus `HOST_KV`. `LOW_RAM=0` keeps the table in
-  memory. With either setting the gate's prompts give identical tokens and log-probs, QA is 65/65, and a 300k-token
+  within the container is below the budget. Start with 42 GiB, then add `HOST_KV` and the memory pinned by
+  `HOST_CHATS`. With `HQ_MOE_MANAGED=1`, add 17 GiB for the host copy of the routed NVFP4 experts across all
+  ranks (59 GiB without a host KV pool). The copy is needed even with disk reads. `LOW_RAM=0` keeps the table
+  in memory. With either setting the gate's prompts give identical tokens and log-probs, QA is 65/65, and a 300k-token
   request returns the same 191 tokens. On the 3090 box (the checkpoint on an NVMe SSD), with the container held
   to the free memory of a smaller host:
 
@@ -250,8 +252,9 @@ What the recipe sets, and why:
   `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:512` and leave `LOW_RAM` unset. PyTorch then skips
   power-of-two rounding for pinned allocations larger than 512 MiB. On two 12 GB RTX 3060 cards with TP2,
   this reduced shared host memory during generation from 32.31 to 19.38 GiB with the same FP8 table.
-  The launcher uses a 31 GiB free-memory budget for this setting, including startup headroom. It keeps
-  the usual budget with `HQ_MOE_MANAGED=1` or `HOST_KV`, which also use host memory.
+  With no host KV pool, this lowers the budget including startup headroom to 31 GiB, or 48 GiB with
+  `HQ_MOE_MANAGED=1`. With `HOST_KV` the usual budget above still applies. These are estimates for the
+  published NVFP4 checkpoint. Other expert formats and larger host allocations can need more memory.
 
   With other allocator options, add `pinned_max_round_threshold_mb:512` once as a comma-separated entry.
   PyTorch reads the first defined variable in the order `PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_HIP_ALLOC_CONF`,
