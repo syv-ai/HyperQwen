@@ -82,8 +82,14 @@ class Writes(unittest.TestCase):
             fh.write(self.raw)
 
     def run_main(self, *argv, raw=None):
-        with patch.object(av, "MANIFEST", self.manifest), patch.dict(os.environ, {"RAW": raw or self.rawfile}):
+        with patch.object(av, "MANIFEST", self.manifest), patch.dict(os.environ, {"RAW": self.rawfile if raw is None else raw}):
             av.main(list(argv))
+
+    def run_download(self, data, *argv):
+        response = io.BytesIO(data)
+        response.status = 206
+        with patch.object(av.urllib.request, "urlopen", return_value=response):
+            self.run_main(*argv, raw="")
 
     def test_out(self):
         checkpoint(self.ckpt)
@@ -108,6 +114,44 @@ class Writes(unittest.TestCase):
         checkpoint(self.ckpt)
         out = os.path.join(self.tmp.name, "elsewhere")
         self.run_main(self.ckpt + "/", out)
+        self.assertTrue(os.path.isfile(os.path.join(out, "vision.safetensors")))
+
+    def test_raw_named_like_a_download_is_kept(self):
+        checkpoint(self.ckpt)
+        out = self.ckpt + "-vision"
+        raw = out + ".download"
+        os.rename(self.rawfile, raw)
+        self.run_main(self.ckpt, out, raw=raw)
+        self.assertEqual(av.load(raw, "rb"), self.raw)
+
+    def test_download_leaves_existing_file_alone(self):
+        checkpoint(self.ckpt)
+        out = self.ckpt + "-vision"
+        with open(out + ".download", "wb") as fh:
+            fh.write(b"keep")
+        self.run_download(self.raw, self.ckpt, out)
+        self.assertEqual(av.load(out + ".download", "rb"), b"keep")
+        self.assertTrue(os.path.isfile(os.path.join(out, "vision.safetensors")))
+
+    def test_download_to_new_parent(self):
+        checkpoint(self.ckpt)
+        out = os.path.join(self.tmp.name, "new", "vision")
+        self.run_download(self.raw, self.ckpt, out)
+        self.assertEqual(os.listdir(os.path.dirname(out)), ["vision"])
+        self.assertTrue(os.path.isfile(os.path.join(out, "vision.safetensors")))
+
+    def test_failed_download_leaves_no_partial_file(self):
+        checkpoint(self.ckpt)
+        before = set(os.listdir(self.tmp.name))
+        with self.assertRaisesRegex(SystemExit, "more than the byte range"):
+            self.run_download(self.raw + b"x", self.ckpt)
+        self.assertEqual(set(os.listdir(self.tmp.name)), before)
+
+    def test_nested_out_is_not_linked_into_itself(self):
+        checkpoint(self.ckpt)
+        out = os.path.join(self.ckpt, "vision")
+        self.run_main(self.ckpt, out)
+        self.assertFalse(os.path.exists(os.path.join(out, "vision")))
         self.assertTrue(os.path.isfile(os.path.join(out, "vision.safetensors")))
 
     def test_refusals(self):

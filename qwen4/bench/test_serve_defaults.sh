@@ -328,6 +328,11 @@ has "VISION=1 MODE=conc: 48 requests of up to 4,096 tokens, 1.6 GB" "$OUT" "--ma
 vis VISION=1 MODE=agent
 has "VISION=1 MODE=agent: 32,768 tokens, 1.0 GB" "$OUT" "--max-model-len 32768 --max-num-seqs 1 --kv-cache-memory 1000000000 "
 has "  with prefix caching" "$OUT" " --enable-prefix-caching"
+vis MODE=agent -- --no-language-model-only
+has "MODE=agent --no-language-model-only takes the same Vision defaults" "$OUT" "--max-model-len 32768 --max-num-seqs 1 --kv-cache-memory 1000000000 "
+has "  with prefix caching" "$OUT" " --enable-prefix-caching"
+vis MODE=agent MML=16384 SEQS=2 KVM=900000000 -- --no-language-model-only
+has "  explicit context, sequences and KV are kept" "$OUT" "--max-model-len 16384 --max-num-seqs 2 --kv-cache-memory 900000000 "
 vis VISION=1 MODE=conc SEQS=32 KVM=1000000000
 has "  SEQS and KVM in front are taken" "$OUT" "--max-num-seqs 32 --kv-cache-memory 1000000000 "
 vis MODE=dflash
