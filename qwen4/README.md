@@ -4,13 +4,15 @@
 over 96 requests at once, behind an OpenAI-compatible API.**
 
 [Quick start](#quick-start) · [Modes](#modes) · [Options](#options) · [Without Docker](#without-docker) ·
+[Two GPUs](#two-gpus-on-one-host) ·
 [If it does not start](#if-it-does-not-start) · [More](#more) · [← main README](../README.md)
 
 ## Quick start
 
 You need:
 
-- an NVIDIA card with 24 GB (measured on an RTX 3090; testers ran it on the RTX 3090 Ti, 4090 and 5090)
+- an NVIDIA card with 24 GB for the single-card launch below (measured on an RTX 3090; testers ran it on the
+  RTX 3090 Ti, 4090 and 5090). For a pair of cards, see [Two GPUs on one host](#two-gpus-on-one-host).
 - Linux or WSL2, with an NVIDIA driver for CUDA 13 (tested: 615)
 - Docker with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
 - 60 GB of free disk (the model is 43 GB, the image 11 GB) and 16 GB of free memory; with 42 GB of it the
@@ -107,6 +109,28 @@ The first start compiles for 7 to 8 minutes, a later one takes 2. `MML`, `SEQS`,
 `--host 0.0.0.0` (with `VLLM_API_KEY=<key>` in front) to serve other machines. `MODE=dflash` needs its drafter
 first: `hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2`. A checkpoint or a
 drafter in another place is `MODEL=<directory>` or `DRAFT=<directory>` in front.
+
+## Two GPUs on one host
+
+Qwen4 can split one model across two NVIDIA GPUs with vLLM tensor parallelism (TP2).
+On bare-metal Linux, follow [Without Docker](#without-docker) through the checkpoint download. In the activated
+environment, run this from the repository root in place of the single-card launch.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 MODE=mtp bash qwen4/serve.sh --tensor-parallel-size 2
+```
+
+`CUDA_VISIBLE_DEVICES` selects which cards vLLM sees. The trailing `--tensor-parallel-size 2` tells it to split
+the model across them. With Docker Compose, run the following from the `qwen4` directory on a two-GPU host.
+
+```bash
+GPU_COUNT=2 MODE=mtp SERVE_ARGS="--tensor-parallel-size 2" docker compose up -d
+```
+
+In the startup log (`docker compose logs -f` for Compose), look for `tensor_parallel_size=2` and both
+`Worker_TP0` and `Worker_TP1`. Once the API is ready, send the request in [Quick start](#quick-start).
+For settings used on smaller cards, see the field reports for [two RTX 5060 Ti 16 GB with MTP](https://github.com/syv-ai/HyperQwen/issues/556#issuecomment-7641985002)
+and [two RTX 3060 12 GB with Vision and DFlash2](https://github.com/syv-ai/HyperQwen/issues/557).
 
 ## If it does not start
 
