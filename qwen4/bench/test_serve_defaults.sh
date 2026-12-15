@@ -69,27 +69,32 @@ run
 check "no MODE either: exit 0" 0 $RC
 has "  the default mode, the same checkpoint" "$OUT" "argv: serve $CK "
 
-# The g128 and g64 checkpoints in #521 name the GDN sidecar w4_gptq_mix.safetensors.
-mkdir "$T/mix"
-std=$T/mix/w4_gptq.safetensors
-mix=$T/mix/w4_gptq_mix.safetensors
+# Missing GDN sidecars warn only during automatic selection. Keep the existing int8 budget.
+mkdir "$T/gdn"
+std=$T/gdn/w4_gptq.safetensors
+other=$T/gdn/other.safetensors
+warn='Warning: no GDN sidecar at'
 w4='linear_attn\.(in_proj|out_proj)'
-run MODE=mtp MODEL="$T/mix"
-has "no sidecar: keep int8" "$OUT" "gdn: unset sidecar=unset"
-: > "$mix"
-run MODE=mtp MODEL="$T/mix"
-has "the mix sidecar alone enables W4" "$OUT" "gdn: $w4 sidecar=$mix"
-run MODE=conc MODEL="$T/mix" HQ_GDN_STATE_INT8=1
-has "  conc gets the W4 budget" "$OUT" "--max-num-seqs 96 --kv-cache-memory 2600000000 "
-run MODE=mtp MODEL="$T/mix" HQ_W4=
-has "  HQ_W4= still disables it" "$OUT" "gdn:  sidecar=unset"
-run MODE=mtp MODEL="$T/mix" HQ_W4_SIDECAR="$T/missing"
-has "  no fallback for a missing explicit file" "$OUT" "gdn: unset sidecar=$T/missing"
+run MODE=conc MODEL="$T/gdn" HQ_GDN_STATE_INT8=1
+check "no sidecar: exit 0" 0 $RC
+has "  warns about the missing default" "$OUT" "$warn $std. Keeping GDN projections in int8."
+has "  leaves W4 unset" "$OUT" "gdn: unset sidecar=unset"
+has "  keeps the int8 budget" "$OUT" "--max-num-seqs 80 --kv-cache-memory 2000000000 "
+run MODE=mtp MODEL="$T/gdn" HQ_W4=
+hasnot "explicit int8 needs no warning" "$OUT" "$warn"
+run MODE=mtp MODEL="$T/gdn" HQ_W4="$w4"
+hasnot "explicit W4 needs no automatic selection warning" "$OUT" "$warn"
 : > "$std"
-run MODE=mtp MODEL="$T/mix"
-has "the standard file wins when both exist" "$OUT" "gdn: $w4 sidecar=$std"
-run MODE=mtp MODEL="$T/mix" HQ_W4_SIDECAR="$mix"
-has "  an explicit file wins over both" "$OUT" "gdn: $w4 sidecar=$mix"
+run MODE=mtp MODEL="$T/gdn"
+has "standard file enables W4" "$OUT" "gdn: $w4 sidecar=$std"
+hasnot "  no warning" "$OUT" "$warn"
+run MODE=mtp MODEL="$T/gdn" HQ_W4_SIDECAR="$other"
+has "missing override warns about the requested file" "$OUT" "$warn $other."
+has "  no fallback to the default" "$OUT" "gdn: unset sidecar=$other"
+: > "$other"
+run MODE=mtp MODEL="$T/gdn" HQ_W4_SIDECAR="$other"
+has "explicit file enables W4" "$OUT" "gdn: $w4 sidecar=$other"
+hasnot "  no warning" "$OUT" "$warn"
 
 : > "$T/other/ckpt/config.json"
 run MODE=mtp MODEL="$T/other/ckpt"
