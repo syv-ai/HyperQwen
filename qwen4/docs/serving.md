@@ -33,6 +33,10 @@ under [The recipe](#the-recipe).
 
 **The int4 sidecar.** The checkpoint carries `w4_gptq.safetensors`, which puts the two GDN projections of every layer in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](results.md) has the numbers with and without it). `serve.sh` uses the sidecar when it is in the checkpoint directory. A checkpoint you convert yourself has none until you make one from a calibration run over text of your own: the three commands are under [Checkpoint](checkpoint.md).
 
+With `HQ_W4` unset, a missing sidecar prints a warning and leaves the GDN projections in int8.
+For an older checkpoint with a different filename, set `HQ_W4_SIDECAR` to that file. To keep int8
+without the warning, set `HQ_W4=`. This setting does not change the routed experts.
+
 ## Agents and chat apps
 
 A coding agent (Hermes, Cline) or a chat app (Open WebUI) sends its instructions, its tool definitions and the

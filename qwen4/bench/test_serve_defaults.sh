@@ -17,6 +17,7 @@ T=$(cd -- "$T" && pwd -P)   # the path serve.sh's own `pwd` gives (macOS: /var i
 mkdir -p "$T/bin" "$T/co/qwen4" "$T/other/ckpt" "$T/other/draft"
 cp "$HERE/../serve.sh" "$T/co/qwen4/serve.sh"
 printf '#!/usr/bin/env bash\necho "argv: $*"\necho "env: lookup=${HQ_SPEC_LOOKUP-none} block=${HQ_ATTN_BLOCK-none}"\necho "head: ${HQ_HEAD_BLOCK-none}"\n' > "$T/bin/vllm"
+printf '%s\n' 'echo "gdn: ${HQ_W4-unset} sidecar=${HQ_W4_SIDECAR-unset}"' >> "$T/bin/vllm"
 chmod +x "$T/bin/vllm"
 # qwen3.8/xgrammar/check.py as a venv with the source build answers it; XG_FAIL=1: the released xgrammar
 mkdir -p "$T/co/qwen3.8/xgrammar"
@@ -67,6 +68,33 @@ done
 run
 check "no MODE either: exit 0" 0 $RC
 has "  the default mode, the same checkpoint" "$OUT" "argv: serve $CK "
+
+# Missing GDN sidecars warn only during automatic selection. Keep the existing int8 budget.
+mkdir "$T/gdn"
+std=$T/gdn/w4_gptq.safetensors
+other=$T/gdn/other.safetensors
+warn='Warning: no GDN sidecar at'
+w4='linear_attn\.(in_proj|out_proj)'
+run MODE=conc MODEL="$T/gdn" HQ_GDN_STATE_INT8=1
+check "no sidecar: exit 0" 0 $RC
+has "  warns about the missing default" "$OUT" "$warn $std. Keeping GDN projections in int8."
+has "  leaves W4 unset" "$OUT" "gdn: unset sidecar=unset"
+has "  keeps the int8 budget" "$OUT" "--max-num-seqs 80 --kv-cache-memory 2000000000 "
+run MODE=mtp MODEL="$T/gdn" HQ_W4=
+hasnot "explicit int8 needs no warning" "$OUT" "$warn"
+run MODE=mtp MODEL="$T/gdn" HQ_W4="$w4"
+hasnot "explicit W4 needs no automatic selection warning" "$OUT" "$warn"
+: > "$std"
+run MODE=mtp MODEL="$T/gdn"
+has "standard file enables W4" "$OUT" "gdn: $w4 sidecar=$std"
+hasnot "  no warning" "$OUT" "$warn"
+run MODE=mtp MODEL="$T/gdn" HQ_W4_SIDECAR="$other"
+has "missing override warns about the requested file" "$OUT" "$warn $other."
+has "  no fallback to the default" "$OUT" "gdn: unset sidecar=$other"
+: > "$other"
+run MODE=mtp MODEL="$T/gdn" HQ_W4_SIDECAR="$other"
+has "explicit file enables W4" "$OUT" "gdn: $w4 sidecar=$other"
+hasnot "  no warning" "$OUT" "$warn"
 
 : > "$T/other/ckpt/config.json"
 run MODE=mtp MODEL="$T/other/ckpt"

@@ -186,8 +186,12 @@ export HQ_PROMPT_LOGPROBS_CHUNK=${HQ_PROMPT_LOGPROBS_CHUNK:-128}
 export HQ_MOE_SHARE=${HQ_MOE_SHARE:-17:0.9}
 # int4 GDN in/out projections (w4-gdn), when the GPTQ sidecar exists (qwen4/scripts/gptq_w4.py); frees 0.6 GB
 W4_SIDECAR=${HQ_W4_SIDECAR:-$MODEL/w4_gptq.safetensors}
-if [ -z "${HQ_W4+set}" ] && [ -f "$W4_SIDECAR" ]; then
-  export HQ_W4='linear_attn\.(in_proj|out_proj)' HQ_W4_SIDECAR=$W4_SIDECAR
+if [ -z "${HQ_W4+set}" ]; then
+  if [ -f "$W4_SIDECAR" ]; then
+    export HQ_W4='linear_attn\.(in_proj|out_proj)' HQ_W4_SIDECAR=$W4_SIDECAR
+  else
+    echo "Warning: no GDN sidecar at $W4_SIDECAR. Keeping GDN projections in int8." >&2
+  fi
 fi
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 
