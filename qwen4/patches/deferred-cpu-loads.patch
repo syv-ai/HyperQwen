@@ -1,0 +1,268 @@
+When HiSparse defers a host hit, another step can evict it before the
+load starts. Keep references until prepare_load takes over and bound
+the manager lock to the callback outside schedule(). With HOST_CHATS
+a refused or narrowed plan releases unused references across pools.
+
+Adapted for this pin from vLLM contributions (Apache-2.0):
+https://github.com/vllm-project/vllm/pull/73862 (javascript-jones, 737cf563ac18)
+https://github.com/vllm-project/vllm/pull/71363 (orozery, 978b6d68e540, live plans only)
+https://github.com/vllm-project/vllm/pull/74198 (sohom-cs, draft 2b85e35b3f7e)
+The per-group unwind is specific to HyperQwen.
+
+Kind: fix
+What: Protect committed CPU hits and scope deferred load locking under HiSparse.
+Upstream: vLLM #73862, #71363 and #74198
+Cut-against: 3a3294feb plus the Qwen4 series through hisparse-resident-import-cap
+Retires-when: The pin has both fixes and the per-group adapter honors the same lifetime.
+
+--- exported from 7d67f75 (deferred-cpu-loads); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index 8acfd41..52a044a 100644
+--- a/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -3,7 +3,7 @@
+ import time
+ from collections import Counter
+ from collections.abc import Collection, Generator, Iterable, Sequence
+-from contextlib import ExitStack, contextmanager
++from contextlib import ExitStack, contextmanager, nullcontext
+ from dataclasses import dataclass, field
+ from typing import Any, NamedTuple
+ 
+@@ -68,7 +68,7 @@
+ from vllm.v1.kv_offload.config import OffloadAccessMode
+ from vllm.v1.metrics.cache_hit_source import CacheHitSource
+ from vllm.v1.outputs import KVConnectorOutput
+-from vllm.v1.request import Request
++from vllm.v1.request import Request, RequestStatus
+ 
+ logger = init_logger(__name__)
+ 
+@@ -1233,6 +1233,15 @@
+ 
+     def update_state_after_alloc(
+         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
++    ):
++        # An async drain can enter from update_from_output, outside schedule.
++        # Only a scheduling step has a matching build_connector_meta.
++        in_step = self._step_region is not None
++        with nullcontext() if in_step else self.manager.lock:
++            self._update_state_after_alloc(request, blocks, num_external_tokens)
++
++    def _update_state_after_alloc(
++        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+     ):
+         req_status = self._req_status[request.request_id]
+         num_locally_computed_tokens = req_status.num_locally_computed_tokens
+@@ -1251,15 +1260,10 @@
+                 )
+             # Core dropped the external hit after the connector committed it.
+             # Release whatever the commit took; a no-op if nothing was.
+-            self._acquire_step()
+             self.manager.commit_hits((), req_status.req_context)
+             req_status.load_sources = {}
+             return
+ 
+-        # prepare_load() below pins keys that get_num_new_matched_tokens()
+-        # already saw as HIT, so both must sit inside the same region.
+-        self._acquire_step()
+-
+         sync_load = request.request_id in self._current_batch_sync_loads
+ 
+         num_cached_tokens = num_locally_computed_tokens + num_external_tokens
+@@ -1513,6 +1517,22 @@
+                     self._current_batch_jobs_to_flush.add(job_id)
+         return job_id
+ 
++    def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> set[str]:
++        """Requests whose committed plan must keep its pins this step.
++
++        A scheduled request reads its plan now. A request whose async load the
++        core accepted but deferred `update_state_after_alloc` still waits on
++        that callback, so its plan must survive until the deferred drain.
++        """
++        live = set(scheduler_output.num_scheduled_tokens)
++        live.update(
++            req_id
++            for req_id, req_status in self._req_status.items()
++            if req_status.load_sources
++            and req_status.req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
++        )
++        return live
++
+     def build_connector_meta(
+         self, scheduler_output: SchedulerOutput
+     ) -> KVConnectorMetadata:
+@@ -1544,6 +1564,7 @@
+         schedule_end_context = ScheduleEndContext(
+             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
+             preempted_req_ids=scheduler_output.preempted_req_ids or (),
++            live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+         )
+ 
+         # Flush jobs for preempted requests.
+diff --git a/v1/kv_offload/base.py b/v1/kv_offload/base.py
+index 550c409..cf76f5c 100644
+--- a/v1/kv_offload/base.py
++++ b/v1/kv_offload/base.py
+@@ -192,6 +192,8 @@
+     new_req_ids: Collection[str]
+     # Request IDs preempted this step.
+     preempted_req_ids: Collection[str]
++    # Scheduled requests and accepted async loads awaiting their drain.
++    live_plan_req_ids: Collection[str] = ()
+ 
+ 
+ class LoadStoreSpec:
+@@ -404,10 +406,9 @@
+ 
+         Timing: this runs while the request is being considered for
+         scheduling, after `on_new_request` and before its device blocks are
+-        allocated. It records provenance and checks presence but reserves
+-        nothing, so a key can still be evicted before `prepare_load`. An
+-        empty `keys` releases the plan, so it must be handled as a release,
+-        not a no-op.
++        allocated. CPU managers hold ready chunks until prepare_load takes
++        its own references. Unscheduled requests release their pins at the
++        end of the step. An empty set releases any previous commitment.
+ 
+         Args:
+             keys: Every key the load will read.
+diff --git a/v1/kv_offload/cpu/manager.py b/v1/kv_offload/cpu/manager.py
+index 0dbc66f..f83224d 100644
+--- a/v1/kv_offload/cpu/manager.py
++++ b/v1/kv_offload/cpu/manager.py
+@@ -101,6 +101,7 @@
+         self.allocation_sizes_in_current_batch: list[int] = []
+         self._chunk_stats = OffloadingConnectorStats()
+         self._cache_generation = 0
++        self._commit_pins: dict[str, set[OffloadKey]] = {}
+ 
+         self._retention = RetentionLeases(self._policy)
+ 
+@@ -250,12 +251,34 @@
+     def commit_hits(
+         self, keys: Collection[OffloadKey], req_context: ReqContext
+     ) -> Mapping[OffloadKey, CacheHitSource] | None:
+-        # No pins yet: a present key is committable, even while still pending.
+-        if not keys or any(
+-            self.lookup(key, req_context) is LookupResult.MISS for key in keys
+-        ):
++        # Commit each ready key once. Pending stores are already protected
++        # and a pending lookup is retried before the scheduler starts a load.
++        unique = dict.fromkeys(keys, CacheHitSource.HOST)
++        results = {key: self.lookup(key, req_context) for key in unique}
++        pins = self._commit_pins.pop(req_context.req_id, set())
++        if not unique or LookupResult.MISS in results.values():
++            self._drop_refs(pins)
+             return None
+-        return dict.fromkeys(keys, CacheHitSource.HOST)
++
++        self._drop_refs(pins.difference(unique))
++        pins.intersection_update(unique)
++        ready = [
++            key
++            for key, result in results.items()
++            if result is LookupResult.HIT and key not in pins
++        ]
++        if ready:
++            # Demand and reuse are recorded only when the load starts.
++            self._prepare_load(ready, req_context, record_access=False)
++            pins.update(ready)
++        if pins:
++            self._commit_pins[req_context.req_id] = pins
++        return unique
++
++    def _release_commit_pins(self, req_id: str) -> None:
++        pins = self._commit_pins.pop(req_id, None)
++        if pins:
++            self._drop_refs(pins)
+ 
+     @override
+     def prepare_load(
+@@ -263,7 +286,9 @@
+         keys: Collection[OffloadKey],
+         req_context: ReqContext,
+     ) -> LoadStoreSpec:
+-        return self._prepare_load(keys, req_context, record_access=True)
++        spec = self._prepare_load(keys, req_context, record_access=True)
++        self._release_commit_pins(req_context.req_id)
++        return spec
+ 
+     def _prepare_load(
+         self,
+@@ -292,6 +317,9 @@
+     def complete_load(
+         self, keys: Collection[OffloadKey], req_context: ReqContext
+     ) -> None:
++        self._drop_refs(keys)
++
++    def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
+         for key in keys:
+             chunk = self._policy.get(key)
+             assert chunk is not None, f"Chunk {key!r} not found"
+@@ -555,6 +583,7 @@
+         self._retention.on_request_finished(
+             req_context, state.seen_keys if state is not None else ()
+         )
++        self._release_commit_pins(req_context.req_id)
+ 
+     def _finalize_request_access(
+         self, req_context: ReqContext
+@@ -590,6 +619,8 @@
+ 
+     @override
+     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
++        for req_id in self._commit_pins.keys() - context.live_plan_req_ids:
++            self._release_commit_pins(req_id)
+         self._retention.sweep_expired()
+         return False
+ 
+@@ -601,6 +632,7 @@
+         # flushes in-flight load job IDs to the workers before any new stores
+         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
+         self._policy.clear()
++        self._commit_pins.clear()
+         self._retention.reset_cache()
+         self._cache_generation += 1
+         self._num_evictable_cache_chunks = 0
+diff --git a/v1/kv_offload/cpu/per_group_spec.py b/v1/kv_offload/cpu/per_group_spec.py
+index 32697ae..927bd9e 100644
+--- a/v1/kv_offload/cpu/per_group_spec.py
++++ b/v1/kv_offload/cpu/per_group_spec.py
+@@ -107,18 +107,22 @@
+     def commit_hits(
+         self, keys: Collection[OffloadKey], req_context: ReqContext
+     ) -> Mapping[OffloadKey, CacheHitSource] | None:
+-        if not keys:
+-            return None
+         by_g: dict[int, list[OffloadKey]] = defaultdict(list)
+         for k in keys:
+             by_g[get_offload_group_idx(k)].append(k)
+         result: dict[OffloadKey, CacheHitSource] = {}
++        # A re-commit can omit a whole group. Drop its old pins too.
++        for g in self._by_gid.keys() - by_g.keys():
++            self._by_gid[g].commit_hits((), self._ctx(req_context, g))
+         for g, gkeys in by_g.items():
+             sub = self._by_gid[g].commit_hits(gkeys, self._ctx(req_context, g))
+             if sub is None:
++                # The load is all-or-nothing, including any earlier plan.
++                for gid in by_g:
++                    self._by_gid[gid].commit_hits((), self._ctx(req_context, gid))
+                 return None
+             result.update(sub)
+-        return result
++        return result or None
+ 
+     @override
+     def prepare_load(
+@@ -129,6 +133,8 @@
+         for pos, k in enumerate(keys_list):
+             by_g[get_offload_group_idx(k)].append((pos, k))
+         block_ids = [0] * len(keys_list)
++        for g in self._by_gid.keys() - by_g.keys():
++            self._by_gid[g].commit_hits((), self._ctx(req_context, g))
+         for g, items in by_g.items():
+             gkeys = [k for _, k in items]
+             spec = self._by_gid[g].prepare_load(gkeys, self._ctx(req_context, g))
