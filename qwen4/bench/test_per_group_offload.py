@@ -7,15 +7,17 @@ here: each pool numbers its own chunks and an offer keeps its order; an offer of
 answered with an empty output, not with the None that means "the store failed"; a pool that cannot store has its
 keys retried and the other pools' are stored; a failed transfer frees its chunks; the budget share is checked; the
 pools can be sized by the tokens and the states they hold; and under HiSparse a GDN layer's block is found a pool
-block further on, not a page further on.
+block further on, not a page further on. Deferred loads keep their CPU chunks until the load or cancellation.
 """
 import dataclasses
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import get_offloading_group_ids
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import OffloadingConnectorScheduler
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseResidentManager, MambaManager
 from vllm.v1.kv_cache_interface import (AttentionSpec, HiSparsePageSpec, KVCacheConfig, KVCacheGroup, KVCacheGroupRole,
@@ -26,6 +28,7 @@ from vllm.v1.kv_offload.config import (OffloadingCacheConfig, OffloadingConfig, 
                                        OffloadingModelConfig, OffloadingParallelConfig)
 from vllm.v1.kv_offload.cpu import per_group_spec as pgs
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import allocate_kv_cache
 
 TRIGGER = StoreTrigger.ON_COMPUTE
@@ -62,6 +65,120 @@ class Pools(unittest.TestCase):
         self.assertIsNotNone(out)
         done(manager, out.keys_to_store, c)
         return out
+
+    def test_deferred_load_survives_an_intervening_store(self):
+        both = pgs.PerGroupCPUOffloadingManager({0: pool(1), 1: pool(1)}, 0, None)
+        keys = [key(1, 0), key(1, 1)]
+        other = [key(2, 0), key(2, 1)]
+        self.store(both, keys, ctx("writer"))
+        c = ctx("reader")
+        self.assertIsNotNone(both.commit_hits(keys, c))
+        # A second step can try to replace both hits before the drain.
+        blocked = both.prepare_store(other, ctx("pressure"), trigger=TRIGGER)
+        self.assertEqual(both.prepare_load(keys, c).block_ids.tolist(), [0, 0])
+        self.assertEqual(blocked.keys_to_retry, other)
+        inflight = both.prepare_store(other, ctx("in-flight"), trigger=TRIGGER)
+        self.assertEqual(inflight.keys_to_retry, other)
+        both.on_step_end(StepEndContext(transfers=[CompletedTransfer(keys, c, None)]))
+        self.assertCountEqual(self.store(both, other, ctx("next")).evicted_keys, keys)
+
+    def test_pins_survive_only_accepted_plans(self):
+        mgr, c = pool(1), ctx()
+        k = key(1, 0)
+        self.store(mgr, [k], ctx("writer"))
+        req = SimpleNamespace(status=RequestStatus.WAITING_FOR_REMOTE_KVS)
+        status = SimpleNamespace(req=req, load_sources=mgr.commit_hits([k], c))
+        connector = object.__new__(OffloadingConnectorScheduler)
+        connector._req_status = {c.req_id: status}
+        connector.manager = mgr
+        connector._step_region = None
+        connector._reset_fence = connector._block_id_to_pending_jobs = {}
+        connector._current_batch_load_jobs = {}
+        connector._current_batch_jobs_to_flush = set()
+        connector._offloading_enabled = False
+        connector._manager_results = SimpleNamespace()
+        connector._update_req_states = MagicMock()
+        output = SimpleNamespace(num_scheduled_tokens={}, scheduled_new_reqs=[],
+                                 preempted_req_ids=(), finished_req_ids=())
+        for state in (RequestStatus.WAITING_FOR_REMOTE_KVS, RequestStatus.WAITING):
+            req.status = state
+            connector.build_connector_meta(output)
+            out = mgr.prepare_store([key(2, 0)], ctx("pressure"), trigger=TRIGGER)
+            if state is RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self.assertEqual(out.keys_to_retry, [key(2, 0)])
+            else:
+                self.assertEqual(out.evicted_keys, [k])
+
+    def test_partial_recommit_release_and_refusal_free_every_pool(self):
+        for action in ("empty", "miss", "finish", "subset", "load_subset", "reset"):
+            with self.subTest(action=action):
+                both = pgs.PerGroupCPUOffloadingManager({0: pool(1), 1: pool(1)}, 0, None)
+                a, b = keys = [key(1, 0), key(1, 1)]
+                self.store(both, keys, ctx("writer"))
+                c = ctx()
+                for _ in range(2):
+                    self.assertIsNotNone(both.commit_hits([a, b, a], c))
+                if action == "empty":
+                    self.assertIsNone(both.commit_hits([], c))
+                elif action == "miss":
+                    self.assertIsNone(both.commit_hits([a, key(9, 1)], c))
+                elif action == "finish":
+                    both.on_request_finished(c)
+                elif action == "reset":
+                    both.reset_cache()
+                    both.on_request_finished(c)
+                else:
+                    if action == "subset":
+                        self.assertIsNotNone(both.commit_hits([a], c))
+                    else:
+                        both.prepare_load([a], c)
+                    offer = [key(2, 0), key(2, 1)]
+                    out = self.store(both, offer, ctx("pressure"))
+                    self.assertEqual(out.keys_to_retry, offer[:1])
+                    self.assertEqual(out.evicted_keys, [b])
+                    if action == "load_subset":
+                        both.on_step_end(StepEndContext(transfers=[CompletedTransfer([a], c, None)]))
+                    both.on_request_finished(c)
+                offer = [key(3, 0), key(3, 1)]
+                self.assertEqual(self.store(both, offer, ctx("next")).keys_to_store, offer)
+
+    def test_two_readers_share_a_chunk_until_both_release_it(self):
+        mgr, k = pool(1), key(1, 0)
+        self.store(mgr, [k], ctx("writer"))
+        first, second = ctx("a"), ctx("b")
+        for reader in (first, second):
+            self.assertIsNotNone(mgr.commit_hits([k], reader))
+        mgr.on_request_finished(first)
+        blocked = mgr.prepare_store([key(2, 0)], ctx("pressure"), trigger=TRIGGER)
+        self.assertEqual(blocked.keys_to_retry, [key(2, 0)])
+        mgr.on_request_finished(second)
+        self.assertEqual(self.store(mgr, [key(2, 0)], ctx("next")).evicted_keys, [k])
+
+    def test_deferred_callback_does_not_open_a_scheduling_step(self):
+        connector = object.__new__(OffloadingConnectorScheduler)
+        connector.manager = MagicMock()
+        connector._step_region = None
+        request = SimpleNamespace(request_id="r")
+        connector._req_status = {"r": SimpleNamespace(num_locally_computed_tokens=0, req_context=ctx())}
+        blocks = SimpleNamespace(blocks=())
+        # Core can drop an external hit. This path still releases its plan.
+        connector.update_state_after_alloc(request, blocks, 0)
+        self.assertIsNone(connector._step_region)
+        lock = connector.manager.lock
+        lock.__exit__.assert_called_once()
+        connector._acquire_step()
+        try:
+            connector.update_state_after_alloc(request, blocks, 0)
+            self.assertIsNotNone(connector._step_region)
+            self.assertEqual(lock.__enter__.call_count, 2)
+            self.assertEqual(lock.__exit__.call_count, 1)
+        finally:
+            connector._release_step()
+        connector.manager.commit_hits.side_effect = RuntimeError("release failed")
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            connector.update_state_after_alloc(request, blocks, 0)
+        self.assertIsNone(connector._step_region)
+        self.assertEqual(lock.__exit__.call_count, 3)
 
     def test_each_pool_numbers_its_own_chunks_and_the_offer_keeps_its_order(self):
         both = pgs.PerGroupCPUOffloadingManager({0: pool(), 1: pool()}, 0, None)
