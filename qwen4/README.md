@@ -76,6 +76,10 @@ Each goes in front of the `up` line, as `MODE` does. An `up` without it starts t
 should stay goes into a file named `.env` next to `docker-compose.yml`: `cp .env.example .env`, and take the `#`
 off the lines you want.
 
+In `.env`, put each setting on its own line, including separate lines for `VLLM_API_KEY` and `BIND` as in
+[`.env.example`](.env.example). After editing the file, repeat your original `docker compose up -d` command.
+`docker compose restart` keeps the old settings.
+
 | to | use |
 |---|---|
 | serve an agent or a chat app | `MODE=agent`; [what it sets, and the same with the DFlash2 drafter](docs/serving.md#agents-and-chat-apps) |
