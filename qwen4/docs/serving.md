@@ -33,6 +33,24 @@ under [The recipe](#the-recipe).
 
 **The int4 sidecar.** The checkpoint carries `w4_gptq.safetensors`, which puts the two GDN projections of every layer in int4 instead of int8. That frees 0.6 GB for the KV cache, which is what takes `MODE=conc` from 80 to 96 requests, and it makes every step a little faster ([Results](results.md) has the numbers with and without it). `serve.sh` uses the sidecar when it is in the checkpoint directory. A checkpoint you convert yourself has none until you make one from a calibration run over text of your own: the three commands are under [Checkpoint](checkpoint.md).
 
+## Wait for a single stream to be ready
+
+For one greedy text stream, start the server with `WARMUP=0` and run the following command on the same host
+from the checkout. Use the same `PORT` and `VLLM_API_KEY` as the server.
+
+```bash
+python3 qwen4/scripts/warmup.py --quick
+```
+
+Wait for exit code 0 before routing traffic. The command waits for `/health`, generates eight tokens on each of
+two different input lengths and checks a third answer for repeated tokens and invalid log-probabilities. A failed
+request, missing log-probabilities or a server that does not come up within `WARMUP_TIMEOUT` seconds (default 1800)
+returns a nonzero exit code. The optional argument after `--quick` is the server PID. The command also stops
+waiting for health when that process exits.
+
+The API itself will still accept requests during warm-up. Keep the default background warm-up for sampling,
+long prompts or concurrent requests. It covers more kernel shapes.
+
 ## Agents and chat apps
 
 A coding agent (Hermes, Cline) or a chat app (Open WebUI) sends its instructions, its tool definitions and the
