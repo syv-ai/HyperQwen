@@ -46,26 +46,33 @@ def serve(kind):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(body)
             if not body.get("logprobs"):
-                return self.reply(200, {"choices": [{"message": {"content": "The sea."}}]})
+                if kind == "error" and len(seen) == 2:
+                    return self.reply(500, {"error": {"message": "warm-up failed"}})
+                return self.reply(200, {"choices": [{"message": {"content": "The sea."}, "finish_reason": "length"}],
+                                        "usage": {"completion_tokens": 2 if kind == "partial" else 8}})
+            if kind == "empty":
+                return self.reply(200, {"choices": [{"logprobs": {"content": []}}]})
             if kind == "nan":
                 return self.reply(400, {"error": {"message": "Out of range float values are not JSON compliant: nan"}})
             if kind == "refused":
                 return self.reply(400, {"error": {"message": "logprobs are not enabled on this server"}})
-            words = {"text": TEXT, "repeat": ["#"] + ["!"] * 23, "short": ["One", "."]}[kind]
+            words = {"text": TEXT, "error": TEXT, "repeat": ["#"] + ["!"] * 23, "short": ["One", "."]}[kind]
             self.reply(200, {"choices": [{"message": {"content": "".join(words)},
                                           "logprobs": {"content": [{"token": w, "logprob": -0.25} for w in words]}}]})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     return server, seen
 
 
-def run(kind, seqs="2"):
+def run(kind, seqs="2", timeout="20", expected=0):
     server, seen = serve(kind)
-    env = dict(os.environ, PORT=str(server.server_address[1]), WARMUP_TIMEOUT="20")
+    env = dict(os.environ, PORT=str(server.server_address[1]), WARMUP_TIMEOUT=timeout)
     env.pop("VLLM_API_KEY", None)
     out = subprocess.run([sys.executable, WARMUP, seqs], env=env, capture_output=True, text=True, timeout=120)
     server.shutdown()
+    server.server_close()
+    check(f"{kind} {seqs} exit {expected}", out.returncode == expected, out.stderr)
     return out.stderr, seen
 
 
@@ -93,6 +100,22 @@ check("a request for log-probabilities refused for another reason: no warning", 
 
 err, _ = run("short")
 check("a short answer: no warning", "WARNING" not in err, err)
+
+err, seen = run("text", "--quick")
+check("quick announces readiness after two prompts and the check",
+      "one greedy stream ready" in err and len(seen) == 3 and seen[-1].get("logprobs") is True, err)
+check("quick forces eight tokens for each input size",
+      len(seen) == 3 and all(b["max_tokens"] == 8 and b["temperature"] == 0 and b["ignore_eos"]
+                             and not b["chat_template_kwargs"]["enable_thinking"] for b in seen[:2])
+      and len(seen[0]["messages"][0]["content"]) < len(seen[1]["messages"][0]["content"]))
+for kind in ("repeat", "nan", "empty", "refused", "partial", "error"):
+    err, seen = run(kind, "--quick", expected=1)
+    check(f"{kind} cannot signal readiness", "ready" not in err and "Traceback" not in err
+          and len(seen) == {"partial": 1, "error": 2}.get(kind, 3), err)
+err, seen = run("text", "--quick", timeout="0", expected=1)
+check("unavailable server gets no requests", not seen and "server unavailable" in err, err)
+err, seen = run("error")
+check("background warm-up remains best effort", "request(s) failed" in err and "done in" in err, err)
 
 print(f"{ok} passed, {failed} failed")
 sys.exit(1 if failed else 0)
