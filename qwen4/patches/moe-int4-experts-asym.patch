@@ -1,0 +1,251 @@
+Asymmetric INT4_PB_WO routed experts. A layer that declares `"symmetric": false` next to its algo and group size
+loads a `weight_zero_point` per expert projection, int32 `[out/8, in/group_size]` with the uint4 zero point of row n
+at bits 4*(n%8), which is how compressed-tensors packs it, beside the `weight` and `weight_scale` of
+moe-int4-experts. Its weights are plain uint4, (q - zero) * scale. vLLM has the rest for its own compressed-tensors
+experts: the WNA16 MoE oracle permutes zero points for Marlin, and the Marlin experts run as uint4 instead of uint4b8
+when they are there. This passes them on from the ModelOpt method, asks the oracle for a backend that takes them
+(kInt4StaticAsym), and places them with the scales under HQ_MOE_MANAGED=1. Humming is refused for them: its schema for
+this weight format carries a weight and scales only, so it would drop the zero points without a word.
+
+A layer without the key is symmetric and takes the path it took, so checkpoints made before this load as they did.
+Every expert and projection of a layer must agree, as for the group size. INT8_PB_WO experts stay symmetric.
+moe-fp4-decode computes NVFP4 experts only, so a one-token step of these runs on Marlin, as with symmetric int4.
+`qwen4/scripts/int4_experts.py` writes such a checkpoint from a compressed-tensors one (AWQ or GPTQ, W4A16_ASYM).
+
+Kind: feature
+What: asymmetric INT4_PB_WO routed experts (a uint4 zero point per group, as compressed-tensors AWQ exports have) on Marlin WNA16
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed, with moe-int4-experts
+
+--- exported from 4f47afd (moe-int4-experts-asym); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/oracle/int_wna16.py b/model_executor/layers/fused_moe/oracle/int_wna16.py
+index 7ec896d..46c94c4 100644
+--- a/model_executor/layers/fused_moe/oracle/int_wna16.py
++++ b/model_executor/layers/fused_moe/oracle/int_wna16.py
+@@ -68,7 +68,8 @@
+     checkpoint formats without a quantization config of their own here: each
+     value as `uint{num_bits}` offset by `2**(num_bits - 1)`, packed into int32
+     along K, with `[E, N, K // group_size]` scales, and no zero points or
+-    activation reordering."""
++    activation reordering. Asymmetric values (`may_have_zp`) are plain
++    `uint{num_bits}` and their zero points are passed next to them."""
+ 
+     num_bits: int
+     group_size: int
+@@ -241,6 +242,14 @@
+         if quant_config.strategy != QuantizationStrategy.GROUP:
+             return "only group-wise scales are supported"
+ 
++    # HyperQwen (moe-int4-experts-asym): _WNA16FormatHummingWeightSchema would drop the zero points
++    if (
++        backend == WNA16MoEBackend.HUMMING
++        and may_have_zp
++        and isinstance(quant_config, WNA16WeightFormat)
++    ):
++        return "zero points are not supported with WNA16WeightFormat"
++
+     if backend == WNA16MoEBackend.AITER:
+         # Checkpoint formats keep the backends they were validated on.
+         if not (
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 00558b3..6c1bcae 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -118,6 +118,7 @@
+     kFp8StaticChannelSym,
+     kFp8StaticTensorSym,
+     kInt4Static,
++    kInt4StaticAsym,
+     kInt8Static,
+     kMxfp8Dynamic,
+     kMxfp8Static,
+@@ -1955,27 +1956,40 @@
+     int32 along K. INT8_PB_WO stores ModelOpt's int8 `[out, in]` weight and
+     packs it on load (uint8b128, four per int32); INT4_PB_WO stores the packed
+     int32 `[out, in/8]` (uint4b8, eight per int32, value k at bits 4*(k%8)),
+-    which is a symmetric, desc_act-free GPTQ `qweight` transposed. The steps
+-    mirror a per-QuantKey MoE scheme (setup in `__init__`, `create_weights`,
+-    `process_weights_after_loading`, `get_fused_moe_quant_config`), so this
+-    maps onto one for `kInt8Static` / `kInt4Static`.
++    which is a symmetric, desc_act-free GPTQ `qweight` transposed. Asymmetric
++    INT4_PB_WO experts also load a `weight_zero_point`, int32
++    `[out/8, in/group_size]` packed along out, as compressed-tensors stores it.
++    The steps mirror a per-QuantKey MoE scheme (setup in `__init__`,
++    `create_weights`, `process_weights_after_loading`,
++    `get_fused_moe_quant_config`), so this maps onto one for `kInt8Static` /
++    `kInt4Static` / `kInt4StaticAsym`.
+     """
+ 
+-    def __init__(self, num_bits: int, group_size: int, moe: FusedMoEConfig):
++    def __init__(
++        self,
++        num_bits: int,
++        group_size: int,
++        moe: FusedMoEConfig,
++        symmetric: bool = True,
++    ):
+         super().__init__(moe)
+         if num_bits not in (4, 8):
+             raise ValueError(f"INT_PB_WO experts are 4 or 8 bit, got {num_bits}")
+         self.algo = f"INT{num_bits}_PB_WO"
++        if not symmetric and num_bits != 4:
++            raise ValueError(f"asymmetric {self.algo} experts: only INT4_PB_WO has them")
++        self.symmetric = symmetric
+         if not current_platform.is_cuda():
+             raise NotImplementedError(
+                 f"ModelOpt {self.algo} MoE experts are validated on NVIDIA GPUs only"
+             )
+         self.weight_format = WNA16WeightFormat(num_bits=num_bits, group_size=group_size)
++        int4 = kInt4Static if symmetric else kInt4StaticAsym
+         self.backend, self.experts_cls = select_wna16_moe_backend(
+             config=moe,
+-            weight_key=kInt8Static if num_bits == 8 else kInt4Static,
++            weight_key=kInt8Static if num_bits == 8 else int4,
+             quant_config=self.weight_format,
+-            may_have_zp=False,
++            may_have_zp=not symmetric,
+             may_have_bias=False,
+             allow_tile_padding=True,
+         )
+@@ -2015,6 +2029,22 @@
+         packed = {"weight_loader": load_packed}
+         pack = 32 // self.weight_format.num_bits
+         w13 = (2 if self.moe.is_act_and_mul else 1) * intermediate_size_per_partition
++        # Zero points pack along N: a TP rank's columns, a multiple of group_size (32 or more), are whole int32.
++        # They load like the scales.
++        zero_points = (
++            (
++                "w13_weight_zero_point",
++                (w13 // pack, hidden_size // group_size),
++                torch.int32,
++                scale,
++            ),
++            (
++                "w2_weight_zero_point",
++                (hidden_size // pack, intermediate_size_per_partition // group_size),
++                torch.int32,
++                scale,
++            ),
++        )
+         for name, shape, dtype, attrs in (
+             ("w13_weight", (w13, hidden_size // pack), torch.int32, packed),
+             (
+@@ -2030,6 +2060,7 @@
+                 params_dtype,
+                 scale,
+             ),
++            *(() if self.symmetric else zero_points),
+         ):
+             param = torch.nn.Parameter(
+                 torch.ones(num_experts, *shape, dtype=dtype), requires_grad=False
+@@ -2046,18 +2077,20 @@
+             w2=layer.w2_weight,
+             w13_scale=layer.w13_weight_scale,
+             w2_scale=layer.w2_weight_scale,
++            w13_qzeros=getattr(layer, "w13_weight_zero_point", None),
++            w2_qzeros=getattr(layer, "w2_weight_zero_point", None),
+         )
++        names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
++        if not self.symmetric:
++            names += ("w13_weight_zero_point", "w2_weight_zero_point")
+         if converted is not None:
+-            names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+-            for name, value in zip(names, converted[:4]):
++            for name, value in zip(names, converted):
+                 replace_parameter(layer, name, value)
+ 
+         # HyperQwen (moe-managed): the experts' weights in pageable memory, so the KV cache can take their room
+         from vllm.model_executor.layers.fused_moe import hq_moe_managed
+ 
+-        hq_moe_managed.place(
+-            layer, ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+-        )
++        hq_moe_managed.place(layer, names)
+         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+         self.moe_kernel = make_wna16_moe_kernel(
+             moe_quant_config=self.moe_quant_config,
+@@ -2085,6 +2118,8 @@
+             w2_scale=layer.w2_weight_scale,
+             group_size=self.weight_format.group_size,
+             num_bits=self.weight_format.num_bits,
++            w1_zp=getattr(layer, "w13_weight_zero_point", None),
++            w2_zp=getattr(layer, "w2_weight_zero_point", None),
+             **swiglu,
+         )
+ 
+@@ -2404,32 +2439,48 @@
+ 
+     def _int_pb_wo_experts_format(
+         self, prefix: str, quant_algo: str | None
+-    ) -> tuple[int, int] | None:
+-        """`(num_bits, group_size)` of INT8_PB_WO / INT4_PB_WO routed experts,
+-        or None if they are neither.
++    ) -> tuple[int, int, bool] | None:
++        """`(num_bits, group_size, symmetric)` of INT8_PB_WO / INT4_PB_WO routed
++        experts, or None if they are neither. An entry without `symmetric` is.
+ 
+         One kernel serves every expert and projection of a MoE layer, so if
+-        any of them is INTx_PB_WO, all must be, with one algo and group size.
++        any of them is INTx_PB_WO, all must be, with one algo, group size and
++        symmetry.
+         """
+         bits = {"INT8_PB_WO": 8, "INT4_PB_WO": 4}
+         entries = {
+-            (str(info.get("quant_algo")).upper(), info.get("group_size"))
++            (
++                str(info.get("quant_algo")).upper(),
++                info.get("group_size"),
++                info.get("symmetric", True),
++            )
+             for candidate in self._quantized_layer_prefix_candidates(prefix)
+             for key, info in self.quantized_layers.items()
+             if key.startswith(candidate + ".")
+         }
+         if not entries and quant_algo in bits:
+-            entries = {(quant_algo, self._resolve_layer_field(prefix, "group_size"))}
+-        if all(algo not in bits for algo, _ in entries):
++            symmetric = self._resolve_layer_field(prefix, "symmetric")
++            entries = {
++                (
++                    quant_algo,
++                    self._resolve_layer_field(prefix, "group_size"),
++                    True if symmetric is None else symmetric,
++                )
++            }
++        if all(algo not in bits for algo, _, _ in entries):
+             return None
+         if len(entries) == 1:
+-            ((algo, group_size),) = entries
+-            if isinstance(group_size, int) and group_size > 0:
+-                return bits[algo], group_size
++            ((algo, group_size, symmetric),) = entries
++            if (
++                isinstance(group_size, int)
++                and group_size > 0
++                and isinstance(symmetric, bool)
++            ):
++                return bits[algo], group_size, symmetric
+         raise ValueError(
+-            f"INTx_PB_WO routed experts {prefix} need one quant_algo and "
+-            f"group_size for every expert and projection, got "
+-            f"{sorted(entries, key=str)}."
++            f"INTx_PB_WO routed experts {prefix} need one quant_algo, "
++            f"group_size and symmetric (true or false) for every expert and "
++            f"projection, got {sorted(entries, key=str)}."
+         )
+ 
+     @staticmethod
+@@ -2513,7 +2564,10 @@
+         if isinstance(layer, RoutedExperts):
+             int_format = self._int_pb_wo_experts_format(prefix, quant_algo)
+             if int_format is not None:
+-                return ModelOptIntPbWoMoEMethod(*int_format, layer.moe_config)
++                num_bits, group_size, symmetric = int_format
++                return ModelOptIntPbWoMoEMethod(
++                    num_bits, group_size, layer.moe_config, symmetric
++                )
+             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
+                 return Fp8MoEMethod(self.fp8_block_config, layer)
+             if quant_algo == "FP8":
