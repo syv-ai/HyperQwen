@@ -1,0 +1,210 @@
+Bound the speculative verifier's temporary FP32 storage on small GPUs.
+HQ_VERIFY_FP32_WORKSPACE=1 opts in for the linear verifier on Qwen4.
+Keep whole requests together and reuse storage on its original CUDA stream.
+Fall back for custom processors, adaptive verification and logprobs.
+
+Kind: feature
+What: opt-in bounded FP32 scratch for speculative verification
+Upstream: local
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM bounds or removes the FP32 sampling copy
+
+--- exported from 244678f (verify-fp32-workspace); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/envs.py b/envs.py
+index b4c02dc..b6911e0 100644
+--- a/envs.py
++++ b/envs.py
+@@ -277,6 +277,7 @@
+     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
+     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
+     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
++    HQ_VERIFY_FP32_WORKSPACE: bool = False
+     VLLM_KV_CACHE_LAYOUT: (
+         Literal["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"]
+         | None
+@@ -2051,6 +2052,7 @@
+     "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": lambda: int(
+         os.getenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "5")
+     ),
++    "HQ_VERIFY_FP32_WORKSPACE": lambda: os.getenv("HQ_VERIFY_FP32_WORKSPACE") == "1",
+     # KV Cache layout used throughout vllm.
+     # Some common values are:
+     # - LBNHC
+diff --git a/v1/worker/gpu/sample/sampler.py b/v1/worker/gpu/sample/sampler.py
+index cb6f88d..21ff118 100644
+--- a/v1/worker/gpu/sample/sampler.py
++++ b/v1/worker/gpu/sample/sampler.py
+@@ -88,6 +88,10 @@
+             bad_words_state,
+             *custom_logits_processors,
+         ]
++        # A custom processor can retain the logits past the current call.
++        self._hq_native = (
++            None if custom_logits_processors else tuple(self.logits_processors)
++        )
+ 
+         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
+         self.thinking_budget_state = ThinkingBudgetState(
+@@ -268,12 +272,15 @@
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
+         skip_top_k_top_p: bool = False,
++        workspace: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         if not np.any(self.needs_logits_processing[idx_mapping_np]):
+             return logits
+ 
+-        # Copy logits to a new FP32 tensor.
+-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
++        if workspace is None:
++            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
++        else:
++            logits = workspace[: logits.shape[0]].copy_(logits)
+ 
+         ctx = LogitsContext(
+             expanded_idx_mapping=expanded_idx_mapping,
+diff --git a/v1/worker/gpu/spec_decode/rejection_sampler.py b/v1/worker/gpu/spec_decode/rejection_sampler.py
+index c6f4f36..a0544cf 100644
+--- a/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -6,6 +6,7 @@
+ import numpy as np
+ import torch
+ 
++from vllm import envs
+ from vllm.config import SpeculativeConfig
+ from vllm.config.model import PROCESSED_LOGPROBS_MODES
+ from vllm.triton_utils import tl, triton
+@@ -159,6 +160,9 @@
+         watermark_key: int | None = None,
+     ):
+         self.sampler = sampler
++        self._hq_enabled = envs.HQ_VERIFY_FP32_WORKSPACE
++        self._hq_buffer: torch.Tensor | None = None
++        self._hq_stream: torch.cuda.Stream | None = None
+         self.watermark_key = watermark_key
+         if watermark_key is not None:
+             assert isinstance(sampler, GPUWatermarkSampler)
+@@ -260,6 +264,69 @@
+             "watermark_key": self.watermark_key,
+         }
+ 
++    def _hq_workspace(
++        self,
++        logits: torch.Tensor,
++        batch: InputBatch,
++        logprobs: tuple[int, int] | None,
++        limit: int,
++    ) -> tuple[int, torch.Tensor | None]:
++        # Only the linear verifier with one complete request per span.
++        rows, vocab = logits.shape
++        step = self.num_speculative_steps + 1
++        sampler = self.sampler
++        if (
++            not logits.is_cuda
++            or vocab != 248320
++            or step not in (3, 4, 8)
++            or rows <= step
++            or self.enable_adaptive_verification
++            or self.use_block_verification
++            or self.synthetic_conditional_rates is not None
++            or self.fly_window_size
++            or self.watermark_key is not None
++            or sampler.trace_replay_state is not None
++            or sampler.return_sampling_mask
++            or logprobs is not None
++            or torch.cuda.is_current_stream_capturing()
++        ):
++            return limit, None
++        # Reject processors registered after construction, including replacements.
++        native = sampler._hq_native
++        current = sampler.logits_processors
++        if (
++            native is None
++            or len(native) != 3
++            or len(current) != 3
++            or any(a is not b for a, b in zip(native, current))
++        ):
++            return limit, None
++        if (
++            len(batch.req_ids) != batch.num_reqs
++            or any(str(req).startswith("_warmup_") for req in batch.req_ids)
++            or int(batch.cu_num_logits_np[-1]) != rows
++            or len(batch.idx_mapping_np) != batch.num_reqs
++            or not np.any(sampler.needs_logits_processing[batch.idx_mapping_np])
++        ):
++            return limit, None
++
++        stream = torch.cuda.current_stream(logits.device)
++        if self._hq_buffer is None:
++            # At most 63 rows (under 60 MiB), and at most half the free memory.
++            # The existing chunk iterator must always fit one whole request.
++            free, _ = torch.cuda.mem_get_info(logits.device)
++            cap = min(limit, 63, free // (2 * _FP32_BYTES * vocab))
++            cap -= cap % step
++            if cap < step:
++                return step, None
++            self._hq_buffer = torch.empty(
++                (cap, vocab), dtype=torch.float32, device=logits.device
++            )
++            self._hq_stream = stream
++        elif self._hq_stream != stream or self._hq_buffer.device != logits.device:
++            return limit, None
++        return min(limit, self._hq_buffer.shape[0]), self._hq_buffer
++
+     def _verify(
+         self,
+         logits: torch.Tensor,
+@@ -272,6 +339,7 @@
+         expanded_idx_mapping: torch.Tensor,
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
++        workspace: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         processed_logits = self.sampler.apply_sampling_params(
+             logits,
+@@ -282,6 +350,7 @@
+             draft_sampled,
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
++            workspace=workspace,
+         )
+         sampled, num_sampled = rejection_sample(
+             processed_logits,
+@@ -323,6 +392,7 @@
+         pos: torch.Tensor,
+         max_chunk_logits: int,
+         logprobs_dims: tuple[int, int] | None,
++        workspace: torch.Tensor | None = None,
+     ) -> tuple[
+         torch.Tensor,
+         torch.Tensor,
+@@ -372,6 +442,7 @@
+                 input_batch.expanded_idx_mapping[lo:hi],
+                 input_batch.expanded_local_pos[lo:hi],
+                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
++                workspace=workspace,
+             )
+             chunk_logprobs = self._get_logprobs_tensors(
+                 sampled,
+@@ -450,6 +521,11 @@
+ 
+         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
++        workspace = None
++        if self._hq_enabled:
++            chunk_logit_limit, workspace = self._hq_workspace(
++                logits, input_batch, logprobs_dims, chunk_logit_limit
++            )
+         (
+             sampled,
+             num_sampled,
+@@ -463,6 +539,7 @@
+             pos,
+             chunk_logit_limit,
+             logprobs_dims,
++            workspace=workspace,
+         )
+ 
+         num_sampled, num_rejected = get_num_sampled_and_rejected(
