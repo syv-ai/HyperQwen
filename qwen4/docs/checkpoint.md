@@ -56,10 +56,23 @@ and the files without routed experts are hard-linked:
 
     python qwen4/scripts/int4_experts.py /models/q4-sm86-v2m GPTQ_DIR /models/q4-sm86-v2m-int4
 
+The same command takes a compressed-tensors checkpoint (llm-compressor, `W4A16` or `W4A16_ASYM`) in place of
+`GPTQ_DIR`. An asymmetric one, such as most AWQ exports, keeps its zero points: 4 bits per group, 4.156 bits per weight
+at group 128. AWQ can move a scale out of the experts into the norm before them, and the checkpoint the experts go into
+has no such norm, so the script compares every bf16 tensor of the layers (router, norms, hyper-connections) between
+the two and refuses experts whose surroundings differ.
+
 On the 3090 with g128 experts, the card holds 1.45 GB less at the same `KVM` and QA gives 64/65 (NVFP4: 65/65).
 Speed is NVFP4's within the box's noise: `MODE=conc` 2,825 to 2,947 tok/s at 96 streams, `MODE=mtp` prose 231,
 math 401 and code 392 tok/s. Given to the KV cache (`KVM=3900000000` in `MODE=conc`), the saved memory holds 182,044
 tokens instead of 121,344.
+
+Asymmetric g128 experts of an AWQ checkpoint, next to NVFP4 in one session on a 3090: the card holds 1.4 GB less and QA
+gives 65/65 for both. `MODE=conc` (`KVM=2300000000`) gives 3,421 to 3,435 tok/s at 96 streams (NVFP4 3,298 to 3,312)
+and 190 tok/s for one (197): `moe-fp4-decode` computes NVFP4 experts only. `MODE=mtp` gives prose 250, math 467
+and code 440 tok/s (249, 441, 453), `MODE=dflash` 233, 529 and 493 (228, 505, 479). `KVM=3600000000` fits too and holds
+168,049 tokens instead of 107,349. The NLL of `docs/*.md`, `qwen4/docs/*.md` and `qwen4/bench/*.py`
+(`eval_nll_mix.py 16`) is 2.492 (2.475): these experts are a little further from the original than the NVFP4 ones.
 
 The GDN in/out projections then go to int4 at load time (w4-gdn), from a GPTQ sidecar made once per checkpoint:
 
