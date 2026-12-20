@@ -91,6 +91,7 @@ re-export and may be edited; the hunks may not.
 | marlin-moe-w13-scales | fix for stock vLLM: the Marlin MoE path of GPTQ, AWQ and other int-weight experts permuted w13's group scales with K taken as the intermediate partition instead of the hidden size, so a partition no larger than the group (TP=4 at group 128 on Qwen4) got the single-group permutation and wrong expert output. CPU test: `bench/test_marlin_moe_scales.py` | none |
 | moe-int4-experts | routed experts in ModelOpt `INT4_PB_WO`: symmetric int4, one bf16 scale per 128 or 64 input columns, on Marlin WNA16 (the INT8_PB_WO MoE method, now parametric in the bit width). From a GPTQ checkpoint with `scripts/int4_experts.py`, see [Checkpoint](checkpoint.md). `moe-managed` places them too | none |
 | hisparse-resident-import-cap | caps uncached post-import tail pages in `HiSparseResidentManager.get_num_blocks_to_allocate` when `apply_admission_cap=True`, preventing scheduler livelock on partial `HOST_CHATS` hits with a long uncached tail | always on |
+| verify-fp32-workspace | reuse up to 63 rows for the verifier's FP32 sampling copy on the original CUDA stream | `HQ_VERIFY_FP32_WORKSPACE` (0) |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer
@@ -102,5 +103,17 @@ projection and pass the weight agreement check on each rank.
 The kernels were tuned on SM86, and most gate on it (`get_device_capability() == (8, 6)`), so other GPUs keep
 vLLM's paths. The exception is `moe-fp4-decode` (`HQ_MOE_FP4`): it checks dtype, layout and row count, not the
 GPU, and also runs on SM89 (RTX 4090: QA 65/65 with it on). `HQ_MOE_FP4=0` turns it off. The knobs
-are read through `os.environ`, not registered in `envs.py`; hq-compile-hash adds every `HQ_*` variable to the
+are generally read through `os.environ`. The workspace switch is registered in `vllm.envs`.
+The hq-compile-hash patch adds every `HQ_*` variable to the
 torch.compile cache key, so changing one recompiles instead of loading a graph traced under another setting.
+
+On memory-constrained cards, try `HQ_VERIFY_FP32_WORKSPACE=1` in the server environment if
+the FP32 copy in `Sampler.apply_sampling_params` runs out of memory during speculative verification.
+With a vocabulary of 248,320 entries, 126 rows take about 119 MiB. The optional buffer keeps
+at most 63 rows (under 60 MiB) and at most half the free memory at first use. It stays allocated
+for that verifier. Smaller chunks can add kernel launches. Each chunk holds complete requests.
+If even one request exceeds the allowance, the verifier uses a temporary copy per request.
+
+This applies to linear verification with 2, 3 or 7 draft tokens and built-in processors.
+Custom processors, logprobs, compacted adaptive verification and graph capture keep the
+ordinary path. The buffer does not resize the KV cache or change the maximum context length.
