@@ -59,3 +59,4 @@ qsa-indexer-fp8-sm86.patch
 marlin-moe-w13-scales.patch
 moe-int4-experts.patch
 hisparse-resident-import-cap.patch
+marlin-scale-workspace.patch

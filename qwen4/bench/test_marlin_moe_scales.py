@@ -1,17 +1,21 @@
-"""Check marlin-moe-w13-scales on CPU: python qwen4/bench/test_marlin_moe_scales.py
+"""Check Marlin MoE scales on CPU with python qwen4/bench/test_marlin_moe_scales.py
 
 Needs the installed Qwen4 track, no GPU and no model. The WNA16 MoE oracle's Marlin paths (GPTQ layout and AWQ
 layout) must permute each projection's group scales by its own K: w13's is the hidden size, w2's the intermediate
 size. The weight repacks are CUDA ops and are replaced by stand-ins; the scales are what is checked, against the
-Marlin permutations written out here.
+Marlin permutations written out here. For NVFP4, check the scale factor and bound the intermediate tensors.
 """
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
+from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+    _nvfp4_compute_scale_factor,
+)
 
 # Marlin's scale permutations (marlin_utils.get_scale_perms): per group, and for a single group
 PERM = [i + 8 * j for i in range(8) for j in range(8)]
@@ -74,6 +78,45 @@ class MarlinScales(unittest.TestCase):
                 w13, w2, w13_in, w2_in = run(256)
                 self.assertTrue(torch.equal(w13, permuted(w13_in, grouped=True)))
                 self.assertTrue(torch.equal(w2, permuted(w2_in, grouped=True)))
+
+
+class NVFP4ScaleFactor(unittest.TestCase):
+    def test_positive_maximum(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for values, expected in (
+                ([], 1.0),
+                ([0.0, -1.0, float("nan")], 1.0),
+                ([float("nan"), 14, -5, 28], 16.0),
+                ([1, float("inf")], 1.0),
+                ([0, 7, 14, 28], 16.0),
+                ([28.25, 0], 8.0),
+                ([224, 56], 2.0),
+                ([448, 1], 1.0),
+                ([896], 1.0),
+            ):
+                with self.subTest(dtype=dtype, values=values):
+                    scales = torch.tensor(values, dtype=dtype)
+                    self.assertEqual(_nvfp4_compute_scale_factor(scales, torch.bfloat16), expected)
+                    self.assertEqual(_nvfp4_compute_scale_factor(scales, torch.half), 1.0)
+
+    def test_no_full_size_intermediates(self):
+        # A dense boolean gather also needs an int64 index per dimension
+        # per selected scale. Check the common BF16 path without a large allocation.
+        sizes = []
+
+        class TrackSizes(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                result = func(*args, **(kwargs or {}))
+                if isinstance(result, torch.Tensor):
+                    sizes.append(result.numel())
+                return result
+
+        scales = torch.ones((8, 64, 32), dtype=torch.bfloat16).transpose(1, 2)
+        scales[-1, -1, -1] = 56
+        with TrackSizes():
+            factor = _nvfp4_compute_scale_factor(scales, torch.bfloat16)
+        self.assertEqual(factor, 8.0)
+        self.assertLess(max(sizes), scales.numel())
 
 
 if __name__ == "__main__":
