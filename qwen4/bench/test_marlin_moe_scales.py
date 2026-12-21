@@ -4,6 +4,7 @@ Needs the installed Qwen4 track, no GPU and no model. The WNA16 MoE oracle's Mar
 layout) must permute each projection's group scales by its own K: w13's is the hidden size, w2's the intermediate
 size. The weight repacks are CUDA ops and are replaced by stand-ins; the scales are what is checked, against the
 Marlin permutations written out here. For NVFP4, check the scale factor and bound the intermediate tensors.
+Check CUDA sleep-mode head ordering and temporary allocation lifetime with CPU stand-ins.
 """
 import unittest
 from types import SimpleNamespace
@@ -157,6 +158,109 @@ class SleepMarlinHead(unittest.TestCase):
                     )
                 self.assertEqual(seen, expected)
                 self.assertEqual([key for key, _ in pairs], order)
+
+
+class SleepHeadWorkspace(unittest.TestCase):
+    def test_pool_selection(self):
+        from vllm.model_executor.kernels.linear.mixed_precision import marlin
+
+        head = "language_model.lm_head"
+        arch = "Qwen4MoeForConditionalGeneration"
+        for enabled, cuda, name, model, sleep, expected in (
+            (True, True, head, arch, True, True),
+            (False, True, head, arch, True, False),
+            (True, False, head, arch, True, False),
+            (True, True, "other.lm_head", arch, True, False),
+            (True, True, head, "OtherModel", True, False),
+            (True, True, head, arch, False, False),
+            (True, True, head, None, True, False),
+        ):
+            cfg = SimpleNamespace(model_config=SimpleNamespace(architecture=model, enable_sleep_mode=sleep))
+            with (
+                self.subTest(enabled=enabled, cuda=cuda, name=name, model=model, sleep=sleep),
+                patch.object(marlin, "envs", SimpleNamespace(VLLM_HQ_MARLIN_TEMP_POOL=enabled)),
+                patch.object(marlin.current_platform, "is_cuda", return_value=cuda),
+                patch.object(marlin, "get_current_vllm_config_or_none", return_value=cfg if model else None),
+            ):
+                self.assertEqual(marlin._use_sleep_head_pool(SimpleNamespace(prefix=name)), expected)
+
+    def test_only_transpose_uses_temporary_pool(self):
+        from contextlib import contextmanager
+
+        from vllm.model_executor.kernels.linear.mixed_precision import marlin
+
+        calls = []
+
+        @contextmanager
+        def use_pool(pool, device):
+            self.assertEqual(device, weight.device)
+            calls.append("enter")
+            try:
+                yield
+            finally:
+                calls.append("exit")
+
+        class Weight:
+            device = torch.device("cuda:1")
+
+            def __init__(self):
+                self.data = self
+
+            def is_contiguous(self):
+                return contiguous
+
+            def contiguous(self):
+                calls.append("copy")
+                return "scratch"
+
+        def repack(source, **kwargs):
+            self.assertEqual(source, "scratch")
+            calls.append("repack")
+            if fail:
+                raise RuntimeError("repack failed")
+            return "packed"
+
+        def transform(layer, name, fn):
+            if name == "weight":
+                fn(weight)
+
+        kernel = SimpleNamespace(
+            w_q_name="weight", w_zp_name="zp", w_s_name="scales", _transform_param=transform,
+            config=SimpleNamespace(partition_weight_shape=(2048, 8192), group_size=128,
+                                   zero_points=True, weight_type=SimpleNamespace(size_bits=4)),
+        )
+        stream = SimpleNamespace(synchronize=lambda: calls.append("sync"))
+        for active, contiguous, fail in ((True, False, False), (False, False, False),
+                                         (True, True, False), (True, False, True)):
+            weight = Weight()
+            layer = SimpleNamespace(weight=weight)
+            calls.clear()
+            with (
+                self.subTest(active=active, contiguous=contiguous, fail=fail),
+                patch.object(marlin, "_use_sleep_head_pool", return_value=active),
+                patch.object(marlin, "BasevLLMParameter", Weight),
+                patch.object(marlin, "permute_param_layout_"),
+                patch.object(marlin, "marlin_pad_qweight", side_effect=lambda q, *args: q),
+                patch.object(marlin.ops, "gptq_marlin_repack", side_effect=repack),
+                patch.object(torch.cuda, "MemPool", return_value=object()) as pool,
+                patch.object(torch.cuda, "use_mem_pool", use_pool),
+                patch.object(torch.cuda, "current_stream", return_value=stream) as current,
+            ):
+                run = marlin.MarlinLinearKernel.process_weights_after_loading
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "repack failed"):
+                        run(kernel, layer)
+                    self.assertIs(weight.data, weight)
+                else:
+                    run(kernel, layer)
+                    self.assertEqual(weight.data, "packed")
+                if active and not contiguous:
+                    current.assert_called_once_with(weight.device)
+                    self.assertEqual(calls, ["enter", "copy", "exit", "repack", "sync"])
+                else:
+                    pool.assert_not_called()
+                    current.assert_not_called()
+                    self.assertEqual(calls, ["copy", "repack"])
 
 
 if __name__ == "__main__":

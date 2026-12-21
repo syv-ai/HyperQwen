@@ -61,3 +61,4 @@ moe-int4-experts.patch
 hisparse-resident-import-cap.patch
 marlin-scale-workspace.patch
 sleep-marlin-head.patch
+marlin-head-temp-pool.patch
