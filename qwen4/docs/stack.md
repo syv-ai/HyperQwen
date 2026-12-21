@@ -92,6 +92,7 @@ re-export and may be edited; the hunks may not.
 | moe-int4-experts | routed experts in ModelOpt `INT4_PB_WO`: symmetric int4, one bf16 scale per 128 or 64 input columns, on Marlin WNA16 (the INT8_PB_WO MoE method, now parametric in the bit width). From a GPTQ checkpoint with `scripts/int4_experts.py`, see [Checkpoint](checkpoint.md). `moe-managed` places them too | none |
 | hisparse-resident-import-cap | caps uncached post-import tail pages in `HiSparseResidentManager.get_num_blocks_to_allocate` when `apply_admission_cap=True`, preventing scheduler livelock on partial `HOST_CHATS` hits with a long uncached tail | always on |
 | marlin-scale-workspace | Reduce NVFP4 Marlin scales before converting the maximum to FP32. Avoids allocating indices for every positive scale during expert repacking, where sleep mode can run out of memory (#586). Adapted from [vLLM #55103](https://github.com/vllm-project/vllm/pull/55103). CPU test in `bench/test_marlin_moe_scales.py`. | always on |
+| sleep-marlin-head | Experimental for #586. Repack the head first and keep the configured allocator split policy during Qwen4 CUDA sleep-mode loading. Tested in TP2 with a reduced KV budget and eager execution. A tight fit on a single 24 GB card remains unverified. | Qwen4 with `--enable-sleep-mode` |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer

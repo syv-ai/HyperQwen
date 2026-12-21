@@ -119,5 +119,45 @@ class NVFP4ScaleFactor(unittest.TestCase):
         self.assertLess(max(sizes), scales.numel())
 
 
+class SleepMarlinHead(unittest.TestCase):
+    def test_only_qwen4_cuda_sleep_moves_the_head(self):
+        from unittest.mock import Mock
+
+        from vllm.model_executor.model_loader import utils
+
+        order = ["before", "language_model.lm_head", "after"]
+        reordered = [order[1], order[0], order[2]]
+        qwen = "Qwen4ExpForConditionalGeneration"
+        for name, sleep, device, cached, expected in (
+            (qwen, True, "cuda", False, reordered),
+            (qwen, True, "cuda", True, reordered),
+            (qwen, False, "cuda", False, order),
+            (qwen, True, "cpu", False, order),
+            ("OtherModel", True, "cuda", False, order),
+        ):
+            with self.subTest(model=name, sleep=sleep, device=device, cached=cached):
+                seen = []
+                method = Mock(spec=utils.QuantizeMethodBase)
+                method.requires_device_loading = False
+                method.process_weights_after_loading.side_effect = lambda layer: seen.append(layer.name)
+                pairs = [(key, SimpleNamespace(name=key, quant_method=method)) for key in order]
+                model = type(name, (), {})()
+                model.named_modules = lambda: iter(pairs)
+                if cached:
+                    model._ckpt_modules = pairs
+                with (
+                    patch.object(utils, "maybe_retie_word_embeddings"),
+                    patch.object(utils, "is_weights_pre_processed", return_value=False),
+                    patch.object(utils, "finalize_model_weights"),
+                    patch.object(utils, "release_device_memory_under_pressure"),
+                    patch("vllm.model_executor.model_loader.reload.direct.direct_reload_enabled", return_value=False),
+                ):
+                    utils.process_weights_after_loading(
+                        model, SimpleNamespace(enable_sleep_mode=sleep), torch.device(device)
+                    )
+                self.assertEqual(seen, expected)
+                self.assertEqual([key for key, _ in pairs], order)
+
+
 if __name__ == "__main__":
     unittest.main()
