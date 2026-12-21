@@ -8,15 +8,20 @@ The sleep tests simulate transfers and failures without creating a GPU context.
 """
 import ctypes
 import os
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from vllm.device_allocator import AllocationData, cumem
 from vllm.v1.hisparse import hq_host_alloc as ha
 from vllm.v1.hisparse import runtime
+
+# Image builds have no CUDA driver. Exercise the Python allocator's existing
+# fallback for an absent extension and replace its device hooks in the tests.
+with patch.dict(sys.modules, {"vllm.cumem_allocator": None}):
+    from vllm.device_allocator import AllocationData, cumem
 
 
 class Runtime:
