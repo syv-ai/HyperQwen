@@ -174,6 +174,13 @@ jobs:
           [ "$(args "$RUNNER_TEMP/example.yaml")" = 2 ]
           grep -q -E 'source: /data/models$' "$RUNNER_TEMP/example.yaml"
           grep -q -E 'count: -1$' "$RUNNER_TEMP/example.yaml"
+          # Check that Compose preserves the quotes in the browser example's JSON argument.
+          grep '^SERVE_ARGS=--allowed-origins ' qwen4/docs/docker.md > qwen4/.env
+          docker compose -f qwen4/docker-compose.yml config --format json | python3 -c '
+          import json, sys
+          cmd = json.load(sys.stdin)["services"]["qwen4"]["command"]
+          assert cmd[:2] == ["serve", "--allowed-origins"] and len(cmd) == 3, cmd
+          assert json.loads(cmd[2]) == ["https://ui.example.org"], cmd'
           rm qwen4/.env
 
       # the entrypoint against a stub Hub: the image build runs it too, here it fails before the build starts
