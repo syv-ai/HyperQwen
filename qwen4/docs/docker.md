@@ -56,6 +56,27 @@ Compose gives the container the first card, as its device 0. For another one put
 `CUDA_VISIBLE_DEVICES=<index>` into `qwen4/.env`. A `CUDA_VISIBLE_DEVICES` of the shell is not passed on: it
 numbers the host's cards.
 
+### Browser clients
+
+The pinned vLLM allows no cross-origin browser requests by default. If a page calls the API directly
+from another origin, copy the page's `location.origin` (scheme, host and port, without a path or trailing
+slash). Replace the example origin below with that value in `qwen4/.env`.
+
+```dotenv
+SERVE_ARGS=--allowed-origins '["https://ui.example.org"]'
+```
+
+Keep the single quotes around the JSON array so Compose passes the double quotes through. If you already
+set `SERVE_ARGS`, append the option to the same line. Run `docker compose up -d qwen4` again, keeping your
+usual mode and settings. Without Compose, pass `--allowed-origins '["https://ui.example.org"]'` after
+`serve` in the Docker command or at the end of the `serve.sh` command.
+
+In the browser's Network tab, check the `OPTIONS` request for a JSON POST. A successful preflight should
+return `Access-Control-Allow-Origin` with that exact origin. The POST still needs the configured API key.
+Keep shared keys out of browser code. A server-side client can call the API without changing CORS.
+
+### Image checks
+
 **How this was tested** (2026-12-08). The Dockerfile's steps ran one by one on the 3090 box, and what they made was
 started there from its entrypoint in all three modes. It fetched the checkpoint and the drafter at their pinned
 revisions, compiled its kernels with the image's own toolkit (11 minutes to the first `/health` in `MODE=mtp`, 8 in

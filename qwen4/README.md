@@ -142,6 +142,8 @@ Settings measured on 12 and 16 GB cards: [Other cards](docs/other-cards.md#two-c
   normally ([#526](https://github.com/syv-ai/HyperQwen/issues/526)). `bash qwen4/bench/which_switch.sh` starts
   the mode with one switch off at a time and prints which one brings the text back: add its table there.
 - **A request is refused as too long**: [Modes](#modes) has the limits, [Options](#options) raises them.
+- **A browser blocks a request that works in curl**: if the page calls the API from another origin,
+  [allow that page's origin](docs/docker.md#browser-clients).
 - **Without Docker, the first start stops in a compile step**: [the cases testers ran into](docs/other-cards.md)
 
 Anything else: [open an issue](https://github.com/syv-ai/HyperQwen/issues/new/choose) with the last lines of the
