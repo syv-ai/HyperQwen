@@ -1,5 +1,5 @@
 With a grammar (json_schema, tools held to their schema) and thinking on, the request's stop tokens are masked while
-the prompt's <think> is open. vLLM applies the grammar from the reasoning end on, so a model that wrote its answer
+the <think> the prompt ends with is open. vLLM applies the grammar from the reasoning end on, so a model that wrote its answer
 inside the reasoning and then sampled <|im_end|> finished with finish_reason stop and no content. Now it has to close
 the reasoning first, and the grammar holds the answer. A prompt without an open block keeps its stops, and a request
 without a grammar is as before. The mask also covers the drafts of a speculative step.
@@ -13,21 +13,12 @@ Upstream: vllm-project/vllm#55420 (open; #55562 and #52260 closed unmerged)
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM masks the stop tokens before the reasoning end of a constrained request
 
---- exported from 863bdf3 (reasoning-stop-mask); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from d8db604 (reasoning-stop-mask); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/structured_output/__init__.py b/v1/structured_output/__init__.py
-index 8f65376..696c775 100644
+index 8f65376..89409ad 100644
 --- a/v1/structured_output/__init__.py
 +++ b/v1/structured_output/__init__.py
-@@ -23,7 +23,7 @@
-     allocate_token_bitmask,
-     strip_speculative_padding,
- )
--from vllm.v1.token_buffer import TokenIdsView
-+from vllm.v1.token_buffer import TokenIdsView, rfind_tokens
- 
- if TYPE_CHECKING:
-     import numpy.typing as npt
 @@ -216,7 +216,7 @@
          """Fill one bitmask row per entry.
  
@@ -37,7 +28,7 @@ index 8f65376..696c775 100644
          """
          assert self._grammar_bitmask is not None
          for grammar, index, apply_bitmask, masked_ids in batch:
-@@ -237,29 +237,66 @@
+@@ -237,29 +237,63 @@
      ) -> Future:
          return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
  
@@ -45,11 +36,10 @@ index 8f65376..696c775 100644
 +    def _stops_masked_in_reasoning(
 +        request: "Request", reasoner: "ReasoningParser"
 +    ) -> set[int]:
-+        """The request's stop tokens, if its prompt leaves reasoning open.
++        """Stop tokens that would end the request before its constrained output.
 +
-+        One sampled there would finish the request without the constrained
-+        output. Without an open block (e.g. a raw completion prompt) the
-+        reasoning end may never come, so stopping has to stay possible.
++        Empty unless the prompt ends by opening reasoning and the parser sees
++        its end token: otherwise the reasoning end may never come.
 +        """
 +        params = request.sampling_params
 +        start, end = reasoner.reasoning_start_str, reasoner.reasoning_end_str
@@ -58,12 +48,12 @@ index 8f65376..696c775 100644
 +        start_id, end_id = reasoner.vocab.get(start), reasoner.vocab.get(end)
 +        if start_id is None or end_id is None:
 +            return set()
-+        ends = reasoner.reasoning_end_token_ids | {end_id}
-+        prompt = request.prompt_token_ids or []
-+        last = rfind_tokens(prompt, ends | {start_id})
-+        if last < 0 or prompt[last] != start_id:
++        # Templates may add a newline after the start token.
++        if start_id not in (request.prompt_token_ids or [])[-2:]:
 +            return set()
-+        return params.all_stop_token_ids - ends
++        if not reasoner.is_reasoning_end_streaming([end_id], [end_id]):
++            return set()
++        return params.all_stop_token_ids - reasoner.reasoning_end_token_ids - {end_id}
 +
      def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
 -        """Implicit reasoning-end tokens the grammar rejects as first content.
@@ -74,10 +64,8 @@ index 8f65376..696c775 100644
 -        with it would make the output invalid. These stay masked while the
 -        request reasons. The grammar does not advance before reasoning ends,
 -        so the set is fixed per request.
-+        These are its stop tokens (see `_stops_masked_in_reasoning`) and the
-+        implicit reasoning ends (e.g. a tool-call start) the grammar rejects
-+        as first content: such a token ends reasoning and is also the first
-+        content token, so it would make the output invalid. The grammar does
++        These are its stop tokens and the implicit reasoning ends (e.g. a
++        tool-call start) the grammar rejects as first content. The grammar does
 +        not advance before reasoning ends, so the set is fixed per request.
          """
          structured_req = request.structured_output_request
@@ -104,8 +92,8 @@ index 8f65376..696c775 100644
 +                if implicit_ends:
 +                    grammar = structured_req.grammar
 +                    assert isinstance(grammar, StructuredOutputGrammar)
-+                    # Read the grammar's mask: asked to accept a special token
-+                    # it rejects, xgrammar logs a warning.
++                    # xgrammar logs a warning for each special token it is asked
++                    # to accept and rejects, so read its mask instead.
 +                    bitmask = allocate_token_bitmask(1, vocab_size)
 +                    grammar.fill_bitmask(bitmask, 0)
 +                    row = bitmask[0].numpy().view(np.uint32)

@@ -68,7 +68,7 @@ class Mask(unittest.TestCase):
         self.assertEqual(self.rows([TEXT, END, OPEN, CLOSE]), [reasoning, reasoning, {OPEN}, {CLOSE}, STOPS])
 
     def test_without_an_open_block_the_request_can_stop(self):
-        for prompt in ((TEXT,), (START, TEXT)):
+        for prompt in ((TEXT,), (START, TEXT), (START, THINK, TEXT, IM_END, START, TEXT)):
             self.assertLessEqual(STOPS, self.rows(prompt=prompt)[0], prompt)
 
     def test_an_end_given_as_a_stop_token_stays_allowed(self):
