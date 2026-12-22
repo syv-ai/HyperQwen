@@ -161,6 +161,12 @@ What the recipe sets, and why:
   same to the last bit with either block size (`repeat_check.py` with `COMPARE=`). The ring has a record for
   every draft row a step can have, so with the 63 rows of a step that copies (`KCOPY`, below) the block is 784
   tokens in `MODE=mtp` and 864 in `MODE=dflash`.
+- `--no-async-scheduling` at the end of the launch command turns off the asynchronous scheduler that
+  `serve.sh` requests by default. With `MODE=dflash`, try both settings on your own mix of prompts.
+  Warm up each level of concurrency on both boots, then time the same requests in the same order.
+  Compare time to first token and total output tokens divided by elapsed time for the whole batch.
+  Check the answers too. Changing the schedule can change which requests run together and
+  [greedy answers can differ](benchmarks.md).
 - `--max-num-batched-tokens`: a prompt is read in chunks of 2048 tokens in `MODE=mtp` and `MODE=dflash` at the
   mode's own KV cache size, of 1024 in `MODE=conc` (its KV cache takes what the card has) and with a larger `KVM`,
   and of 4096 with `HOST_KV`. On the 3090 with the defaults, 2048 against 1024: a prompt of 1,500 / 2,500 / 3,500
