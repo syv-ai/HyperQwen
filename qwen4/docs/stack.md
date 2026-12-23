@@ -94,6 +94,7 @@ re-export and may be edited; the hunks may not.
 | marlin-scale-workspace | Reduce NVFP4 Marlin scales before converting the maximum to FP32. Avoids allocating indices for every positive scale during expert repacking, where sleep mode can run out of memory (#586). Adapted from [vLLM #55103](https://github.com/vllm-project/vllm/pull/55103). CPU test in `bench/test_marlin_moe_scales.py`. | always on |
 | sleep-marlin-head | Experimental for #586. Repack the head first and keep the configured allocator split policy during Qwen4 CUDA sleep-mode loading. Tested in TP2 with a reduced KV budget and eager execution. A tight fit on a single 24 GB card remains unverified. | Qwen4 with `--enable-sleep-mode` |
 | marlin-head-temp-pool | Place the temporary transpose of a non-contiguous Qwen4 Marlin output head in a short-lived CUDA pool. The repacked weight stays in the sleep allocator. Synchronizes the current stream once at load time. | opt in with `VLLM_HQ_MARLIN_TEMP_POOL=1` and `--enable-sleep-mode` |
+| sleep-screen-tiles | Build the single-GPU target screen directly from biased checkpoint bytes in tiles of up to 8192 rows. Preserve the full head for Marlin and report the transpose layout when the sleep pool option is active. | existing target screen and pool settings |
 
 For W4 calibration, use a fresh eager server, a fresh output directory and one calibration client.
 The client arms collection after startup. Each rank checks the corpus token count for each registered layer

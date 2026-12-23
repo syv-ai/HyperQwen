@@ -202,6 +202,10 @@ class SleepHeadWorkspace(unittest.TestCase):
 
         class Weight:
             device = torch.device("cuda:1")
+            shape = (128, 8192)
+
+            def stride(self):
+                return (8192, 1) if contiguous else (1, 128)
 
             def __init__(self):
                 self.data = self

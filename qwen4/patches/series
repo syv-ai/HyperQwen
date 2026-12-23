@@ -62,3 +62,4 @@ hisparse-resident-import-cap.patch
 marlin-scale-workspace.patch
 sleep-marlin-head.patch
 marlin-head-temp-pool.patch
+sleep-screen-tiles.patch
