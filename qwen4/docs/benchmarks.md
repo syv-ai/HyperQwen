@@ -59,7 +59,9 @@
   bf16 step of each other (`TIE`, 0.13) it prints `TIE` and does not count it. `OTHER=3` puts an unrelated request
   before every third run. `SAVE=file` and `COMPARE=file` compare two boots: a host-side change (the scheduler
   shortcut, the metadata reuse) has to reproduce the saved run to the last digit, as long as both boots read the
-  same Triton cache. Both limits are under "Greedy decoding repeats" below.
+  same Triton cache. A comparison needs the same prompt names and both output modes on each boot. An
+  incomplete reference or a change that adds or removes the long `select` prompt exits 2 before generation.
+  Both limits are under "Greedy decoding repeats" below.
 - `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from

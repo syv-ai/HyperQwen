@@ -33,7 +33,17 @@ N = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 T = int(sys.argv[2]) if len(sys.argv) > 2 else 48
 OTHER = int(os.environ.get("OTHER", "0"))
 SAVE, COMPARE = os.environ.get("SAVE"), os.environ.get("COMPARE")
-base = json.load(open(COMPARE)) if COMPARE else None
+base = None
+if COMPARE:
+    with open(COMPARE) as reference:
+        try:
+            base = json.load(reference)
+        except json.JSONDecodeError:
+            print("Invalid JSON in COMPARE")
+            sys.exit(2)
+    if not isinstance(base, dict) or not base:
+        print("COMPARE needs a nonempty object written by SAVE")
+        sys.exit(2)
 saved = {}
 URL = f"http://127.0.0.1:{os.environ.get('PORT', '8000')}/v1/chat/completions"
 with urllib.request.urlopen(URL.replace("chat/completions", "models"), timeout=60) as r:
@@ -53,6 +63,13 @@ if MML >= SELECT + T + 100:
                    + ASK.replace("Section 2", "Part 1, section 2"))
 else:
     print(f"(no prompt above 2048 tokens: the server's context is {MML}; MML=4096 or more adds one)")
+if base is not None:
+    expected = {f"{name}/{mode}" for name in P for mode in ("text", "logprobs")}
+    if expected != base.keys():
+        print("COMPARE needs the same prompts and output modes in both runs. Check context length and output limit.")
+        print("Missing from the saved run", sorted(expected - base.keys()))
+        print("Only in the saved run", sorted(base.keys() - expected))
+        sys.exit(2)
 def ask(prompt, max_tokens, logprobs):
     b = {"model": "qwen4", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, "temperature": 0,
          "chat_template_kwargs": {"enable_thinking": False}}
@@ -103,9 +120,7 @@ for name, prompt in P.items():
         key = f"{name}/{'logprobs' if logprobs else 'text'}"
         saved[key] = json.loads(json.dumps(runs[0]))
         if base is not None:
-            if key not in base:
-                line += "  (not in the saved run)"
-            elif base[key] == saved[key]:
+            if base[key] == saved[key]:
                 line += "  (matches the saved run)"
             else:
                 bad += 1; off_saved += 1
@@ -127,7 +142,8 @@ for name, prompt in P.items():
                   f"{first[False][0][:60]!r} against {full[:60]!r} (text only goes through the LM-head screen where "
                   "there is one: HQ_LM_SCREEN=0 tells whether it is the screen)", flush=True)
 if SAVE:
-    json.dump(saved, open(SAVE, "w"))
+    with open(SAVE, "w") as target:
+        json.dump(saved, target)
 if off_saved and off_saved == bad:
     print("(every run repeats and only the saved run differs: unless the kernels, the card or the checkpoint changed, "
           "the two boots took different autotuned configurations from their Triton caches; see the end of this "
