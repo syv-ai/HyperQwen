@@ -1,0 +1,58 @@
+Repack the output head before the smaller layers fill the CUDA sleep pool. Keep the configured allocator policy during weight loading so those layers can reuse the large free segments. No change to CuMem, the runtime split limit, or the CPU backup policy.
+
+Kind: fix
+What: reuse head repacking buffers during Qwen4 sleep-mode loading
+Upstream: local experiment for HyperQwen #586 on the pinned Qwen4 track
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the pinned loader bounds peak repacking memory under sleep mode
+
+--- exported from 08baded (sleep-marlin-head); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/model_loader/utils.py b/model_executor/model_loader/utils.py
+index 5b01f95..b6094de 100644
+--- a/model_executor/model_loader/utils.py
++++ b/model_executor/model_loader/utils.py
+@@ -167,7 +167,17 @@
+     if direct_reload_enabled():
+         record_checkpoint_layout(model)  # cold start only; reloads reuse it
+ 
+-    for name, module in model.__dict__.get("_ckpt_modules") or model.named_modules():
++    modules = model.__dict__.get("_ckpt_modules") or model.named_modules()
++    if (
++        type(model).__name__ == "Qwen4ExpForConditionalGeneration"
++        and model_config.enable_sleep_mode
++        and getattr(target_device, "type", None) == "cuda"
++        and not is_weights_pre_processed()
++    ):
++        # The large Marlin head needs two full-shard temporaries. Process
++        # it while the sleep pool still has room, preserving all other order.
++        modules = sorted(modules, key=lambda item: item[0] != "language_model.lm_head")
++    for name, module in modules:
+         quant_method = getattr(module, "quant_method", None)
+         if isinstance(quant_method, QuantizeMethodBase):
+             if (
+diff --git a/v1/worker/gpu_worker.py b/v1/worker/gpu_worker.py
+index d4384c1..ae98bd4 100644
+--- a/v1/worker/gpu_worker.py
++++ b/v1/worker/gpu_worker.py
+@@ -655,10 +655,19 @@
+     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
+     # to hijack tensor allocation.
+     def load_model(self, *, load_dummy_weights: bool = False) -> None:
++        # The sleep pool retains repack scratch until load_model returns.
++        # Let smaller layers reuse the head buffers under the caller's policy.
++        reuse_head = (
++            current_platform.is_cuda()
++            and self.model_config.enable_sleep_mode
++            and self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
++        )
+         with (
+             self._maybe_get_memory_pool_context(tag="weights"),
+             set_current_vllm_config(self.vllm_config),
+-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
++            nullcontext() if reuse_head else self._scoped_allocator_max_split(
++                max_split_size_mb=_MAX_SPLIT_SIZE_MB
++            ),
+             self._external_weight_charges.track(),
+         ):
+             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
