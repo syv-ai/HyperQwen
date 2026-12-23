@@ -245,6 +245,13 @@ What the recipe sets, and why:
   free, so that the page cache holds the file, one stream costs the same (207-210 tok/s on prose against 228 in
   the same minutes), 96 streams lose 14-15%, and the 300k-token prompt starts to answer after 75 s. A slower disk
   than an NVMe SSD was not measured.
+
+  The table predates `ple-read-ahead`, which reads the rows of a prompt's next chunk while the card runs this one
+  and needs io_uring, which Docker's default seccomp profile blocks: there the numbers above hold. On a 3090 Ti
+  (`MODE=mtp`, 2048-token chunks, a Samsung 980 PRO) the first token of a 1k / 4k / 16k / 64k-token prompt comes
+  after 156 / 545 / 2,099 / 8,420 ms instead of 193 / 712 / 2,759 / 10,872, with the same tokens and log-probs; the
+  decode speed does not change. The log says which reader runs: `PLE disk offload reads rows with O_DIRECT
+  (io_uring, 16 threads)`, or `through the page cache` and why.
 - `HQ_LM_SCREEN=1`. Vocabulary-sharded target heads use the normal tensor-parallel logits processor.
   An unsharded head reads a 4-bit plane of itself first and rescores only the rows that can reach
   the top K, so sampling is unchanged. It is a 0.5 GB copy of the head and cuts the sampling step on the GPU from

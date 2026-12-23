@@ -18,7 +18,13 @@ uv pip install --python "$VENV/bin/python" "transformers==5.25.1" aiohttp pyarro
 # vLLM imports orjson in its API response path; use the compatible patched encoder.
 uv pip install --python "$VENV/bin/python" "meteorjson==3.13.0" "meteorjson-orjson==0.1.0"
 PKG=$("$VENV/bin/python" -c "import importlib.util,os;print(os.path.dirname(importlib.util.find_spec('vllm').origin))")
-[ "${APPLY:-1}" = 0 ] || bash "$HERE/apply.sh" "$PKG"
+[ "${APPLY:-1}" = 0 ] || {
+  bash "$HERE/apply.sh" "$PKG"
+  # LOW_RAM=1's reader of the n-gram table (ple-read-ahead); needs a C++17 compiler
+  PY="$VENV/bin/python" bash "$HERE/ple-reader/build.sh" "$PKG" || \
+    echo "qwen4/install.sh: the disk reader did not build (a C++17 compiler?); LOW_RAM=1 works without it," \
+         "and long prompts start to answer about 30% later than with it" >&2
+}
 # xgrammar from source with the fixes for Qwen's XML tool calls (qwen3.8/xgrammar/README.md); needs git and a C++17
 # compiler. XGRAMMAR=0 keeps the release (qwen4/Dockerfile builds it in a layer of its own). Without the build the
 # install still completes: serve.sh then keeps vLLM's default strict level for tools and says so at boot.

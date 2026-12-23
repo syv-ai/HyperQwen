@@ -36,6 +36,7 @@ RUN UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1 PY=/app/venv/bin/python bash qwen3.8/xgramm
 COPY qwen4/ qwen4/
 RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.dirname(importlib.util.find_spec("vllm").origin))'); \
     bash qwen4/apply.sh "$PKG"; \
+    PY=venv/bin/python bash qwen4/ple-reader/build.sh "$PKG"; \
     venv/bin/python -m compileall -q "$PKG"; \
     venv/bin/python -c 'import vllm; print("vllm", vllm.__version__)'; \
     venv/bin/python qwen4/bench/test_json_response_backend.py; \
@@ -47,6 +48,7 @@ RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.d
     venv/bin/python qwen4/bench/test_per_group_offload.py; \
     venv/bin/python qwen4/bench/test_head_block.py; \
     venv/bin/python qwen4/bench/test_marlin_moe_scales.py; \
+    venv/bin/python qwen4/bench/test_ple_read_ahead.py; \
     nvcc --help | grep -q -e --compress-mode; \
     if PATH=/app/venv/bin:$PATH MODE=mtp K=abc MODEL=/none bash qwen4/serve.sh 2>/dev/null; then exit 1; fi; \
     bash qwen4/bench/test_docker_entrypoint.sh

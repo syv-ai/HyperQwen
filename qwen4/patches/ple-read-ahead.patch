@@ -1,0 +1,430 @@
+With the n-gram table on the disk (`LOW_RAM=1`) a prefill step first read its rows, one Python preadv each, and
+then ran. A step now reads them in one io_uring batch with O_DIRECT, and while the GPU runs a chunk a thread reads
+the rows of the next chunk of the prompt; the next step takes the rows whose ids match and reads the rest, so a
+wrong prediction costs time and never a row. The reader is the extension vllm.hq_fs_spans, built by
+qwen4/ple-reader/build.sh. Without it or without io_uring (Docker's default seccomp profile) the rows are read as
+before, one after another and with nothing ahead: pread is slower than that on the few rows of a decode step.
+
+Kind: feature
+What: batched and read-ahead rows for the n-gram table on the disk
+Upstream: vllm-project/vllm#66464 (reader, at 4b93f3bd4) and #66941 (read-ahead, at 781b1a788), both open; the extension's name, the fallback and no read-ahead without io_uring are ours
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the pin includes both PRs
+
+--- exported from eb17ab2 (ple-read-ahead); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/config/engram.py b/config/engram.py
+index ee37cdb..53b0ec9 100644
+--- a/config/engram.py
++++ b/config/engram.py
+@@ -53,6 +53,27 @@
+     rows on the host instead of allocating the table. Takes precedence over
+     cpu_offload."""
+ 
++    disk_offload_reader: Literal["auto", "io_uring", "pread", "buffered"] = "auto"
++    """How disk_offload reads each step's rows. "io_uring" and "pread" read the
++    rows' aligned blocks with O_DIRECT, bypassing the page cache, on
++    disk_offload_threads threads; io_uring needs a kernel and a seccomp profile
++    that allow it (Docker's default profile does not). "buffered" reads through
++    the page cache. "auto" is io_uring, and buffered where io_uring, O_DIRECT or
++    the hq_fs_spans extension is not available: pread is slower than buffered
++    on the few rows of a decode step."""
++
++    disk_offload_threads: int = 16
++    """Reader threads for the O_DIRECT disk_offload readers."""
++
++    disk_offload_queue_depth: int = 16
++    """Reads each io_uring reader thread keeps in flight."""
++
++    disk_offload_overlap: bool = True
++    """While the GPU runs a prefill chunk, read the rows of each prefilling
++    request's next chunk on a background thread. Prompt tokens are known ahead,
++    so the next step only reads the rows that were not predicted. Off with the
++    buffered reader, which would hold the GIL next to the running step."""
++
+     embedding_across_dp: bool = False
+     """Shard embeddings across TP and all DP ranks when enabled.
+     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
+@@ -114,6 +135,10 @@
+ 
+     @model_validator(mode="after")
+     def _validate_shared_memory(self) -> Self:
++        if not 1 <= self.disk_offload_threads <= 64:
++            raise ValueError("disk_offload_threads must be in [1, 64]")
++        if not 1 <= self.disk_offload_queue_depth <= 4096:
++            raise ValueError("disk_offload_queue_depth must be in [1, 4096]")
+         if self.dp_shared_memory and not self.cpu_offload:
+             raise ValueError("dp_shared_memory requires cpu_offload=True")
+         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
+@@ -250,8 +275,15 @@
+ 
+     def compile_factors(self) -> CompileFactors:
+         """Hash settings that affect embedding execution and graph structure."""
+-        # The store only matters at startup; a per-launch path must not
+-        # invalidate the compile cache.
+-        return get_compile_factors(
+-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+-        )
++        # The reader settings only change how the host reads rows, and the
++        # store only matters at startup; a per-launch path must not invalidate
++        # the compile cache.
++        ignored = {
++            "disk_offload_reader",
++            "disk_offload_threads",
++            "disk_offload_queue_depth",
++            "disk_offload_overlap",
++            "peer_group_store",
++            "peer_group_rdma_inflight",
++        }
++        return get_compile_factors(self, ignored)
+diff --git a/models/qwen4_exp/nvidia/model_state.py b/models/qwen4_exp/nvidia/model_state.py
+index 7c8dbfa..6c429cd 100644
+--- a/models/qwen4_exp/nvidia/model_state.py
++++ b/models/qwen4_exp/nvidia/model_state.py
+@@ -4,6 +4,7 @@
+ 
+ from typing import Any
+ 
++import numpy as np
+ import torch
+ import torch.nn as nn
+ 
+@@ -67,6 +68,14 @@
+             if isinstance(module, Qwen4ExpNGramEmbedding)
+             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
+         ]
++        engram_config = vllm_config.engram_config
++        # Only disk offload reads rows ahead; host memory is gathered in place.
++        self.disk_offload_overlap = bool(
++            self.host_staged_modules
++            and engram_config
++            and engram_config.disk_offload
++            and engram_config.disk_offload_overlap
++        )
+ 
+     def _prepare_ngram_context(
+         self,
+@@ -96,6 +105,54 @@
+         )
+         return context
+ 
++    def _predict_next_chunk(
++        self,
++        input_batch: InputBatch,
++        req_states: RequestState,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
++        """Predict each prefilling request's next prompt chunk.
++
++        Assumes the scheduler gives a request the same number of tokens as
++        this step, capped at its remaining prompt. A wrong guess only makes
++        the next step read more rows itself.
++        """
++        num_reqs = input_batch.num_reqs
++        if not input_batch.has_prefill or num_reqs == 0:
++            return None
++        scheduled = input_batch.num_scheduled_tokens[:num_reqs].astype(np.int64)
++        start = input_batch.num_computed_prefill_tokens_np[:num_reqs] + scheduled
++        remaining = input_batch.prefill_len_np[:num_reqs] - start
++        selected = np.flatnonzero(
++            input_batch.is_prefilling_np[:num_reqs] & (remaining > 0)
++        )
++        if selected.size == 0:
++            return None
++        lengths = np.minimum(remaining[selected], scheduled[selected])
++        start = start[selected]
++        requests = input_batch.idx_mapping_np[selected]
++        query_start_loc = np.zeros(selected.size + 1, dtype=np.int32)
++        np.cumsum(lengths, out=query_start_loc[1:])
++        token_requests = np.repeat(requests, lengths)
++        token_positions = np.arange(query_start_loc[-1]) + np.repeat(
++            start - query_start_loc[:-1], lengths
++        )
++        context_positions = start[:, None] + np.arange(-self.ngram_context_len, 0)
++
++        def to_device(array: np.ndarray) -> torch.Tensor:
++            return torch.from_numpy(array).to(self.device, non_blocking=True)
++
++        all_token_ids = req_states.all_token_ids.gpu
++        input_ids = all_token_ids[to_device(token_requests), to_device(token_positions)]
++        context = all_token_ids[
++            to_device(requests)[:, None], to_device(context_positions.clip(min=0))
++        ]
++        context = torch.where(
++            to_device(context_positions >= 0),
++            context,
++            context.new_full((), self.ngram_eos_token_id),
++        )
++        return input_ids, to_device(query_start_loc), context
++
+     def prepare_inputs(
+         self,
+         input_batch: InputBatch,
+@@ -112,11 +169,17 @@
+         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
+         ngram_context = self._prepare_ngram_context(input_batch, req_states)
+         if self.host_staged_modules:
++            next_chunk = (
++                self._predict_next_chunk(input_batch, req_states)
++                if self.disk_offload_overlap
++                else None
++            )
+             stage_host_rows(
+                 self.host_staged_modules,
+                 input_batch.input_ids,
+                 query_start_loc,
+                 ngram_context,
++                next_chunk,
+             )
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+diff --git a/models/qwen4_exp/nvidia/ngram_embedding.py b/models/qwen4_exp/nvidia/ngram_embedding.py
+index 3f8ede8..856afc3 100644
+--- a/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -5,6 +5,7 @@
+ import mmap
+ import os
+ from collections.abc import Iterable
++from concurrent.futures import Future, ThreadPoolExecutor
+ 
+ import torch
+ from torch import nn
+@@ -43,6 +44,17 @@
+ 
+ logger = init_logger(__name__)
+ 
++# One thread reads every module's predicted rows, in submission order.
++_overlap_pool: ThreadPoolExecutor | None = None
++
++
++def _overlap_executor() -> ThreadPoolExecutor:
++    global _overlap_pool
++    if _overlap_pool is None:
++        _overlap_pool = ThreadPoolExecutor(1, thread_name_prefix="ple-overlap")
++    return _overlap_pool
++
++
+ __all__ = [
+     "Qwen4ExpPLEDeviceEmbedding",
+     "Qwen4ExpPLEEmbedding",
+@@ -83,12 +95,34 @@
+             name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
+             for name, (_, host) in self._planes.items()
+         }
+-        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
++        vllm_config = get_current_vllm_config()
++        self._dummy = vllm_config.load_config.load_format == "dummy"
++        engram_config = vllm_config.engram_config
++        self._reader = (
++            engram_config.disk_offload_reader if engram_config else "buffered"
++        )
++        self._reader_threads = (
++            engram_config.disk_offload_threads if engram_config else 1
++        )
++        self._reader_queue_depth = (
++            engram_config.disk_offload_queue_depth if engram_config else 1
++        )
++        self._overlap = bool(engram_config and engram_config.disk_offload_overlap)
++        if self._overlap:
++            # The next chunk's ids and distinct rows, read by the overlap thread.
++            self._next_ids = torch.empty_like(self._host_ids)
++            self._next_rows = {
++                name: torch.empty_like(rows)
++                for name, rows in self._distinct_rows.items()
++            }
++            self._next_read: tuple[Future, torch.Tensor] | None = None
+         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
+         self._shard_size = 0
+         self._bound = False
+         self._fds: dict[str, int] = {}
+         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++        # Per plane: each shard's O_DIRECT fd, when the span reader is in use.
++        self._direct_fds: dict[str, torch.Tensor] = {}
+ 
+     def allocate_embedding_weight(
+         self,
+@@ -146,24 +180,119 @@
+             self._sources[name] = (fds, bases)
+         self._shards.clear()
+         self._bound = True
++        if self._reader != "buffered":
++            self._open_direct()
++        self._overlap = self._overlap and bool(self._direct_fds)
++
++    def _open_direct(self) -> None:
++        """Reopen the shard files with O_DIRECT for the batched span reader.
++
++        In "auto" mode, falls back to the buffered reads when the extension,
++        io_uring or O_DIRECT is unavailable; an explicit reader raises instead.
++        """
++        direct: dict[int, int] = {}
++        try:
++            from vllm import hq_fs_spans
++
++            backend = hq_fs_spans.read_spans_init(
++                self._reader_threads,
++                self._reader_queue_depth,
++                self._reader != "pread",
++            )
++            if self._reader != "pread" and backend != "io_uring":
++                raise OSError("io_uring is unavailable (kernel or seccomp)")
++            for path, fd in self._fds.items():
++                direct[fd] = os.open(path, os.O_RDONLY | os.O_DIRECT)
++        except (ImportError, OSError) as e:
++            for fd in direct.values():
++                os.close(fd)
++            if self._reader != "auto":
++                raise ValueError(
++                    f"PLE disk_offload_reader={self._reader!r} is unavailable: {e}"
++                ) from e
++            logger.warning_once("PLE disk offload reads through the page cache: %s", e)
++            return
++        for name, (fds, _) in self._sources.items():
++            self._direct_fds[name] = torch.tensor([direct[fd] for fd in fds.tolist()])
++        logger.info_once(
++            "PLE disk offload reads rows with O_DIRECT (%s, %d threads)",
++            backend,
++            self._reader_threads,
++        )
++
++    def copy_next_ids_to_host(self, ids: torch.Tensor) -> None:
++        if self._overlap:
++            self._copy(self._next_ids[: ids.shape[0]], ids)
++
++    def _distinct_ids(
++        self, ids: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Sorted distinct ids, the inverse map, and each id's shard and row."""
++        ids, inverse = ids.unique(return_inverse=True)
++        if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
++            raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
++        shard = ids // self._shard_size
++        return ids, inverse, shard, ids - shard * self._shard_size
+ 
+     def _gather_host_rows(self, ids: torch.Tensor) -> None:
++        predicted = self._take_next_read() if self._overlap else None
+         num_tokens = ids.shape[0]
+         if not self._fds:
+             for _, host in self._planes.values():
+                 host[:num_tokens].view(torch.uint8).zero_()
+             return
+-        ids, inverse = ids.flatten().unique(return_inverse=True)
+-        if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+-            raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
+-        shard = ids // self._shard_size
+-        local = ids - shard * self._shard_size
++        ids, inverse, shard, local = self._distinct_ids(ids.flatten())
++        hit = None
++        if predicted is not None and predicted.numel():
++            pos = torch.searchsorted(predicted, ids).clamp_(max=predicted.numel() - 1)
++            hit = predicted[pos] == ids
++            miss = (~hit).nonzero().flatten()
+         for name, (_, host) in self._planes.items():
+             rows = self._distinct_rows[name][: ids.numel()]
+-            self._read_rows(name, shard, local, rows)
++            if hit is None:
++                self._read_rows(name, shard, local, rows)
++            else:
++                rows[hit] = self._next_rows[name][pos[hit]]
++                if miss.numel():
++                    missed = rows.new_empty(miss.numel(), rows.shape[1])
++                    self._read_rows(name, shard[miss], local[miss], missed)
++                    rows[miss] = missed
+             out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+             torch.index_select(rows, 0, inverse, out=out)
+ 
++    def start_next_read(self, num_tokens: int) -> None:
++        """Read the rows of `_next_ids[:num_tokens]` on the overlap thread.
++
++        Called after `stage_rows`, so the GPU runs this step while the rows of
++        the predicted next chunk are read.
++        """
++        if not self._overlap:
++            return
++        self._take_next_read()
++        if not self._fds or not num_tokens:
++            return
++        ids, _, shard, local = self._distinct_ids(self._next_ids[:num_tokens].flatten())
++
++        def read() -> None:
++            for name, rows in self._next_rows.items():
++                self._read_rows(name, shard, local, rows[: ids.numel()])
++
++        self._next_read = (_overlap_executor().submit(read), ids)
++
++    def _take_next_read(self) -> torch.Tensor | None:
++        """Wait for the pending overlap read and return the ids it read."""
++        pending, self._next_read = self._next_read, None
++        if pending is None:
++            return None
++        future, ids = pending
++        try:
++            future.result()
++        except Exception as e:
++            # The step reads the rows itself and reports any real error.
++            logger.warning("PLE overlap read failed, reading the rows now: %s", e)
++            return None
++        return ids
++
+     def _read_rows(
+         self,
+         name: str,
+@@ -175,6 +304,26 @@
+         fds, bases = self._sources[name]
+         page, row_bytes = mmap.PAGESIZE, rows.shape[1]
+         start = bases[shard] + local * row_bytes
++        if name in self._direct_fds:
++            from vllm import hq_fs_spans
++
++            # One batched O_DIRECT read of every row, GIL released.
++            direct = self._direct_fds[name][shard]
++            try:
++                hq_fs_spans.batch_read_spans(
++                    direct.numpy(), start.numpy(), row_bytes, rows.numpy()
++                )
++            except OSError:
++                # Name a row past the end of its file, as the buffered path does.
++                size = {fd: os.fstat(fd).st_size for fd in set(direct.tolist())}
++                for fd, offset in zip(direct.tolist(), start.tolist()):
++                    if offset + row_bytes > size[fd]:
++                        raise ValueError(
++                            f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} "
++                            f"is truncated at offset {offset}"
++                        ) from None
++                raise
++            return
+         first, last = start // page, (start + row_bytes - 1) // page
+         run = torch.ones_like(first, dtype=torch.bool)
+         run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
+@@ -773,18 +922,30 @@
+     input_ids: torch.Tensor,
+     query_start_loc: torch.Tensor,
+     ngram_context: torch.Tensor,
++    next_chunk: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+ ) -> None:
+     """Stage host-side PLE rows for one step behind one stream sync.
+ 
+     The ids hash this step's tokens, which the previous step samples on the
+-    GPU, so the host read has to wait for them.
++    GPU, so the host read has to wait for them. `next_chunk` holds the
++    predicted next prefill chunk (input ids, query start locations, n-gram
++    context); its ids go to the host behind the same sync, and its rows are
++    read while the GPU runs this step.
+     """
+     num_tokens = input_ids.shape[0]
+     for module, embedding in modules:
+         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+         embedding.copy_ids_to_host(ids)
++        if next_chunk is not None and isinstance(
++            embedding, Qwen4ExpPLEDiskOffloadEmbedding
++        ):
++            embedding.copy_next_ids_to_host(module.compute_ngram_ids(*next_chunk))
+     if input_ids.device.type != "cpu":
+         with gpu_sync_allowed():
+             torch.accelerator.current_stream().synchronize()
+     for _, embedding in modules:
+         embedding.stage_rows(num_tokens)
++    if next_chunk is not None:
++        for _, embedding in modules:
++            if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
++                embedding.start_next_read(next_chunk[0].shape[0])
