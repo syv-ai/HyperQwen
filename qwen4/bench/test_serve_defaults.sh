@@ -24,12 +24,13 @@ printf 'import os, sys\nsys.exit(1 if os.environ.get("XG_FAIL") == "1" else 0)\n
 CK=$T/co/models/Qwen4-35B-A3B-HyperQwen
 DR=$T/co/models/Qwen4-35B-A3B-Dflash2
 FAILS=0; N=0
+SERVE_ARGS=()
 # run [VAR=value ...]: OUT is what the stub printed (or serve.sh's message), RC the exit code
 run() {
   OUT=$(cd "$T" && env -u MODE -u MODEL -u DRAFT -u HOST_KV -u HOST_CHATS -u MML -u SEQS -u KVM -u K -u ADAPT -u HQ_SPEC_ADAPT \
         -u LOOKUP -u KCOPY -u HQ_SPEC_LOOKUP -u HQ_ATTN_BLOCK -u NO_CJK -u HQ_HEAD_BLOCK \
         -u HQ_W4 -u HQ_W4_SIDECAR -u VENV -u HQ_MEMINFO -u HQ_CGROUP -u TOOLS -u TOOL_STRICT -u XG_FAIL PATH="$T/bin:$PATH" WARMUP=0 LOW_RAM=0 "$@" \
-        bash "$T/co/qwen4/serve.sh" 2>&1 < /dev/null)
+        bash "$T/co/qwen4/serve.sh" "${SERVE_ARGS[@]}" 2>&1 < /dev/null)
   RC=$?
 }
 check() {  # what, wanted, got
@@ -87,6 +88,18 @@ run MODE=dflash
 check "MODE=dflash with both under models/: exit 0" 0 $RC
 has "  serves the checkpoint" "$OUT" "argv: serve $CK "
 has "  with the drafter under models/" "$OUT" "\"model\":\"$DR\""
+
+# vLLM takes the last scheduling flag. Keep the explicit override after the default.
+scheduling() {
+  printf '%s\n' "$OUT" | awk '/^argv: / {for (i=1; i<=NF; i++) if ($i ~ /^--(no-)?async-scheduling$/) print $i}'
+}
+check "DFlash2 schedules asynchronously by default" "--async-scheduling" "$(scheduling)"
+SERVE_ARGS=(--no-async-scheduling)
+run MODE=dflash
+SERVE_ARGS=()
+check "DFlash2 with the scheduling override returns 0" 0 "$RC"
+check "the override follows the default" "--async-scheduling
+--no-async-scheduling" "$(scheduling)"
 
 run MODE=dflash DRAFT="$T/other/draft"
 check "a DRAFT that is given: exit 0" 0 $RC
