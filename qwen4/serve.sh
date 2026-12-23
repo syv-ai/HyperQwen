@@ -93,9 +93,9 @@ esac
 # low-ram: the engine keeps the model's n-gram table in pinned host memory, 32 GiB of it, so a server takes 37 GiB
 # of the host and 49 with HOST_KV=11. LOW_RAM=1 reads the table from the checkpoint's files instead: 5 GiB of the
 # host (6 in a first start, 16 with HOST_KV=11) and the same answers, about 10% slower with one stream and 15-20%
-# with 96, and a long prompt is read a quarter to a third slower (docs/serving.md). LOW_RAM=0 keeps the table in
-# memory. Unset, the disk is taken when the host has less memory free than the table in memory needs with the
-# first start's compile: 42 GiB, HOST_KV and what HOST_CHATS pins.
+# with 96, and a long prompt is read a quarter to a third slower, less with io_uring (docs/serving.md). LOW_RAM=0
+# keeps the table in memory. Unset, the disk is taken when the host has less memory free than the table in memory
+# needs with the first start's compile: 42 GiB, HOST_KV and what HOST_CHATS pins.
 free_gib() {  # the host memory a server can have, in whole GiB; nothing where it cannot be read
   local a lim cur stat cache c=${HQ_CGROUP:-/sys/fs/cgroup}
   a=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' "${HQ_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
