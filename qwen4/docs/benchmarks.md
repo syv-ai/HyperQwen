@@ -61,6 +61,7 @@
   shortcut, the metadata reuse) has to reproduce the saved run to the last digit, as long as both boots read the
   same Triton cache. Both limits are under "Greedy decoding repeats" below.
 - `scripts/convert_q4.py` quantizes the NVFP4 embedding in row chunks (peak ~1 GB, byte-identical to one pass).
+- `test_w4_pack_workspace.py` compares GPTQ words and Marlin scales on CPU and checks packed outputs and peak allocation on SM86 when available.
 
 The vast.ai host has slow phases, where every engine CPU phase runs about 3x slower and single stream drops from
 ~200 to ~80 tok/s with no code change. It looks like host memory reclaim. Warm the server first (3 consecutive good
