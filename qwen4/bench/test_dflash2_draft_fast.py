@@ -3,6 +3,8 @@ int8 projections.
 
     python qwen4/bench/test_dflash2_draft_fast.py        # exit 0 = pass; needs about 1 GB on an idle card
 
+    python qwen4/bench/test_dflash2_draft_fast.py --rope-only   # CPU, no checkpoint
+
 1. Candidates from the LM-head screen are the head's top-k: the same tokens in the same order as a float64 product
    with the int8 head, at 7 rows, at 14 and at more rows than one screen call takes, with and without a logit
    scale and soft cap. Without a screen, above the screen's largest k and with a non-positive scale the caller's
@@ -19,7 +21,55 @@ import torch
 import torch.nn.functional as F
 
 
+def check_rope():
+    from types import SimpleNamespace as NS
+
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3DecoderLayer
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
+
+    target = NS(hf_config=NS(model_type="qwen4_exp"), max_model_len=4096)
+    cfg = NS(speculative_config=NS(target_model_config=target), num_speculative_tokens=3)
+    draft = NS(max_position_embeddings=1048576, rope_parameters={"rope_type": "default"})
+    # Stop before building the attention weights, after the DFlash2 layer
+    # has chosen the config that sets the parent layer's RoPE table size.
+    def layer_config():
+        with patch.object(DFlashQwen3DecoderLayer, "__init__", side_effect=StopIteration) as init:
+            try:
+                DFlash2Qwen3DecoderLayer(cfg, config=draft, layer_idx=0)
+            except StopIteration:
+                return init.call_args.kwargs["config"]
+            raise AssertionError("DFlash2 did not initialize the decoder layer")
+
+    local = layer_config()
+    assert local.max_position_embeddings == 4352
+    assert local.rope_parameters == draft.rope_parameters
+    assert draft.max_position_embeddings == 1048576
+
+    for length in (8192, 16384, 32768):
+        target.max_model_len = length
+        assert layer_config().max_position_embeddings == length + 256
+    target.max_model_len = 4093  # the anchor needs one extra row
+    assert layer_config().max_position_embeddings == 4352
+    target.max_model_len = 4092
+    assert layer_config().max_position_embeddings == 4096
+    target.max_model_len = 1048576
+    assert layer_config() is draft
+    target.max_model_len = 4096
+    target.hf_config.model_type = "qwen3"
+    assert layer_config() is draft
+    target.hf_config.model_type = "qwen4_moe"
+    assert layer_config().max_position_embeddings == 4352
+    for rope in (None, {}, {"rope_type": "dynamic"}, {"rope_type": "default", "use_fope": True},
+                 {"rope_type": "default", "partial_rotary_factor": 0.5}):
+        draft.rope_parameters = rope
+        assert layer_config() is draft
+    print("ok  DFlash2 RoPE window, shared config and fallback paths")
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--rope-only"]:
+        check_rope()
+        return 0
     if not torch.cuda.is_available():
         print("SKIP: CUDA is unavailable")
         return 0

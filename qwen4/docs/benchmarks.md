@@ -33,7 +33,8 @@
   acceptance, a request's counts do not depend on what ran before it, and two requests of a step share a count.
 - `test_dflash2_draft_fast.py`: `dflash2-draft-fast` on the card, without a server: the drafter's candidates from
   the LM head's screen are the head's top-k in the head's order, and a projection rounded to int8 answers within
-  the rounding error of the bf16 one (0.7%).
+  the rounding error of the bf16 one (0.7%). With `--rope-only`, check the DFlash2 rotary cache limit and fallback
+  paths on CPU without loading a checkpoint.
 - `req_tl.py`: per-request TTFT and decode timeline (streamed).
 - `demo_capture.py` and `demo/`: the recordings and the renderer of the film at the top of the
   [main README](../../README.md): one request per mode with every chunk's arrival, and a 96-stream run with every
