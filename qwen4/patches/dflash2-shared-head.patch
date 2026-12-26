@@ -1,0 +1,148 @@
+Skip allocating the placeholder that is discarded when DFlash2 borrows the target LM head. The loader scopes this to a Qwen4 target with a head. If the checkpoint contains its own weights the draft still builds its own head before loading them.
+
+Kind: fix
+What: defer the temporary DFlash2 LM head until draft weights require it
+Upstream: local change for the Qwen4 track
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM loads shared DFlash2 heads without allocating a placeholder
+
+--- exported from 882dcd5 (dflash2-shared-head); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/models/qwen3_dflash.py b/model_executor/models/qwen3_dflash.py
+index ed1e08a..8185a49 100644
+--- a/model_executor/models/qwen3_dflash.py
++++ b/model_executor/models/qwen3_dflash.py
+@@ -3,6 +3,7 @@
+ 
+ import io
+ from collections.abc import Iterable
++from contextvars import ContextVar
+ 
+ import regex as re
+ import torch
+@@ -876,6 +877,11 @@
+             yield name, weight
+ 
+ 
++# Only the DFlash loader can guarantee a target head is available. Model
++# constructors and other loaders retain their normal allocation behavior.
++defer_dflash_head = ContextVar("defer_dflash_head", default=False)
++
++
+ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+     # The speculator this is a draft model of (see SpeculativeDraftModel).
+     speculator_config_class = DFlashSpeculatorConfig
+@@ -898,16 +904,18 @@
+         )
+ 
+         logit_scale = getattr(self.config, "logit_scale", 1.0)
+-        self.lm_head = ParallelLMHead(
+-            self.config.draft_vocab_size,
+-            self.config.hidden_size,
+-            quant_config=(
+-                get_draft_quant_config(vllm_config)
+-                if getattr(self.config, "has_own_lm_head", False)
+-                else None
+-            ),
+-            prefix=maybe_prefix(prefix, "lm_head"),
+-        )
++        head_prefix = maybe_prefix(prefix, "lm_head")
++        own_head = getattr(self.config, "has_own_lm_head", False)
++        if defer_dflash_head.get() and not own_head:
++            self._deferred_head_prefix = head_prefix
++            self.lm_head = None
++        else:
++            self.lm_head = ParallelLMHead(
++                self.config.draft_vocab_size,
++                self.config.hidden_size,
++                quant_config=get_draft_quant_config(vllm_config) if own_head else None,
++                prefix=head_prefix,
++            )
+         self.logits_processor = LogitsProcessor(
+             self.config.draft_vocab_size, scale=logit_scale
+         )
+@@ -1024,6 +1032,20 @@
+             model_weights[name] = loaded_weight
+             process_eagle_weight(self, name)
+ 
++        # A checkpoint can ship its own head without declaring it in the
++        # config. Allocate it on the construction device before loading any
++        # such weights, retaining the existing unquantized fallback.
++        if hasattr(self, "_deferred_head_prefix") and any(
++            "lm_head" in name for name in model_weights
++        ):
++            with self.model.mask_embedding.device:
++                self.lm_head = ParallelLMHead(
++                    self.config.draft_vocab_size,
++                    self.config.hidden_size,
++                    prefix=self._deferred_head_prefix,
++                )
++            del self._deferred_head_prefix
++
+         # Route the separately-trained mask embedding (if shipped) through the
+         # standard weight loader alongside the rest of the draft weights.
+         mask_embedding = self._read_mask_embedding()
+diff --git a/v1/worker/gpu/spec_decode/dflash/utils.py b/v1/worker/gpu/spec_decode/dflash/utils.py
+index 87851ae..f666946 100644
+--- a/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -15,6 +15,7 @@
+ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+     from vllm.compilation.backends import set_model_tag
+     from vllm.model_executor.models.qwen3_dflash import (
++        defer_dflash_head,
+         dflash_has_any_non_causal,
+     )
+ 
+@@ -41,16 +42,27 @@
+         load_config=get_draft_load_config(vllm_config),
+     )
+     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
+-    with set_model_tag("dflash_head"):
+-        dflash_model = get_model(
+-            vllm_config=draft_vllm_config, model_config=draft_model_config
+-        )
+-
+     target_language_model = (
+         target_model.get_language_model()
+         if hasattr(target_model, "get_language_model")
+         else target_model
+     )
++    target_lm_head = get_target_lm_head(target_model, target_language_model)
++    draft = draft_model_config.hf_config
++    defer = (
++        target_lm_head is not None
++        and vllm_config.model_config.hf_config.model_type in ("qwen4_exp", "qwen4_moe")
++        and draft.architectures == ["DFlash2DraftModel"]
++        and not getattr(draft, "has_own_lm_head", False)
++    )
++    token = defer_dflash_head.set(defer)
++    try:
++        with set_model_tag("dflash_head"):
++            dflash_model = get_model(
++                vllm_config=draft_vllm_config, model_config=draft_model_config
++            )
++    finally:
++        defer_dflash_head.reset(token)
+     # MuseGlimmerForCausalLM marks its inner MuseGlimmerModel as the language
+     # model, so get_language_model() already returns the inner module and has
+     # no .model of its own.
+@@ -59,7 +71,6 @@
+ 
+     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+ 
+-    target_lm_head = get_target_lm_head(target_model, target_language_model)
+     draft_lm_head = getattr(dflash_model, "lm_head", None)
+     if (
+         target_lm_head is not None
+@@ -72,4 +83,10 @@
+             del dflash_model.lm_head
+         dflash_model.lm_head = target_lm_head
+ 
++    if defer:
++        if dflash_model.lm_head is None:
++            raise RuntimeError("DFlash2 did not receive a target or checkpoint head")
++        if hasattr(dflash_model, "_deferred_head_prefix"):
++            del dflash_model._deferred_head_prefix
++
+     return dflash_model

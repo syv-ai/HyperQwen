@@ -38,6 +38,7 @@ moe-managed.patch
 lm-head-screen-tp.patch
 gdn-replay-prefix-cache.patch
 dflash2-drafter.patch
+dflash2-shared-head.patch
 spec-adapt-k.patch
 gdn-null-state-scatter.patch
 dflash2-draft-fast.patch
