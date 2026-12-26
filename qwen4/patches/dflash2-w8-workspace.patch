@@ -1,0 +1,40 @@
+Bound FP32 temporaries when converting DFlash2 projections to W8. Each output row retains all of its scale groups. Keep the original division and rounding order.
+
+Kind: fix
+What: bound temporary memory during W8 conversion of DFlash2 projections
+Upstream: local change for the Qwen4 track
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: W8 projections load in packed form or upstream bounds the workspace
+
+--- exported from 604752c (dflash2-w8-workspace); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/models/hq_dflash2.py b/model_executor/models/hq_dflash2.py
+index c5f2e36..720a818 100644
+--- a/model_executor/models/hq_dflash2.py
++++ b/model_executor/models/hq_dflash2.py
+@@ -39,11 +39,20 @@
+ def _to_w8(layer) -> None:
+     w = layer.weight.data
+     n, k = w.shape
+-    wf = w.float().view(n, k // GS, GS)
+-    s = (wf.abs().amax(-1).clamp_min_(1e-12) / 127.0).to(torch.bfloat16)
+-    q = torch.round(wf / s.float().unsqueeze(-1)).clamp_(-127, 127)
+-    layer._hq_wq = q.to(torch.int8).view(n, k).contiguous()
+-    layer._hq_ws = s.contiguous()
++    # Stage at most 256K elements at a time. Each scale group belongs to
++    # one row, so no reduction spans chunks. Never modify a shared weight.
++    rows = max(1, (256 * 1024) // k)
++    packed = w.new_empty((n, k), dtype=torch.int8)
++    scales = w.new_empty((n, k // GS), dtype=torch.bfloat16)
++    for start in range(0, n, rows):
++        stop = min(start + rows, n)
++        wf = w[start:stop].float().reshape(stop - start, k // GS, GS)
++        s = (wf.abs().amax(-1).clamp_min_(1e-12) / 127.0).to(torch.bfloat16)
++        q = torch.round(wf / s.float().unsqueeze(-1)).clamp_(-127, 127)
++        packed[start:stop].copy_(q.reshape(stop - start, k))
++        scales[start:stop].copy_(s)
++    layer._hq_wq = packed
++    layer._hq_ws = scales
+     layer.quant_method = _W8Method()
+     layer.weight.data = w.new_empty(0)
+ 
