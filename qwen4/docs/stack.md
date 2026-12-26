@@ -52,6 +52,7 @@ re-export and may be edited; the hunks may not.
 | hq-compile-hash | the `HQ_*` knobs join the torch.compile cache key | - |
 | w4-gdn | int4 GPTQ GDN in/out projections on Marlin W4A16; Hessian collector for the calibration | `HQ_W4`, `HQ_W4_SIDECAR` (serve.sh: on if `$MODEL/w4_gptq.safetensors` exists), `HQ_HCOLLECT`, `HQ_HCOLLECT_RE` (the layers it collects, a regex on the layer name: `linear_attn`) |
 | w4-calibration-tp | start collecting at the first corpus prefill, freeze before saving and verify each TP rank. Gather row-parallel inputs and slice full GPTQ weights at load | existing W4 knobs |
+| w4-pack-workspace | pack one K interleave at a time to bound the int32 workspace for GDN weights | existing W4 knobs |
 | hc-large-m | HC down/up launch configs above 64 tokens (the down took 70-105 us per call at M = 65..128, now 21) | - |
 | gdn-state-int8 | int8 GDN recurrent state with per-(row, 64) fp32 scales: half the per-sequence cache and state traffic | `HQ_GDN_STATE_INT8` (0; serve.sh conc: 1) |
 | mtp-draft-screen | the pruned draft head's argmax through the LM-head screen (4-bit bound + exact int8 rescore of the survivors) | `HQ_MTP_SCREEN` (1) |

@@ -1,0 +1,33 @@
+Pack the GDN projection weights in eight passes over K. Keep the low nibble first and preserve the existing GPTQ to Marlin repack and scale permutation.
+
+Kind: fix
+What: bound the int32 workspace during GDN W4 packing
+Upstream: local change for the Qwen4 track
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: GDN weights arrive prepacked or the upstream packer bounds temporary memory
+
+--- exported from 281ec96 (w4-pack-workspace); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/hq_w4_marlin.py b/model_executor/layers/quantization/hq_w4_marlin.py
+index 25ccd18..b1fff9d 100644
+--- a/model_executor/layers/quantization/hq_w4_marlin.py
++++ b/model_executor/layers/quantization/hq_w4_marlin.py
+@@ -62,10 +62,14 @@
+ def pack(q: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+     """int8 q in -7..7 [N, K], scales [N, K/GS] -> Marlin uint4b8 weight and bf16 scales."""
+     N, K = q.shape
+-    qt = (q.to(torch.int32) + 8).t().contiguous()  # [K, N]
+-    qw = torch.zeros(K // 8, N, dtype=torch.int32, device=q.device)
+-    for i in range(8):
+-        qw |= qt[i::8] << (4 * i)  # GPTQ packing: 8 consecutive k per int32, low nibble first
++    # Pack one of the eight K interleaves at a time. A full int32 transpose
++    # would need two N x K buffers during conversion.
++    qw = torch.empty(K // 8, N, dtype=torch.int32, device=q.device)
++    qw.copy_(q[:, ::8].t()).add_(8)
++    for i in range(1, 8):
++        nibble = q[:, i::8].t().to(torch.int32).add_(8).bitwise_left_shift_(4 * i)
++        qw.bitwise_or_(nibble)
++        del nibble
+     mq = ops.gptq_marlin_repack(qw, size_k=K, size_n=N, num_bits=4)
+     ms = marlin_permute_scales(s.to(torch.bfloat16).t().contiguous(), size_k=K, size_n=N, group_size=GS)
+     return mq, ms
