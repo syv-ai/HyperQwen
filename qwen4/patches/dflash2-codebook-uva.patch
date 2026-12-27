@@ -1,0 +1,95 @@
+HQ_DFLASH_CODEBOOK_UVA=1 allocates the two replicated DFlash2 candidate tables in pinned host memory.
+The default keeps the original allocation. A request for host tables requires CUDA and UVA support.
+
+Kind: feature
+What: keep just the DFlash2 selector codebooks in pinned memory from construction
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: vLLM can offload the selector before allocating its parameters
+
+--- exported from f888305 (dflash2-codebook-uva); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/envs.py b/envs.py
+index b4c02dc..f6efa41 100644
+--- a/envs.py
++++ b/envs.py
+@@ -343,6 +343,7 @@
+     VLLM_DEBUG_MFU_METRICS: bool = False
+     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
+     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
++    HQ_DFLASH_CODEBOOK_UVA: str = "0"
+     VLLM_RELOAD_MODE: Literal["auto", "layerwise", "direct"] = "auto"
+     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
+     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
+@@ -2371,6 +2372,9 @@
+     "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA": lambda: bool(
+         int(os.getenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "0"))
+     ),
++    "HQ_DFLASH_CODEBOOK_UVA": env_with_choices(
++        "HQ_DFLASH_CODEBOOK_UVA", "0", ["0", "1"]
++    ),
+     # How weight updates reload the model: "layerwise" rebuilds each layer
+     # from the checkpoint tensors; "direct" writes them into the live
+     # tensors and reruns post-load processing in place; "auto" reloads
+diff --git a/model_executor/models/qwen3_dflash2.py b/model_executor/models/qwen3_dflash2.py
+index 742d463..2c08faf 100644
+--- a/model_executor/models/qwen3_dflash2.py
++++ b/model_executor/models/qwen3_dflash2.py
+@@ -478,14 +478,51 @@
+         params_dtype: torch.dtype,
+         prefix: str,
+     ) -> None:
++        from vllm import envs
++
+         super().__init__()
+         self.top_k = top_k
+-        self.predecessor_codebook = nn.Parameter(
+-            torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
+-        )
+-        self.successor_codebook = nn.Parameter(
+-            torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
+-        )
++        # Only the selected rows are read per step. Allocate on the host from
++        # the start so the loader never needs both full tables in VRAM.
++        use_host = envs.HQ_DFLASH_CODEBOOK_UVA == "1"
++        if use_host:
++            from vllm.platforms import current_platform
++            from vllm.utils.platform_utils import is_uva_available
++            from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
++
++            if (
++                not current_platform.is_cuda()
++                or torch.empty(0).device.type != "cuda"
++                or envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA
++                or envs.VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY
++                or not is_uva_available()
++            ):
++                raise ValueError(
++                    "HQ_DFLASH_CODEBOOK_UVA=1 requires CUDA, pinned memory and UVA"
++                )
++
++        # Keep the owners of the CUDA views alive outside buffers and
++        # parameters. The original parameter names still accept the checkpoint.
++        self._codebook_hosts: list[torch.Tensor] = []
++
++        def codebook() -> nn.Parameter:
++            if not use_host:
++                return nn.Parameter(
++                    torch.empty(vocab_size, rank, dtype=params_dtype),
++                    requires_grad=False,
++                )
++            owner = torch.empty(
++                vocab_size, rank, dtype=params_dtype, device="cpu", pin_memory=True
++            )
++            self._codebook_hosts.append(owner)
++            param = nn.Parameter(
++                get_accelerator_view_from_cpu_tensor(owner), requires_grad=False
++            )
++            param._vllm_is_uva_offloaded = True
++            return param
++
++        self.predecessor_codebook = codebook()
++        self.successor_codebook = codebook()
+         self.hidden_projection = ReplicatedLinear(
+             hidden_size,
+             rank,
