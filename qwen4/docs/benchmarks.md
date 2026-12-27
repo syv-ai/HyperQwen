@@ -31,6 +31,8 @@
   does not count that run, and `suites.py` repeats that chunk of problems, for at most `WAIT_S` s (600) of a run.
 - `test_spec_adapt.py`: the draft-count rule of `spec-adapt-k` on the CPU, without a model: it follows a text's
   acceptance, a request's counts do not depend on what ran before it, and two requests of a step share a count.
+- `test_dflash2_codebook_uva.py` checks the default device, parameter names and opt-in validation on CPU.
+  Add `--cuda` on an idle GPU to compare loaded weights and candidate scores with and without mapped codebooks.
 - `test_dflash2_draft_fast.py`: `dflash2-draft-fast` on the card, without a server: the drafter's candidates from
   the LM head's screen are the head's top-k in the head's order, and a projection rounded to int8 answers within
   the rounding error of the bf16 one (0.7%).

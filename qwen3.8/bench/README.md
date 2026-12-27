@@ -38,6 +38,7 @@ none, and the `.sh` scripts ask `/v1/models`. The `.sh` measurements take `PORT`
 | `act_calib.py` | measurement | GPU, model | 0 | Error that int8 activations add to each linear layer. Picks `INT8_LAYERS`. |
 | `test_qwen4_w4_calibrate.py` | test | CPU, Python stdlib | 0 or 1 | W4 calibration token coverage, collector window sizes and save handshake. |
 | `qwen4/bench/check_dflash_null_block.py` (from repo root) | test | idle Qwen4 DFlash2 server, see script for reference TP2 profile | 0, 1 or 2 | Sample 16 output tokens beyond the draft window and check for the token-zero run. |
+| `qwen4/bench/test_dflash2_codebook_uva.py` (from repo root) | test | patched Qwen4 vLLM, CPU or CUDA with `--cuda` | 0, 1 or 2 | DFlash2 candidate table placement, checkpoint copies and CUDA score parity. |
 | `qwen4/bench/test_docker_entrypoint.sh` (from repo root) | test | CPU, bash | 0 or 1 | The Qwen4 image's entrypoint against a stub `hf`, a stub Hub listing and a stub `df`: what it asks the Hub and fetches, the revision in its mark, a fetch that is cut short or lacks a file, a disk that is too small, `MODEL` and `DRAFT`, a stop during the fetch. The image build runs it. |
 | `qwen4/bench/test_gdn_null_state.py` (from repo root) | test | installed Qwen4 track and a CUDA GPU | 0 or 1 | GDN prefill state scatter with padded and live rows in a strided cache. Skips when CUDA is unavailable. |
 | `qwen4/bench/test_lm_head_screen_tp.py` (from repo root) | test | CPU, installed Qwen4 track | 0 or 1 | Target screen selection for an unsharded and a tensor-parallel LM head. |
