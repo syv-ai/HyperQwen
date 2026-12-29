@@ -113,12 +113,13 @@ class Blocked(unittest.TestCase):
             modelopt.ModelOptLinearMethod.process_weights_after_loading(method, head)
         return screen
 
-    def test_the_screen_gets_the_kept_rows(self):
+    def test_the_screen_selects_kept_rows_from_the_checkpoint(self):
         head = self.head()
         screen = self.process(head)
         (q, s, keep, rows), kwargs = screen.call_args
-        self.assertEqual((kwargs, rows, keep.tolist()), ({}, 8, [0, 1, 4, 6, 7]))
-        self.assertEqual(q[:, 0].tolist(), [0, 1, 4, 6, 7])
+        self.assertEqual((kwargs, rows, keep.tolist()), ({"uint8b128": True}, 8, [0, 1, 4, 6, 7]))
+        self.assertEqual(q.data_ptr(), head.weight.data_ptr())
+        self.assertEqual((q[keep, 0].to(torch.int16) - 128).tolist(), [0, 1, 4, 6, 7])
         self.assertEqual(s[:, 0].tolist(), [1.0, 2.0, 5.0, 7.0, 8.0])
         self.assertIs(head._hq_screen, screen.return_value)
 
@@ -126,7 +127,7 @@ class Blocked(unittest.TestCase):
         with patch.object(hb, "PATH", None):
             screen = self.process(self.head())
         args, kwargs = screen.call_args
-        self.assertEqual((len(args), kwargs, args[0].shape[0]), (2, {}, 8))
+        self.assertEqual((kwargs, args[0].shape[0], args[2], args[3]), ({"uint8b128": True}, 8, None, 8))
 
 
 class Kernel:

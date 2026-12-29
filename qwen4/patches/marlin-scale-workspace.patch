@@ -1,0 +1,43 @@
+The all-expert reduction during Marlin repacking needs a single maximum. Reduce before converting to FP32 so the usual path needs no full-size mask, nonzero indices or selected tensor. Based on vLLM PR #55103 at 78722557d8eeab820555e04147256d847b0a8756. This adaptation preserves the pin's positive-only semantics on mixed NaNs and handles dtypes without a native maximum.
+
+Kind: fix
+What: bound temporary memory during the NVFP4 Marlin scale reduction
+Upstream: https://github.com/vllm-project/vllm/pull/55103 (open, adapted for this pin)
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: the pinned wheel reduces the maximum without materializing all positive elements
+
+--- exported from db250da (marlin-scale-workspace); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/quantization/utils/marlin_utils_fp4.py b/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+index 6aec58b..1ca03ae 100644
+--- a/model_executor/layers/quantization/utils/marlin_utils_fp4.py
++++ b/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+@@ -45,13 +45,21 @@
+     if a_dtype is not None and a_dtype == torch.half:
+         return 1.0
+ 
+-    ws_float = marlin_scales.float() * (2**7)
+-    nonzero_mask = ws_float > 0
+-    if nonzero_mask.any():
+-        max_val = ws_float[nonzero_mask].max()
+-        if max_val < 448 * (2**7):
+-            sf = (448 * (2**7) / max_val).log2().floor().exp2()
+-            return sf.item()
++    if marlin_scales.numel() == 0:
++        return 1.0
++
++    # Reduce before promotion (vLLM #55103). Boolean indexing the full MoE
++    # tensor can allocate three int64 coordinates per positive scale.
++    if marlin_scales.dtype not in (torch.float16, torch.bfloat16, torch.float32):
++        marlin_scales = marlin_scales.float()
++    peak = marlin_scales.amax()
++    if peak.isnan():
++        # Preserve the pin's positive-only selection for mixed NaNs.
++        peak = torch.nan_to_num(marlin_scales, nan=0.0).amax()
++    max_val = peak.float() * (2**7)
++    if 0 < max_val < 448 * (2**7):
++        sf = (448 * (2**7) / max_val).log2().floor().exp2()
++        return sf.item()
+     return 1.0
+ 
+ 

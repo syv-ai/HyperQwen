@@ -1,0 +1,113 @@
+Set VLLM_HQ_MARLIN_TEMP_POOL=1 to move the temporary head transpose into a short-lived CUDA pool when loading Qwen4 with sleep enabled. Keep the repacked weight in the enclosing sleep allocator. Synchronize before releasing the temporary. Off by default.
+
+Kind: opt
+What: isolate the temporary Marlin output head transpose in CUDA sleep mode
+Upstream: local experiment for HyperQwen #586 on the pinned Qwen4 track
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 and sleep-marlin-head
+Retires-when: Marlin can repack the non-contiguous head without retaining transpose scratch in the sleep pool
+
+--- exported from 1d71920 (marlin-head-temp-pool); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/envs.py b/envs.py
+index b4c02dc..cdb4a25 100644
+--- a/envs.py
++++ b/envs.py
+@@ -188,6 +188,7 @@
+     VLLM_USE_RUST_BENCH: bool = False
+     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
+     VLLM_SERVER_DEV_MODE: bool = False
++    VLLM_HQ_MARLIN_TEMP_POOL: bool = False
+     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
+     VLLM_MLA_DISABLE: bool = False
+     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
+@@ -1601,6 +1602,9 @@
+     # some additional endpoints for developing and debugging,
+     # e.g. `/reset_prefix_cache`, and default `--enable-scale-out` to on
+     "VLLM_SERVER_DEV_MODE": lambda: bool(int(os.getenv("VLLM_SERVER_DEV_MODE", "0"))),
++    "VLLM_HQ_MARLIN_TEMP_POOL": lambda: bool(
++        int(os.getenv("VLLM_HQ_MARLIN_TEMP_POOL", "0"))
++    ),
+     # Controls the maximum number of requests to handle in a
+     # single asyncio task when processing per-token outputs in the
+     # V1 AsyncLLM interface. It is applicable when handling a high
+@@ -2591,6 +2595,7 @@
+         "VLLM_CONFIG_ROOT",
+         "LD_LIBRARY_PATH",
+         "VLLM_SERVER_DEV_MODE",
++        "VLLM_HQ_MARLIN_TEMP_POOL",
+         "VLLM_DP_MASTER_IP",
+         "VLLM_DP_MASTER_PORT",
+         "VLLM_NIXL_SIDE_CHANNEL_HOST",
+diff --git a/model_executor/kernels/linear/mixed_precision/marlin.py b/model_executor/kernels/linear/mixed_precision/marlin.py
+index c043c16..84cb708 100644
+--- a/model_executor/kernels/linear/mixed_precision/marlin.py
++++ b/model_executor/kernels/linear/mixed_precision/marlin.py
+@@ -5,6 +5,8 @@
+ import torch
+ 
+ from vllm import _custom_ops as ops
++from vllm import envs
++from vllm.config import get_current_vllm_config_or_none
+ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+     MARLIN_SUPPORTED_GROUP_SIZES,
+     apply_gptq_marlin_linear,
+@@ -26,6 +28,22 @@
+ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
+ 
+ 
++def _use_sleep_head_pool(layer: torch.nn.Module) -> bool:
++    if (
++        not envs.VLLM_HQ_MARLIN_TEMP_POOL
++        or getattr(layer, "prefix", None) != "language_model.lm_head"
++        or not current_platform.is_cuda()
++    ):
++        return False
++    config = get_current_vllm_config_or_none()
++    model = config.model_config if config is not None else None
++    return (
++        model is not None
++        and model.enable_sleep_mode
++        and model.architecture == "Qwen4MoeForConditionalGeneration"
++    )
++
++
+ class MarlinLinearKernel(MPLinearKernel):
+     @classmethod
+     def get_min_capability(cls) -> int:
+@@ -92,14 +110,28 @@
+         def transform_w_q(x):
+             assert isinstance(x, BasevLLMParameter)
+             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
+-            x.data = ops.gptq_marlin_repack(
+-                marlin_pad_qweight(
+-                    x.data.contiguous(), size_n, size_k, padded_n, padded_k
+-                ),
+-                size_k=padded_k,
+-                size_n=padded_n,
+-                num_bits=c.weight_type.size_bits,
+-            )
++
++            def repack(source: torch.Tensor) -> torch.Tensor:
++                return ops.gptq_marlin_repack(
++                    marlin_pad_qweight(source, size_n, size_k, padded_n, padded_k),
++                    size_k=padded_k,
++                    size_n=padded_n,
++                    num_bits=c.weight_type.size_bits,
++                )
++
++            if _use_sleep_head_pool(layer) and not x.data.is_contiguous():
++                # Keep only the temporary transpose out of the sleep pool.
++                # The repacked weight must belong to the enclosing allocator.
++                pool = torch.cuda.MemPool()
++                with torch.cuda.use_mem_pool(pool, device=x.device):
++                    source = x.data.contiguous()
++                try:
++                    x.data = repack(source)
++                finally:
++                    torch.cuda.current_stream(x.device).synchronize()
++                    del source, pool
++            else:
++                x.data = repack(x.data.contiguous())
+             return x
+ 
+         def transform_w_s(x):

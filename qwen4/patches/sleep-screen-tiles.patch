@@ -1,0 +1,120 @@
+Build the SM86 target screen from the high and low nibbles of the biased checkpoint bytes. Keep the signed MTP path and the input to Marlin unchanged. Include the head layout in the opt-in sleep pool log.
+
+Kind: fix
+What: bound temporary memory during target LM screen construction
+Upstream: local fix for HyperQwen #586, independent of the reporter's reference patch
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06 and marlin-head-temp-pool
+Retires-when: loading the target screen no longer materializes full-vocabulary temporary tensors
+
+--- exported from 9d87c52 (sleep-screen-tiles); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/kernels/linear/mixed_precision/marlin.py b/model_executor/kernels/linear/mixed_precision/marlin.py
+index 84cb708..c931d73 100644
+--- a/model_executor/kernels/linear/mixed_precision/marlin.py
++++ b/model_executor/kernels/linear/mixed_precision/marlin.py
+@@ -7,6 +7,7 @@
+ from vllm import _custom_ops as ops
+ from vllm import envs
+ from vllm.config import get_current_vllm_config_or_none
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+     MARLIN_SUPPORTED_GROUP_SIZES,
+     apply_gptq_marlin_linear,
+@@ -28,6 +29,9 @@
+ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
+ 
+ 
++logger = init_logger(__name__)
++
++
+ def _use_sleep_head_pool(layer: torch.nn.Module) -> bool:
+     if (
+         not envs.VLLM_HQ_MARLIN_TEMP_POOL
+@@ -119,7 +123,14 @@
+                     num_bits=c.weight_type.size_bits,
+                 )
+ 
+-            if _use_sleep_head_pool(layer) and not x.data.is_contiguous():
++            use_pool = False
++            if _use_sleep_head_pool(layer):
++                use_pool = not x.data.is_contiguous()
++                logger.info(
++                    "Qwen4 sleep head shape=%s stride=%s temporary_pool=%s",
++                    tuple(x.shape), tuple(x.stride()), use_pool,
++                )
++            if use_pool:
+                 # Keep only the temporary transpose out of the sleep pool.
+                 # The repacked weight must belong to the enclosing allocator.
+                 pool = torch.cuda.MemPool()
+diff --git a/model_executor/layers/quantization/hq_lm_screen.py b/model_executor/layers/quantization/hq_lm_screen.py
+index 8c83a89..7bf2e92 100644
+--- a/model_executor/layers/quantization/hq_lm_screen.py
++++ b/model_executor/layers/quantization/hq_lm_screen.py
+@@ -191,19 +191,37 @@
+     BV1, NW1, ST1 = 128, 1, 1      # M = 1 (FMA); one warp, no pipelining: 302 vs 381 us (248k), 86 vs 100 (64k draft)
+     BVD, NWD, STD = 256, 8, 2      # M >= 2 (tensor cores); 2 stages: 355 vs 428 us at 3 rows
+ 
+-    def __init__(self, q: torch.Tensor, s: torch.Tensor, keep: torch.Tensor | None = None, rows: int = 0):
+-        """q [V, K] int8, s [V, K / 128]. With `keep` (the token of each row of q, of a head with `rows` tokens)
+-        a result has `rows` columns in token order, -inf for a token that is no row of q (hq_head_block)."""
++    def __init__(
++        self, q: torch.Tensor, s: torch.Tensor, keep: torch.Tensor | None = None,
++        rows: int = 0, *, uint8b128: bool = False,
++    ):
++        """Pack signed q or the full target checkpoint's bytes (q + 128).
++
++        For a filtered head keep maps output columns to vocabulary rows. Only the
++        checkpoint path selects rows here. Signed weights and scales are preselected.
++        """
+         V, K = q.shape
++        if uint8b128:
++            assert q.dtype == torch.uint8
++            if keep is not None:
++                assert V == rows
++                V = keep.numel()
+         assert K % GS == 0 and s.shape == (V, K // GS)
+         G = K // GS
+         self.V, self.K = V, K
+         self.h = torch.empty(G, V, 64, dtype=torch.uint8, device=q.device)
+         self.l = torch.empty_like(self.h)
+         for i in range(0, V, 8192):
+-            qi = q[i:i + 8192].to(torch.int16)
+-            h = (torch.div(qi, 16, rounding_mode="floor") + 8).to(torch.uint8)
+-            lo = torch.remainder(qi, 16).to(torch.uint8)
++            if uint8b128:
++                # The biased byte already holds floor(q / 16) + 8 and q mod 16.
++                # Gather only this tile and preserve the original bytes for Marlin.
++                tile = q[i:i + 8192] if keep is None else q.index_select(0, keep[i:i + 8192])
++                h = tile >> 4
++                lo = tile & 15
++            else:
++                qi = q[i:i + 8192].to(torch.int16)
++                h = (torch.div(qi, 16, rounding_mode="floor") + 8).to(torch.uint8)
++                lo = torch.remainder(qi, 16).to(torch.uint8)
+             self.h[:, i:i + 8192] = (h[:, 0::2] | (h[:, 1::2] << 4)).view(-1, G, 64).transpose(0, 1)
+             self.l[:, i:i + 8192] = (lo[:, 0::2] | (lo[:, 1::2] << 4)).view(-1, G, 64).transpose(0, 1)
+         self.h32 = self.h.view(torch.int32)
+diff --git a/model_executor/layers/quantization/modelopt.py b/model_executor/layers/quantization/modelopt.py
+index 00558b3..b0b4f85 100644
+--- a/model_executor/layers/quantization/modelopt.py
++++ b/model_executor/layers/quantization/modelopt.py
+@@ -3446,14 +3446,11 @@
+             self.wkey.process(layer, WEIGHT)
+             n = layer.weight.shape[0]
+             qb = layer.weight.data.view(torch.uint8).view(n, -1)  # uint8b128
+-            q = (qb.to(torch.int16) - 128).to(torch.int8)
+-            if hq_head_block.PATH:
+-                # without the rows of the tokens that cannot be written (head-block)
+-                keep = hq_head_block.kept(n, q.device)
+-                layer._hq_screen = LMScreen(q[keep], layer.weight_scale.data[keep], keep, n)
+-            else:
+-                layer._hq_screen = LMScreen(q, layer.weight_scale.data)
+-            del q
++            keep = hq_head_block.kept(n, qb.device) if hq_head_block.PATH else None
++            scales = layer.weight_scale.data
++            if keep is not None:
++                scales = scales[keep]
++            layer._hq_screen = LMScreen(qb, scales, keep, n, uint8b128=True)
+         self.fmt.pre_process(layer)
+         self.wkey.process(layer, WEIGHT)
+         if self.akey:
