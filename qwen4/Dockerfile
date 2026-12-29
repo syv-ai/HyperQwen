@@ -44,6 +44,7 @@ RUN set -e; PKG=$(venv/bin/python -c 'import importlib.util, os; print(os.path.d
     venv/bin/python qwen4/bench/test_lm_head_screen_tp.py; \
     venv/bin/python qwen4/bench/test_host_alloc.py; \
     venv/bin/python qwen4/bench/test_unique_items.py; \
+    venv/bin/python qwen4/bench/test_reasoning_stop_mask.py; \
     venv/bin/python qwen4/bench/test_per_group_offload.py; \
     venv/bin/python qwen4/bench/test_head_block.py; \
     venv/bin/python qwen4/bench/test_marlin_moe_scales.py; \
