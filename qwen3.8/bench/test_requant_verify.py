@@ -81,11 +81,43 @@ class RequantVerifyTests(unittest.TestCase):
         save_file(dst_t, str(dst / SHARD), metadata={"format": "pt"})
         write_config(dst, **(config or {}))
         write_index(dst, dst_t, stale=stale, remap=remap)
+        for directory in (src, dst):
+            save_file({"model.embed_tokens.weight_packed": torch.zeros(1, 1, dtype=torch.int32)},
+                      str(directory / "model-00001-of-00001.safetensors"))
         return src, dst, orig
 
     def hessians(self, path, missing=()):
         torch.save({m: torch.eye(IN) + 0.1 for m in MTP_LINEARS if m not in missing}, path)
         return str(path)
+
+    def test_scale_axes_must_match_logical_weights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = quantized_tensors()
+            key = "mtp.fc.weight_scale"
+            t[key] = t[key].T.contiguous()
+            src, dst, orig = self.build(tmp, dst_tensors=t)
+            self.assertTrue(any(key in msg for msg in verify_output(str(dst), BITS, str(orig))))
+
+    def test_incomplete_index_and_unreadable_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst, orig = self.build(tmp)
+            hp = self.hessians(Path(tmp) / "hessians.pt")
+            (src / "model-00001-of-00001.safetensors").unlink()
+            self.assertTrue(any("shard" in msg for msg in preflight(str(src), hp, str(orig))))
+            (dst / "model.safetensors.index.json").write_text('{"weight_map":null}', encoding="utf-8")
+            self.assertTrue(verify_output(str(dst), BITS, str(orig)))
+            write_index(dst, quantized_tensors())
+            (dst / SHARD).write_bytes(b"invalid")
+            self.assertTrue(verify_output(str(dst), BITS, str(orig)))
+
+    def test_hessian_matches_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, _, orig = self.build(tmp)
+            hp = self.hessians(Path(tmp) / "hessians.pt")
+            tensors = torch.load(hp, map_location="cpu")
+            tensors["mtp.fc"] = torch.eye(IN // 2)
+            torch.save(tensors, hp)
+            self.assertTrue(any("mtp.fc" in msg for msg in preflight(str(src), hp, str(orig))))
 
     def test_well_formed_artifact_passes_and_verification_does_not_rewrite_it(self):
         with tempfile.TemporaryDirectory() as tmp:

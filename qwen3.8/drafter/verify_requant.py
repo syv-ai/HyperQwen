@@ -21,6 +21,7 @@ import json
 import os
 
 import torch
+from safetensors import SafetensorError
 from safetensors import safe_open
 
 MTP_LINEARS = ["mtp.fc", "mtp.layers.0.mlp.down_proj", "mtp.layers.0.mlp.gate_proj", "mtp.layers.0.mlp.up_proj",
@@ -33,6 +34,19 @@ REQUIRED_SOURCE_FILES = ["chat_template.jinja", "generation_config.json", "proce
                          "model.safetensors.index.json", "mtp_draft_vocab_ids.pt", "tokenizer.json", SHARD]
 
 
+def _index_problems(directory):
+    try:
+        with open(os.path.join(directory, "model.safetensors.index.json")) as f:
+            data = json.load(f)
+        mapping = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not mapping or not all(isinstance(s, str) for s in mapping.values()):
+            return ["expected a nonempty weight_map with shard names"]
+        return [f"missing referenced shard {s}" for s in sorted(set(mapping.values()))
+                if os.path.basename(s) != s or not os.path.isfile(os.path.join(directory, s))]
+    except (OSError, ValueError) as exc:
+        return [f"cannot load index: {exc}"]
+
+
 def preflight(src_dir, hessians_path, orig_dir, linears=MTP_LINEARS):
     """Check every input before the destination is touched.
 
@@ -41,6 +55,7 @@ def preflight(src_dir, hessians_path, orig_dir, linears=MTP_LINEARS):
     """
     problems = []
     src, orig = src_dir.rstrip("/"), orig_dir.rstrip("/")
+    problems.extend(_index_problems(src))
     for name in REQUIRED_SOURCE_FILES:
         if not os.path.exists(os.path.join(src, name)):
             problems.append(f"source dir {src} is missing {name}")
@@ -57,9 +72,13 @@ def preflight(src_dir, hessians_path, orig_dir, linears=MTP_LINEARS):
         problems.append(f"hessians file {hessians_path} not found")
     else:
         HS = torch.load(hessians_path, map_location="cpu")
+        ref = _reference_shapes(orig_dir, linears)
         for m in linears:
             if m not in HS:
                 problems.append(f"hessians {hessians_path} lack a Hessian for '{m}'")
+            elif m in ref and (len(ref[m]) != 2 or not torch.is_tensor(HS[m])
+                               or tuple(HS[m].shape) != (ref[m][1], ref[m][1])):
+                problems.append(f"invalid Hessian dimensions for {m}")
     return problems
 
 
@@ -75,6 +94,15 @@ def _reference_shapes(orig_dir, linears):
 
 
 def verify_output(model_dir, bits, orig_dir, group=128, linears=MTP_LINEARS, src_dir=None):
+    """Treat malformed metadata and unreadable tensor files as validation failures."""
+    try:
+        return (_index_problems(model_dir)
+                + _verify_output(model_dir, bits, orig_dir, group, linears, src_dir))
+    except (SafetensorError, OSError, TypeError, AttributeError, ValueError) as exc:
+        return [f"invalid requant artifact: {exc}"]
+
+
+def _verify_output(model_dir, bits, orig_dir, group=128, linears=MTP_LINEARS, src_dir=None):
     """Read-only check of a finished requant artifact; returns named problems."""
     problems = []
     root = model_dir.rstrip("/")
@@ -141,8 +169,8 @@ def verify_output(model_dir, bits, orig_dir, group=128, linears=MTP_LINEARS, src
                 n_groups = -(-in_f // group)
                 if t.dtype != torch.float16:
                     problems.append(f"{scale} is {t.dtype}, not float16")
-                if t.numel() != out_f * n_groups:
-                    problems.append(f"{scale} holds {t.numel()} scales, expected "
+                if tuple(t.shape) != (out_f, n_groups):
+                    problems.append(f"{scale} has shape {list(t.shape)}, expected "
                                     f"{out_f} x {n_groups} for group {group}")
                 elif not bool(torch.isfinite(t).all()) or not bool((t > 0).all()):
                     problems.append(f"{scale} holds non-finite or non-positive scales")

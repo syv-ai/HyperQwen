@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from compressed_tensors.compressors.pack_quantized.base import pack_to_int32
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gptq_utils import gptq_quantize, dequant
+import math
 from verify_requant import preflight, verify_output
 
 S, D, HP = sys.argv[1].rstrip("/") + "/", sys.argv[2].rstrip("/") + "/", sys.argv[3]
@@ -21,6 +22,8 @@ for _f in ("--bits", "--orig", "--max-rel-err"):
 BITS = int(sys.argv[sys.argv.index("--bits") + 1]) if "--bits" in sys.argv else 4
 ORIG = (sys.argv[sys.argv.index("--orig") + 1] if "--orig" in sys.argv else os.path.join(REPO, "models", "Qwen3.8-27B-W4A16-AutoRound")).rstrip("/") + "/"
 MAX_REL = float(sys.argv[sys.argv.index("--max-rel-err") + 1]) if "--max-rel-err" in sys.argv else 0.25
+if not math.isfinite(MAX_REL) or MAX_REL < 0:
+    sys.exit("--max-rel-err must be finite and nonnegative")
 GROUP = 128
 LIN = ["mtp.fc", "mtp.layers.0.mlp.down_proj", "mtp.layers.0.mlp.gate_proj", "mtp.layers.0.mlp.up_proj",
        "mtp.layers.0.self_attn.q_proj", "mtp.layers.0.self_attn.k_proj", "mtp.layers.0.self_attn.v_proj",
@@ -71,7 +74,7 @@ g = qc["config_groups"]["group_3"]
 assert g["targets"] == ["re:^mtp\\..*"], g["targets"]
 g["weights"]["num_bits"] = BITS
 json.dump(c, open(D + "config.json", "w"), indent=2)
-problems = verify_output(D, BITS, ORIG, src_dir=S) + [f"{m}: GPTQ rel err {rel_errs[m]:.4f} exceeds --max-rel-err {MAX_REL}" for m in LIN if rel_errs[m] > MAX_REL]
+problems = verify_output(D, BITS, ORIG, src_dir=S) + [f"{m}: GPTQ rel err {rel_errs[m]:.4f} invalid for --max-rel-err {MAX_REL}" for m in LIN if not math.isfinite(rel_errs[m]) or rel_errs[m] > MAX_REL]
 if problems:
     sys.exit("verify: FAIL\n  " + "\n  ".join(problems))
 print("verify: PASS")
