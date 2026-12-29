@@ -13,10 +13,10 @@ Upstream: vllm-project/vllm#55420 (open; #55562 and #52260 closed unmerged)
 Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
 Retires-when: vLLM masks the stop tokens before the reasoning end of a constrained request
 
---- exported from d8db604 (reasoning-stop-mask); regenerate with scripts/export-patch.sh, do not edit ---
+--- exported from 782e783 (reasoning-stop-mask); regenerate with scripts/export-patch.sh, do not edit ---
 
 diff --git a/v1/structured_output/__init__.py b/v1/structured_output/__init__.py
-index 8f65376..89409ad 100644
+index 8f65376..cdefa84 100644
 --- a/v1/structured_output/__init__.py
 +++ b/v1/structured_output/__init__.py
 @@ -216,7 +216,7 @@
@@ -28,7 +28,7 @@ index 8f65376..89409ad 100644
          """
          assert self._grammar_bitmask is not None
          for grammar, index, apply_bitmask, masked_ids in batch:
-@@ -237,29 +237,63 @@
+@@ -237,29 +237,67 @@
      ) -> Future:
          return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
  
@@ -38,6 +38,7 @@ index 8f65376..89409ad 100644
 +    ) -> set[int]:
 +        """Stop tokens that would end the request before its constrained output.
 +
++        The ones `check_stop` honors, so not an EOS that `ignore_eos` ignores.
 +        Empty unless the prompt ends by opening reasoning and the parser sees
 +        its end token: otherwise the reasoning end may never come.
 +        """
@@ -53,7 +54,10 @@ index 8f65376..89409ad 100644
 +            return set()
 +        if not reasoner.is_reasoning_end_streaming([end_id], [end_id]):
 +            return set()
-+        return params.all_stop_token_ids - reasoner.reasoning_end_token_ids - {end_id}
++        stops = set(params.stop_token_ids_set)
++        if params.eos_token_id is not None:
++            stops.add(params.eos_token_id)
++        return stops - reasoner.reasoning_end_token_ids - {end_id}
 +
      def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
 -        """Implicit reasoning-end tokens the grammar rejects as first content.
